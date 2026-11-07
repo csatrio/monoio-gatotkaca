@@ -34,6 +34,35 @@ Mixed web load, 64 KiB streams × 4096 connections next to 8 KiB json and proxy 
 
 In short: upstream monoio was already the faster runtime for bulk transfers and remains so (+42% payload per CPU-second); the rounds removed the cases where it lost, so that small requests next to bulk work, few and many replication connections, and their tail latencies are now at or ahead of tokio from one configuration, and a request/response frame costs about a quarter fewer user-space instructions than in 0.8.0. By the harness's 8% rule most of the replication wins are ties; the losses (−7% to −32%, and the 80× small-request tail) are gone. All of it on loopback and one machine; a real NIC, cold caches and connection churn are still unmeasured ([TODO.md](TODO.md)).
 
+## 0.9.1 (2026-11-08)
+Both cross-thread queues move to `GkTreiberChannel` from `adaptif-gatotkaca-utils` 0.14.0, and a parked runtime is woken without its eventfd where that is faster. No API removed; `event_channel`'s ordering and `stats().capacity` change meaning (below). Commits `fa0a331`..HEAD.
+
+**Changed behaviour**
+- `event_channel`: messages from one thread arrive in send order, also across clones of a sender; messages from different threads, or from one sender moved between threads, are not ordered (0.9.0 ordered every send).
+- `event_channel`: `max_capacity` is still exact from one thread, but a sending thread reserves up to 64 slots at a time (1/8 of `max_capacity` if smaller), so with many threads `Full` can come that many slots per thread early. `stats().capacity` is the most messages queued at once so far (at least `initial_capacity`), no longer mapped slots.
+
+**event_channel**
+- A `GkTreiberChannel` (FIFO per producer): each sending thread gets its own sender on its first send (cached per thread and channel) and pushes with one compare-and-swap on its own stack; the receiver takes one producer's stack per swap. Wakeups use the channel's waker protocol plus a `waiting` flag that the ringing sender clears, so a burst costs one wakeup and the send path takes no lock and no fence.
+- `lfq_bench chan` (Ryzen 5 4600G, best of 5, three interleaved runs): 1 / 2 / 4 / 8 producer threads 20 / 79 / 81 / 65 M msg/s, against 18–21 / 26–28 / 20 / 20 with 0.9.0's queue; wakeups per run at 4–8 producers 92–217 → 1–2.
+
+**Remote wakes** (feature `sync`)
+- One `GkTreiberChannel` per runtime in `lifo` mode, a sender per waking thread; the driver publishes its waker before it sleeps, so only the first send after that wakes it. The unpark registry and the per-wake fence are gone.
+- `lfq_bench wake`: 2 / 4 / 8 waking threads 9.4 / 13.0 / 10.1 M wakes/s, against 7.7 / 5.8 / 5.9. One waking thread is slower: 7.4 against 9.8 (a single active producer on the many-producer channel; open).
+
+**Waking a parked runtime**
+- The waker posts a CQE straight into the runtime's ring with `IORING_REGISTER_SEND_MSG_RING` (Linux 6.13+, one syscall from any thread, no ring of its own). `defer_taskrun` rings (where a remote `MSG_RING` raised the 99.9th percentile four- to sixfold) and older kernels keep the eventfd. The ring fd is cleared before the ring closes, so a late wake never reaches a reused fd number.
+- `wake_latency` (new example): about 1 µs (15%) less per wake on default rings (runtime ping-pong median 11.7 → 9.8 µs across core complexes, 9.1 → 7.6 µs within one, the plain-futex floor).
+
+**Memory**
+- `ChannelArena`: the channels' memory, lazily mapped segments without locks (bump and segment install by CAS, tagged free lists per block shape).
+- Shared state uses `GkRefCounted` (an intrusive `u32` count) instead of `Arc`: 256 bytes less heap per `event_channel` (1,717 → 1,461), where `Arc`'s header was padded to the cache-padded fields' alignment. No change in throughput, latency or peak RSS of the benchmarks.
+
+**Examples and tests**: `wake_latency` (`rr` runtime ping-pong, `ec` ping-pong over `event_channel`s, `tr` thread to runtime, `pp` futex floor; `--ring defer`); `tests/queue_bench.rs` (ignored; raw queue throughput, 0.9.0's queue kept in `tests/lf_queue_baseline` as the baseline); `tests/remote_wake.rs`. `tcp_connect::connect_timeout_dst` is disabled: it needs a blackholed `1.1.1.1:1`, which this network does not have.
+
+**Dependencies**: `adaptif-gatotkaca-utils` 0.11.4 → 0.14.0.
+
+**Measured**: `reqresp` (recommended configuration, 8 and 2000 connections) unchanged within noise; it uses neither queue.
+
 ## 0.9.0 (2026-11-07)
 Round 3 performance work on the request/response (replication) path, specified in [performance-improvement/ROUND3.md](performance-improvement/ROUND3.md), planned in [ROUND3-PLAN.md](performance-improvement/ROUND3-PLAN.md), measured in [round3/](performance-improvement/round3/) (gates [G0](performance-improvement/round3/G0.md), [G1](performance-improvement/round3/G1.md), [G2](performance-improvement/round3/G2.md), [G3](performance-improvement/round3/G3.md)). Everything new is opt-in; a default builder behaves as 0.8.0 did, only cheaper. Commits `957f8c5`..HEAD.
 

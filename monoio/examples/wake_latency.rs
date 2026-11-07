@@ -3,6 +3,8 @@
 //! - `rr`: one task on each of two runtimes (`--cpu` and the first of `--peer-cpus`) wakes the
 //!   other and waits for the answer, `--iters` times. Every wake lands on a parked runtime and
 //!   is sent from a ring thread. Reports the round trip (two wakes).
+//! - `ec`: like `rr`, but the two runtimes ping-pong `u64`s over two `event_channel`s (each
+//!   message wakes the parked peer: a `MSG_RING` doorbell from a ring thread).
 //! - `pp`: the floor: two plain threads wake each other with `Thread::unpark` (a futex).
 //! - `tr`: a plain thread (first of `--peer-cpus`) wakes a task on a parked runtime and spins
 //!   until the task answers through an atomic. Reports the round trip (one wake, one store).
@@ -42,7 +44,7 @@ fn parse() -> Args {
         peer_cpus: vec![3],
         iters: 200_000,
         rounds: 5,
-        which: vec!["pp".into(), "rr".into(), "tr".into()],
+        which: vec!["pp".into(), "rr".into(), "ec".into(), "tr".into()],
         defer: false,
     };
     let mut it = std::env::args().skip(1);
@@ -135,6 +137,39 @@ fn rr_round(a: &Args) -> Vec<u64> {
             times.push(t.elapsed().as_nanos() as u64);
         }
     });
+    peer.join().unwrap();
+    times
+}
+
+/// Round-trip times of `ec`, in nanoseconds. Each side creates the channel it receives on
+/// (an `EventReceiver` stays on its thread) and hands the sender to the other.
+fn ec_round(a: &Args) -> Vec<u64> {
+    let (pong_tx, mut pong_rx) = monoio::uring::event_channel::<u64>().unwrap();
+    let (give, take) = std::sync::mpsc::channel();
+    let peer = {
+        let cpu = a.peer_cpus[0];
+        thread::spawn(move || {
+            pin(cpu);
+            let (ping_tx, mut ping_rx) = monoio::uring::event_channel::<u64>().unwrap();
+            give.send(ping_tx).unwrap();
+            runtime().block_on(async move {
+                while let Some(v) = ping_rx.recv().await {
+                    pong_tx.send(v).unwrap();
+                }
+            })
+        })
+    };
+    let ping_tx = take.recv().unwrap();
+    let mut times = Vec::with_capacity(a.iters);
+    runtime().block_on(async {
+        for i in 0..a.iters as u64 {
+            let t = Instant::now();
+            ping_tx.send(i).unwrap();
+            assert_eq!(pong_rx.recv().await, Some(i));
+            times.push(t.elapsed().as_nanos() as u64);
+        }
+    });
+    drop(ping_tx);
     peer.join().unwrap();
     times
 }
@@ -248,6 +283,11 @@ fn main() {
         pin(a.cpu);
         let rounds = (0..a.rounds).map(|_| rr_round(&a)).collect();
         report("rr", rounds);
+    }
+    if a.which.iter().any(|w| w == "ec") {
+        pin(a.cpu);
+        let rounds = (0..a.rounds).map(|_| ec_round(&a)).collect();
+        report("ec", rounds);
     }
     if a.which.iter().any(|w| w == "pp") {
         pin(a.cpu);

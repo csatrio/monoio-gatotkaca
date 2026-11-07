@@ -7,7 +7,7 @@ use std::{
     future::Future,
     io,
     os::fd::{AsRawFd, RawFd},
-    sync::{mpsc, Arc, Condvar, Mutex},
+    sync::{atomic::AtomicU32, mpsc, Arc, Condvar, Mutex},
     thread::{self, JoinHandle},
 };
 
@@ -15,6 +15,7 @@ use crate::{
     driver::{raw::RingHandle, Driver, IoUringDriver},
     time::TimeDriver,
     utils::bind_to_cpu_set,
+    utils::gk_rc::{gk_new, impl_gk_rc, GkRefCounted},
     Buildable, RuntimeBuilder,
 };
 
@@ -176,7 +177,7 @@ impl<D> ThreadPerCore<D> {
         }
         let f = Arc::new(f);
         // With attach_wq, core 0 waits until the others are gone.
-        let latch = Arc::new(Latch::new(if self.attach_wq { cores - 1 } else { 0 }));
+        let latch = gk_new(Latch::new(if self.attach_wq { cores - 1 } else { 0 }));
 
         let mut started: Vec<Started<T>> = Vec::with_capacity(cores);
         let mut rings: Vec<RingHandle> = Vec::with_capacity(cores);
@@ -246,7 +247,7 @@ impl<D> ThreadPerCore<D> {
         index: usize,
         wq_fd: Option<RawFd>,
         f: &Arc<F>,
-        latch: &Arc<Latch>,
+        latch: &GkRefCounted<Latch>,
     ) -> io::Result<Started<T>>
     where
         D: Buildable + Driver + AsRawFd + 'static,
@@ -371,13 +372,17 @@ impl<T> TpcHandle<T> {
 }
 
 struct Latch {
+    ref_count: AtomicU32,
     count: Mutex<usize>,
     zero: Condvar,
 }
 
+impl_gk_rc!(Latch);
+
 impl Latch {
     fn new(count: usize) -> Self {
         Self {
+            ref_count: AtomicU32::new(1),
             count: Mutex::new(count),
             zero: Condvar::new(),
         }
@@ -399,7 +404,7 @@ impl Latch {
     }
 }
 
-struct CountDown(Arc<Latch>);
+struct CountDown(GkRefCounted<Latch>);
 
 impl Drop for CountDown {
     fn drop(&mut self) {
@@ -407,7 +412,7 @@ impl Drop for CountDown {
     }
 }
 
-struct WaitZero(Arc<Latch>);
+struct WaitZero(GkRefCounted<Latch>);
 
 impl Drop for WaitZero {
     fn drop(&mut self) {

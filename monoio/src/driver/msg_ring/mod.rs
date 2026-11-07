@@ -19,9 +19,10 @@ use std::{
     ops::RangeInclusive,
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     rc::Rc,
-    sync::Arc,
     task::{Context, Poll, Waker},
 };
+
+use crate::utils::gk_rc::{GkRefCounted, GkSharedFd};
 
 pub use self::event_channel::{
     event_channel, EventChannelBuilder, EventChannelStats, EventReceiver, EventSender, SendError,
@@ -46,7 +47,7 @@ use super::{
 /// [`RingHandle::new(&driver)`](RingHandle::new) from its driver (with the timer enabled:
 /// `runtime.driver().inner()`).
 #[derive(Clone, Debug)]
-pub struct RingHandle(Arc<OwnedFd>);
+pub struct RingHandle(GkRefCounted<GkSharedFd>);
 
 impl RingHandle {
     /// Create a handle for the ring behind `ring` (an [`IoUringDriver`](crate::IoUringDriver),
@@ -62,7 +63,7 @@ impl RingHandle {
         // fcntl on any number is memory safe; it fails with EBADF if `fd` is not open.
         let dup = crate::syscall!(fcntl@RAW(fd, libc::F_DUPFD_CLOEXEC, 0))?;
         // SAFETY: `dup` is a fresh fd we own.
-        Ok(Self(Arc::new(unsafe { OwnedFd::from_raw_fd(dup) })))
+        Ok(Self(GkSharedFd::new(unsafe { OwnedFd::from_raw_fd(dup) })))
     }
 }
 

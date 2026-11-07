@@ -29,11 +29,10 @@
 use std::{
     alloc::Layout,
     ptr::{self, NonNull},
-    sync::{
-        atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering},
-        Arc,
-    },
+    sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
+
+use crate::utils::gk_rc::{gk_new, impl_gk_rc, GkRefCounted};
 
 use adaptif_gatotkaca_utils::{crossbeam_utils::Backoff, GkChannelMemory};
 
@@ -61,9 +60,10 @@ const BLOCK_HEADER: usize = 8;
 
 /// Memory for `GkTreiberChannel`s; see the module docs. Cheap to clone.
 #[derive(Clone)]
-pub(crate) struct ChannelArena(Arc<Inner>);
+pub(crate) struct ChannelArena(GkRefCounted<Inner>);
 
 struct Inner {
+    ref_count: AtomicU32,
     /// Segment `k`, null until mapped. Its first word holds its length.
     segments: [AtomicPtr<u8>; MAX_SEGMENTS],
     /// `segment << 32 | offset` of the next free byte, or [`NO_SEGMENT`].
@@ -95,12 +95,15 @@ struct BlockHeader {
     index: u32,
 }
 
+impl_gk_rc!(Inner);
+
 impl ChannelArena {
     /// An arena that maps `initial` bytes on its first allocation (rounded up to a page) and
     /// at most `limit` bytes in all. Nothing is mapped until then.
     pub(crate) fn new(initial: usize, limit: usize) -> Self {
         let page = page_size();
-        Self(Arc::new(Inner {
+        Self(gk_new(Inner {
+            ref_count: AtomicU32::new(1),
             segments: std::array::from_fn(|_| AtomicPtr::new(ptr::null_mut())),
             bump: AtomicU64::new(NO_SEGMENT),
             initial: initial.max(1).next_multiple_of(page).min(MAX_SEGMENT),
@@ -545,7 +548,7 @@ mod tests {
         assert_eq!(arena.in_use(), 0);
     }
 
-    struct Counted(Arc<AtomicUsize>);
+    struct Counted(std::sync::Arc<AtomicUsize>);
     impl Drop for Counted {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::Relaxed);
@@ -555,7 +558,7 @@ mod tests {
     #[test]
     fn many_threads_and_leftovers_are_dropped() {
         let arena = ChannelArena::new(page_size(), 1 << 30);
-        let drops = Arc::new(AtomicUsize::new(0));
+        let drops = std::sync::Arc::new(AtomicUsize::new(0));
         let chan = Chan::<Counted>::with_memory(small(), arena.clone()).unwrap();
         let mut rx = chan.receiver().unwrap();
         const PER: usize = 20_000;

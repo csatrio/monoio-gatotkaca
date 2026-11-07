@@ -27,7 +27,7 @@ use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
-        Arc, Mutex,
+        Mutex,
     },
     task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
     time::Duration,
@@ -43,6 +43,7 @@ use super::super::{
     gk_arena::ChannelArena,
     raw::{self, opcode, types, RawOp},
 };
+use crate::utils::gk_rc::{gk_new, impl_gk_rc, GkRefCounted, GkSharedFd};
 
 /// Create a channel from any thread to a runtime thread, with the default capacity (1024
 /// slots, growing to 131,072). See [`EventChannelBuilder`].
@@ -114,9 +115,10 @@ impl EventChannelBuilder {
             ));
         }
         let fd = crate::syscall!(eventfd@RAW(0, libc::EFD_CLOEXEC))?;
-        let wake = Arc::new(Wake {
+        let wake = gk_new(Wake {
+            ref_count: AtomicU32::new(1),
             // SAFETY: `fd` is a fresh fd we own.
-            efd: Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }),
+            efd: GkSharedFd::new(unsafe { OwnedFd::from_raw_fd(fd) }),
             waiting: CachePadded::new(AtomicBool::new(false)),
             #[cfg(feature = "metrics")]
             counters: Counters::default(),
@@ -140,7 +142,8 @@ impl EventChannelBuilder {
             .map_err(err)?;
         let keepalive = chan.sender().map_err(err)?;
         let max = self.max as usize;
-        let shared = Arc::new(Shared {
+        let shared = gk_new(Shared {
+            ref_count: AtomicU32::new(1),
             chan,
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             max,
@@ -179,10 +182,11 @@ struct Counters {
 
 /// What a wakeup needs, shared by the channel's waker and the senders.
 struct Wake {
+    ref_count: AtomicU32,
     /// Blocking (no EFD_NONBLOCK): io_uring would answer EAGAIN on a non-blocking eventfd
     /// instead of waiting. A write blocks only when the counter would overflow, which 1 per
     /// wait never reaches.
-    efd: Arc<OwnedFd>,
+    efd: GkRefCounted<GkSharedFd>,
     /// The receiver is going to sleep or asleep. Set before it publishes its waker; cleared by
     /// the sender that rings it, or by the receiver when it returns. A wakeup while it is clear
     /// is skipped: the receiver is awake or already rung, and looks again before it sleeps.
@@ -190,6 +194,8 @@ struct Wake {
     #[cfg(feature = "metrics")]
     counters: Counters,
 }
+
+impl_gk_rc!(Wake);
 
 impl Wake {
     /// Ring if the receiver waits, clearing `waiting`: of the wakeups until the receiver
@@ -223,7 +229,7 @@ impl Wake {
 struct BellWaker {
     /// The receiver's doorbell, taken from the publishing `Context` (see [`bell_context`]).
     bell: Option<BellAddr>,
-    wake: Arc<Wake>,
+    wake: GkRefCounted<Wake>,
 }
 
 impl GkWaker for BellWaker {
@@ -283,6 +289,7 @@ type ChanReceiver<T> = GkReceiver<T, BellWaker, ChannelArena>;
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 struct Shared<T: Send + 'static> {
+    ref_count: AtomicU32,
     chan: Chan<T>,
     id: u64,
     max: usize,
@@ -294,7 +301,7 @@ struct Shared<T: Send + 'static> {
     /// `EventSender` handles (the channel's own senders are per thread and cached).
     senders: AtomicUsize,
     receiver_alive: AtomicBool,
-    wake: Arc<Wake>,
+    wake: GkRefCounted<Wake>,
     /// The receiver's doorbell for the last sender's drop. Locked when the receiver binds a
     /// new doorbell and by the last sender's drop only.
     close_bell: Mutex<Option<BellAddr>>,
@@ -306,6 +313,8 @@ struct Queued {
     /// `max(initial_capacity, the highest count so far)`.
     high_water: AtomicU32,
 }
+
+impl_gk_rc!(<T> Shared<T>);
 
 impl<T: Send + 'static> Shared<T> {
     /// Reserve up to `chunk` slots; `0` when the channel is full.
@@ -339,7 +348,7 @@ impl<T: Send + 'static> Shared<T> {
 struct Cached<T: Send + 'static> {
     tx: ChanSender<T>,
     credits: usize,
-    shared: Arc<Shared<T>>,
+    shared: GkRefCounted<Shared<T>>,
 }
 
 impl<T: Send + 'static> Drop for Cached<T> {
@@ -440,7 +449,7 @@ impl<T> std::error::Error for SendError<T> {}
 
 /// The sending half of an [`event_channel`]: `Send + Sync + Clone`, usable from any thread.
 pub struct EventSender<T: Send + 'static> {
-    shared: Arc<Shared<T>>,
+    shared: GkRefCounted<Shared<T>>,
 }
 
 impl<T: Send + 'static> EventSender<T> {
@@ -565,7 +574,7 @@ impl<T: Send + 'static> fmt::Debug for EventSender<T> {
     }
 }
 
-type EventRead = RawOp<(Box<[u8; 8]>, Arc<OwnedFd>)>;
+type EventRead = RawOp<(Box<[u8; 8]>, GkRefCounted<GkSharedFd>)>;
 
 /// State and counters of an [`event_channel`]. The counters (all fields but `capacity`) need
 /// the `metrics` feature.
@@ -591,7 +600,7 @@ pub struct EventChannelStats {
 
 /// The receiving half of an [`event_channel`]. `!Send`: it lives on a runtime thread.
 pub struct EventReceiver<T: Send + 'static> {
-    shared: Arc<Shared<T>>,
+    shared: GkRefCounted<Shared<T>>,
     rx: ChanReceiver<T>,
     /// Keeps the channel's sender count above zero, so `poll_recv` always publishes the waker
     /// (closing is tracked by `EventSender`s).

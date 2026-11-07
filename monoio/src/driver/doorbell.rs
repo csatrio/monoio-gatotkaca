@@ -8,11 +8,12 @@
 use std::{
     os::fd::{AsRawFd, OwnedFd},
     rc::Rc,
-    sync::Arc,
     task::{Context, Poll, Waker},
 };
 
 use io_uring::{opcode, types};
+
+use crate::utils::gk_rc::{GkRefCounted, GkSharedFd};
 
 use super::{msg_ring::RingHandle, Inner, CURRENT};
 
@@ -42,7 +43,7 @@ struct Bell {
 /// the eventfd is written instead.
 struct PendingBell {
     _target: RingHandle,
-    fallback: Arc<OwnedFd>,
+    fallback: GkRefCounted<GkSharedFd>,
 }
 
 impl Doorbells {
@@ -206,7 +207,7 @@ fn ring_id(inner: &Inner) -> usize {
 /// otherwise with a `MSG_RING` submitted on the next tick (`fallback` is written if that
 /// fails). Returns `false` if not on a ring thread or the SQ stays full: the caller then
 /// writes `fallback` itself.
-pub(crate) fn ring_from_current(addr: &BellAddr, fallback: &Arc<OwnedFd>) -> bool {
+pub(crate) fn ring_from_current(addr: &BellAddr, fallback: &GkRefCounted<GkSharedFd>) -> bool {
     if !CURRENT.is_set() {
         return false;
     }

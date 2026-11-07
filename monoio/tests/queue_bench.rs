@@ -25,6 +25,13 @@ use std::{
 
 use adaptif_gatotkaca_utils::{GkThreadWaker, GkTreiberChannel, GkTreiberChannelConfig};
 
+// `gk_arena` reaches the refcount helpers through `crate::utils::gk_rc`.
+#[allow(dead_code)]
+#[path = "../src/utils/gk_rc.rs"]
+mod gk_rc;
+mod utils {
+    pub(crate) use super::gk_rc;
+}
 #[allow(dead_code)]
 #[path = "../src/driver/gk_arena.rs"]
 mod gk_arena;
