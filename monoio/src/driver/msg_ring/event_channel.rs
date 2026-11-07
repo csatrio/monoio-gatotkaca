@@ -1,31 +1,46 @@
 //! A channel from any thread into a runtime thread, without locks on the message path.
 //!
-//! - Messages go through an `LfQueue` (`driver::lf_queue`): one CAS to take a node, one CAS to
-//!   push it; the receiver takes a whole batch with one swap and returns its nodes with one CAS.
-//! - Wakeups: the receiver sets `armed` before it sleeps. A sender that sees it clears it and
-//!   rings once: through `MSG_RING` from a ring thread (see `driver::doorbell`), with an
-//!   eventfd write otherwise. A burst of messages costs one wakeup.
+//! - Messages go through a `GkTreiberChannel` (`adaptif-gatotkaca-utils`, FIFO per producer)
+//!   on a [`ChannelArena`](crate::driver::gk_arena::ChannelArena): each sending thread pushes
+//!   onto its own stack with one compare-and-swap, and the receiver takes one stack at a time
+//!   with one swap. Each thread keeps one `GkSender` per channel in a thread-local cache, so an
+//!   [`EventSender`] stays `Send + Sync + Clone`.
+//! - Capacity: `queued` counts messages queued plus slots reserved by senders. A sending thread
+//!   reserves up to [`CREDIT_CHUNK`] slots at once (one shared atomic per chunk, not per
+//!   message); the receiver gives slots back in batches.
+//! - Wakeups use the channel's own protocol: the receiver publishes a [`BellWaker`] (with its
+//!   doorbell) before it sleeps, and the one sender that claims it rings once: `MSG_RING` from a
+//!   ring thread (see `driver::doorbell`), an eventfd write otherwise. A burst of messages costs
+//!   one wakeup. A sender rings only while the receiver's `waiting` flag is set (so a thread's
+//!   sender that is dropped while the receiver is awake rings nothing), and the last
+//!   `EventSender`'s drop wakes a waiting receiver.
 
 #[cfg(feature = "metrics")]
 use std::sync::atomic::AtomicU64;
 use std::{
+    any::Any,
+    cell::RefCell,
     fmt,
     future::{poll_fn, Future},
     io,
     marker::PhantomData,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     sync::{
-        atomic::{fence, AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
         Arc, Mutex,
     },
-    task::Poll,
+    task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
+    time::Duration,
 };
 
-use adaptif_gatotkaca_utils::crossbeam_utils::CachePadded;
+use adaptif_gatotkaca_utils::{
+    crossbeam_utils::CachePadded, FastU64Map, GkAsyncWaker, GkReceiver, GkSender, GkTreiberChannel,
+    GkTreiberChannelConfig, GkTreiberChannelError, GkTrySendError, GkWaker,
+};
 
 use super::super::{
     doorbell::{self, BellAddr, Doorbell},
-    lf_queue::{Consumer, LfQueue},
+    gk_arena::ChannelArena,
     raw::{self, opcode, types, RawOp},
 };
 
@@ -35,12 +50,19 @@ pub fn event_channel<T: Send + 'static>() -> io::Result<(EventSender<T>, EventRe
     EventChannelBuilder::new().build()
 }
 
+/// Slots a sending thread reserves at once (fewer for a small `max_capacity`).
+const CREDIT_CHUNK: usize = 64;
+/// Message slots a sending thread allocates at once, at most.
+const MAX_SLAB: usize = 256;
+
 /// Settings of an [`event_channel`].
 ///
-/// Message slots live in mmap'd segments that double in size (`initial_capacity`,
-/// `2 × initial_capacity`, ...) until `max_capacity` slots exist; then [`EventSender::send`]
-/// fails with [`SendError::Full`] until the receiver catches up. Pages are faulted in only
-/// when slots are first used, and stay until the channel is gone.
+/// Each sending thread allocates message slots in slabs of `initial_capacity` (at most 256),
+/// from mmap'd memory that is faulted in only when first used and stays until the channel is
+/// gone. At most `max_capacity` messages are queued at once; then [`EventSender::send`] fails
+/// with [`SendError::Full`] until the receiver catches up. A sending thread reserves up to 64
+/// slots ahead (1/8 of `max_capacity` when that is smaller), so with many sending threads `Full`
+/// can come that many slots per thread early.
 #[derive(Debug, Clone, Copy)]
 pub struct EventChannelBuilder {
     initial: u32,
@@ -54,7 +76,7 @@ impl Default for EventChannelBuilder {
 }
 
 impl EventChannelBuilder {
-    /// Default number of message slots mapped up front.
+    /// Default number of message slots per slab.
     pub const DEFAULT_INITIAL_CAPACITY: u32 = 1024;
     /// Default limit on queued messages: room for one in-flight message per connection at
     /// 100k connections, with headroom.
@@ -69,7 +91,8 @@ impl EventChannelBuilder {
         }
     }
 
-    /// Slots in the first segment. Rounded up to a power of two.
+    /// Slots a sending thread allocates at once (at most 256 are used), and the smallest
+    /// [`EventChannelStats::capacity`].
     pub fn initial_capacity(mut self, slots: u32) -> Self {
         self.initial = slots;
         self
@@ -82,28 +105,64 @@ impl EventChannelBuilder {
     }
 
     /// Create the channel. Fails with `InvalidInput` for a zero, too large or inverted
-    /// capacity, and with the OS error if the first segment or the eventfd can't be created.
+    /// capacity, and with the OS error if the eventfd can't be created.
     pub fn build<T: Send + 'static>(self) -> io::Result<(EventSender<T>, EventReceiver<T>)> {
-        let queue = LfQueue::new(self.initial, self.max)
-            .map_err(|e| io::Error::new(e.kind(), format!("event_channel: {e}")))?;
+        if self.initial == 0 || self.max == 0 || self.max > 1 << 31 || self.initial > self.max {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "event_channel: capacity must be 1 <= initial <= max <= 2^31",
+            ));
+        }
         let fd = crate::syscall!(eventfd@RAW(0, libc::EFD_CLOEXEC))?;
-        let shared = Arc::new(Shared {
-            queue,
-            armed: CachePadded::new(AtomicBool::new(false)),
-            senders: AtomicUsize::new(1),
-            receiver_alive: AtomicBool::new(true),
+        let wake = Arc::new(Wake {
             // SAFETY: `fd` is a fresh fd we own.
             efd: Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }),
-            bell: Mutex::new(None),
+            waiting: CachePadded::new(AtomicBool::new(false)),
             #[cfg(feature = "metrics")]
             counters: Counters::default(),
         });
+        let slab = (self.initial as usize).min(MAX_SLAB);
+        let config = GkTreiberChannelConfig::DEFAULT
+            .with_slab_nodes(slab)
+            .with_grow_nodes(slab)
+            .with_spin_polls(0);
+        // The arena maps lazily; `queued` enforces the capacity, so no byte limit here.
+        let arena = ChannelArena::new(slab * 32, usize::MAX);
+        let err = |e: GkTreiberChannelError| {
+            io::Error::new(io::ErrorKind::OutOfMemory, format!("event_channel: {e}"))
+        };
+        let chan = GkTreiberChannel::with_memory(config, arena).map_err(err)?;
+        let rx = chan
+            .receiver_with_waker(BellWaker {
+                bell: None,
+                wake: wake.clone(),
+            })
+            .map_err(err)?;
+        let keepalive = chan.sender().map_err(err)?;
+        let max = self.max as usize;
+        let shared = Arc::new(Shared {
+            chan,
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            max,
+            chunk: CREDIT_CHUNK.min(max / 8).max(1),
+            queued: CachePadded::new(Queued {
+                count: AtomicUsize::new(0),
+                high_water: AtomicU32::new(self.initial),
+            }),
+            senders: AtomicUsize::new(1),
+            receiver_alive: AtomicBool::new(true),
+            wake,
+            close_bell: Mutex::new(None),
+        });
         let receiver = EventReceiver {
             shared: shared.clone(),
-            consumer: Consumer::fifo(),
+            rx,
+            _keepalive: keepalive,
+            taken: 0,
             read: None,
             buf: Some(Box::new([0; 8])),
             bell: None,
+            bell_addr: None,
             _not_send: PhantomData,
         };
         Ok((EventSender { shared }, receiver))
@@ -118,41 +177,34 @@ struct Counters {
     full: AtomicU64,
 }
 
-struct Shared<T> {
-    queue: LfQueue<T>,
-    /// The receiver found the inbox empty and waits for a wakeup.
-    armed: CachePadded<AtomicBool>,
-    senders: AtomicUsize,
-    receiver_alive: AtomicBool,
+/// What a wakeup needs, shared by the channel's waker and the senders.
+struct Wake {
     /// Blocking (no EFD_NONBLOCK): io_uring would answer EAGAIN on a non-blocking eventfd
     /// instead of waiting. A write blocks only when the counter would overflow, which 1 per
     /// wait never reaches.
     efd: Arc<OwnedFd>,
-    /// The receiver's bell, set once it first waited on a ring. Locked only to wake and to
-    /// (re)bind, never per message.
-    bell: Mutex<Option<BellAddr>>,
+    /// The receiver is going to sleep or asleep. Set before it publishes its waker; cleared by
+    /// the sender that rings it, or by the receiver when it returns. A wakeup while it is clear
+    /// is skipped: the receiver is awake or already rung, and looks again before it sleeps.
+    waiting: CachePadded<AtomicBool>,
     #[cfg(feature = "metrics")]
     counters: Counters,
 }
 
-// SAFETY: messages (`T: Send`) move between threads through the atomics; nothing else in
-// `Shared` is thread-bound.
-unsafe impl<T: Send> Send for Shared<T> {}
-unsafe impl<T: Send> Sync for Shared<T> {}
-
-impl<T> Shared<T> {
-    /// Wake the receiver if it is waiting. Call after the change it must see (a message
-    /// pushed, the last sender gone), which the fence orders before the `armed` check.
-    fn wake_if_armed(&self) {
-        // Pairs with the fence in `EventReceiver::take`: either we see `armed`, or the
-        // receiver sees our change.
-        fence(Ordering::SeqCst);
-        if !self.armed.load(Ordering::Relaxed) || !self.armed.swap(false, Ordering::Acquire) {
-            return;
+impl Wake {
+    /// Ring if the receiver waits, clearing `waiting`: of the wakeups until the receiver
+    /// waits again, only the first rings. SeqCst: pairs with the receiver setting `waiting`
+    /// before it publishes its waker (or before it checks `senders`).
+    fn ring_if_waiting(&self, bell: Option<&BellAddr>) {
+        if self.waiting.load(Ordering::SeqCst) && self.waiting.swap(false, Ordering::SeqCst) {
+            self.ring(bell);
         }
-        let bell = self.bell.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    }
+
+    /// Ring `bell` from the current ring thread, or write the eventfd.
+    fn ring(&self, bell: Option<&BellAddr>) {
         match bell {
-            Some(addr) if doorbell::ring_from_current(&addr, &self.efd) => {
+            Some(addr) if doorbell::ring_from_current(addr, &self.efd) => {
                 metric!(self.counters.ring_wakeups.fetch_add(1, Ordering::Relaxed));
             }
             _ => {
@@ -163,6 +215,188 @@ impl<T> Shared<T> {
                     .fetch_add(1, Ordering::Relaxed));
             }
         }
+    }
+}
+
+/// The receiver's waker in the channel: published before the receiver sleeps, claimed and
+/// rung by the first sender after that.
+struct BellWaker {
+    /// The receiver's doorbell, taken from the publishing `Context` (see [`bell_context`]).
+    bell: Option<BellAddr>,
+    wake: Arc<Wake>,
+}
+
+impl GkWaker for BellWaker {
+    fn prepare(&mut self) {}
+
+    /// Never used: the receiver does not block on the channel.
+    fn park(&self, timeout: Option<Duration>) {
+        let step = Duration::from_micros(200);
+        std::thread::sleep(timeout.map_or(step, |t| t.min(step)));
+    }
+
+    /// Also called when a thread's sender into the channel is dropped: skipped unless the
+    /// receiver waits.
+    fn unpark(&self) {
+        self.wake.ring_if_waiting(self.bell.as_ref());
+    }
+}
+
+impl GkAsyncWaker for BellWaker {
+    /// Called by `poll_recv` before it publishes: take the doorbell the receiver put in the
+    /// waker (exclusive access; the publish orders it before any sender's `unpark`).
+    fn register(&mut self, waker: &Waker) {
+        if waker.vtable() == &BELL_VTABLE {
+            // SAFETY: a waker with this vtable carries a pointer to the receiver's
+            // `Option<BellAddr>`, alive for the `poll_recv` call (see `bell_context`).
+            let addr = unsafe { &*(waker.data() as *const Option<BellAddr>) };
+            self.bell.clone_from(addr);
+        }
+    }
+}
+
+/// A waker that only carries the receiver's doorbell into [`BellWaker::register`]; waking it
+/// does nothing (the channel wakes through `unpark`, never through the task waker).
+static BELL_VTABLE: RawWakerVTable = RawWakerVTable::new(
+    |data| RawWaker::new(data, &BELL_VTABLE),
+    |_| {},
+    |_| {},
+    |_| {},
+);
+
+fn bell_waker(bell: &Option<BellAddr>) -> Waker {
+    // SAFETY: the vtable functions do nothing with the pointer; `register` reads it only while
+    // the receiver that owns it is polling.
+    unsafe {
+        Waker::from_raw(RawWaker::new(
+            bell as *const Option<BellAddr> as *const (),
+            &BELL_VTABLE,
+        ))
+    }
+}
+
+type Chan<T> = GkTreiberChannel<T, BellWaker, ChannelArena>;
+type ChanSender<T> = GkSender<T, BellWaker, ChannelArena>;
+type ChanReceiver<T> = GkReceiver<T, BellWaker, ChannelArena>;
+
+/// Channel ids, for the per-thread sender cache.
+static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+struct Shared<T: Send + 'static> {
+    chan: Chan<T>,
+    id: u64,
+    max: usize,
+    /// Slots a sending thread reserves at once.
+    chunk: usize,
+    /// Written per chunk by senders and the receiver: its own cache line, away from what
+    /// senders read on every send.
+    queued: CachePadded<Queued>,
+    /// `EventSender` handles (the channel's own senders are per thread and cached).
+    senders: AtomicUsize,
+    receiver_alive: AtomicBool,
+    wake: Arc<Wake>,
+    /// The receiver's doorbell for the last sender's drop. Locked when the receiver binds a
+    /// new doorbell and by the last sender's drop only.
+    close_bell: Mutex<Option<BellAddr>>,
+}
+
+struct Queued {
+    /// Messages queued plus slots reserved by senders.
+    count: AtomicUsize,
+    /// `max(initial_capacity, the highest count so far)`.
+    high_water: AtomicU32,
+}
+
+impl<T: Send + 'static> Shared<T> {
+    /// Reserve up to `chunk` slots; `0` when the channel is full.
+    fn reserve(&self) -> usize {
+        let queued = &self.queued.count;
+        let mut q = queued.load(Ordering::Relaxed);
+        loop {
+            let n = self.chunk.min(self.max - q.min(self.max));
+            if n == 0 {
+                return 0;
+            }
+            match queued.compare_exchange_weak(q, q + n, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => {
+                    let hw = &self.queued.high_water;
+                    if hw.load(Ordering::Relaxed) < (q + n) as u32 {
+                        hw.fetch_max((q + n) as u32, Ordering::Relaxed);
+                    }
+                    return n;
+                }
+                Err(now) => q = now,
+            }
+        }
+    }
+
+    fn is_dead(&self) -> bool {
+        !self.receiver_alive.load(Ordering::Relaxed) || self.senders.load(Ordering::Relaxed) == 0
+    }
+}
+
+/// A sending thread's own sender into one channel, with the slots it reserved.
+struct Cached<T: Send + 'static> {
+    tx: ChanSender<T>,
+    credits: usize,
+    shared: Arc<Shared<T>>,
+}
+
+impl<T: Send + 'static> Drop for Cached<T> {
+    fn drop(&mut self) {
+        if self.credits != 0 {
+            self.shared
+                .queued
+                .count
+                .fetch_sub(self.credits, Ordering::Relaxed);
+        }
+    }
+}
+
+trait AnyCached {
+    /// The channel can't be sent to any more (receiver or every `EventSender` gone).
+    fn is_dead(&self) -> bool;
+    fn as_any(&mut self) -> &mut dyn Any;
+}
+
+impl<T: Send + 'static> AnyCached for Cached<T> {
+    fn is_dead(&self) -> bool {
+        self.shared.is_dead()
+    }
+
+    fn as_any(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+thread_local! {
+    /// This thread's senders, by channel id.
+    static SENDERS: RefCell<FastU64Map<Box<dyn AnyCached>>> = RefCell::new(FastU64Map::new());
+}
+
+/// What a send did with the value.
+enum Sent<T> {
+    Ok,
+    Full(T),
+    Closed(T),
+}
+
+/// Send through `c`, reserving slots if it has none.
+fn send_with<T: Send + 'static>(c: &mut Cached<T>, value: T) -> Sent<T> {
+    if c.credits == 0 {
+        c.credits = c.shared.reserve();
+        if c.credits == 0 {
+            return Sent::Full(value);
+        }
+    }
+    match c.tx.try_send(value) {
+        Ok(()) => {
+            c.credits -= 1;
+            Sent::Ok
+        }
+        // Only when the arena can't map more memory.
+        Err(GkTrySendError::Full(v)) => Sent::Full(v),
+        Err(GkTrySendError::Closed(v)) => Sent::Closed(v),
     }
 }
 
@@ -205,27 +439,90 @@ impl<T> fmt::Display for SendError<T> {
 impl<T> std::error::Error for SendError<T> {}
 
 /// The sending half of an [`event_channel`]: `Send + Sync + Clone`, usable from any thread.
-pub struct EventSender<T> {
+pub struct EventSender<T: Send + 'static> {
     shared: Arc<Shared<T>>,
 }
 
-impl<T: Send> EventSender<T> {
-    /// Queue `value` and wake the receiver if it waits. Never blocks and takes no lock (a
-    /// sender that must map a new segment takes the arena's growth lock).
+impl<T: Send + 'static> EventSender<T> {
+    /// Queue `value` and wake the receiver if it waits. Never blocks and takes no lock.
+    ///
+    /// Messages from one thread arrive in the order they were sent (also across clones of the
+    /// sender); messages from different threads are not ordered. The first send from a thread
+    /// creates that thread's sender into this channel (a slab of slots); it is kept until the
+    /// thread exits or, once the channel is closed, until the thread sends into another one.
     ///
     /// From a ring thread the wakeup is a `MSG_RING` submitted with that ring's next tick;
     /// from any other thread it is an eventfd write.
     pub fn send(&self, value: T) -> Result<(), SendError<T>> {
-        let shared = &*self.shared;
+        let shared = &self.shared;
         if !shared.receiver_alive.load(Ordering::Acquire) {
             return Err(SendError::Disconnected(value));
         }
-        if let Err(value) = shared.queue.push(value) {
-            metric!(shared.counters.full.fetch_add(1, Ordering::Relaxed));
-            return Err(SendError::Full(value));
+        let mut value = Some(value);
+        let mut evicted: Vec<Box<dyn AnyCached>> = Vec::new();
+        let sent = SENDERS
+            .try_with(|cache| {
+                let Ok(mut cache) = cache.try_borrow_mut() else {
+                    return None;
+                };
+                if !cache.contains_key(&shared.id) {
+                    let tx = shared.chan.sender().ok()?;
+                    // Senders into closed channels go now (dropped below, outside the borrow:
+                    // dropping one may drop messages, whose `Drop` may send).
+                    let dead: Vec<u64> = cache
+                        .iter()
+                        .filter(|(_, c)| c.is_dead())
+                        .map(|(&id, _)| id)
+                        .collect();
+                    evicted.extend(dead.iter().filter_map(|id| cache.remove(id)));
+                    cache.insert(
+                        shared.id,
+                        Box::new(Cached {
+                            tx,
+                            credits: 0,
+                            shared: shared.clone(),
+                        }),
+                    );
+                }
+                let entry = cache.get_mut(&shared.id)?;
+                let c = entry.as_any().downcast_mut::<Cached<T>>()?;
+                let sent = send_with(c, value.take()?);
+                if matches!(sent, Sent::Closed(_)) {
+                    evicted.extend(cache.remove(&shared.id));
+                }
+                Some(sent)
+            })
+            .ok()
+            .flatten();
+        drop(evicted);
+        let sent = match sent {
+            Some(sent) => sent,
+            // No cache (thread exiting, or a send from inside a cached sender's drop): a
+            // sender of its own for this one message.
+            None => {
+                let value = value.take().expect("value not sent");
+                match shared.chan.sender() {
+                    Ok(tx) => send_with(
+                        &mut Cached {
+                            tx,
+                            credits: 0,
+                            shared: shared.clone(),
+                        },
+                        value,
+                    ),
+                    Err(e) if e == GkTreiberChannelError::CLOSED => Sent::Closed(value),
+                    Err(_) => Sent::Full(value),
+                }
+            }
+        };
+        match sent {
+            Sent::Ok => Ok(()),
+            Sent::Full(v) => {
+                metric!(shared.wake.counters.full.fetch_add(1, Ordering::Relaxed));
+                Err(SendError::Full(v))
+            }
+            Sent::Closed(v) => Err(SendError::Disconnected(v)),
         }
-        shared.wake_if_armed();
-        Ok(())
     }
 
     /// Whether the receiver was dropped.
@@ -234,7 +531,7 @@ impl<T: Send> EventSender<T> {
     }
 }
 
-impl<T> Clone for EventSender<T> {
+impl<T: Send + 'static> Clone for EventSender<T> {
     fn clone(&self) -> Self {
         self.shared.senders.fetch_add(1, Ordering::Relaxed);
         Self {
@@ -243,16 +540,26 @@ impl<T> Clone for EventSender<T> {
     }
 }
 
-impl<T> Drop for EventSender<T> {
+impl<T: Send + 'static> Drop for EventSender<T> {
     fn drop(&mut self) {
-        // The last sender wakes a waiting receiver, so it can return `None`.
-        if self.shared.senders.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.shared.wake_if_armed();
+        // The last sender wakes a waiting receiver, so it can return `None`. SeqCst on both
+        // sides: either we see `waiting`, or the receiver sees `senders == 0` after setting it.
+        if self.shared.senders.fetch_sub(1, Ordering::SeqCst) == 1
+            && self.shared.wake.waiting.load(Ordering::SeqCst)
+        {
+            // Rung at most once (`ring_if_waiting` clears the flag).
+            let bell = self
+                .shared
+                .close_bell
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            self.shared.wake.ring_if_waiting(bell.as_ref());
         }
     }
 }
 
-impl<T> fmt::Debug for EventSender<T> {
+impl<T: Send + 'static> fmt::Debug for EventSender<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EventSender").finish_non_exhaustive()
     }
@@ -277,19 +584,26 @@ pub struct EventChannelStats {
     #[cfg(feature = "metrics")]
     #[cfg_attr(docsrs, doc(cfg(feature = "metrics")))]
     pub full: u64,
-    /// Message slots currently mapped.
+    /// The most messages queued (or reserved by senders) at once so far, at least
+    /// `initial_capacity`.
     pub capacity: u32,
 }
 
 /// The receiving half of an [`event_channel`]. `!Send`: it lives on a runtime thread.
 pub struct EventReceiver<T: Send + 'static> {
     shared: Arc<Shared<T>>,
-    /// The batch being handed out, in send order.
-    consumer: Consumer<T>,
+    rx: ChanReceiver<T>,
+    /// Keeps the channel's sender count above zero, so `poll_recv` always publishes the waker
+    /// (closing is tracked by `EventSender`s).
+    _keepalive: ChanSender<T>,
+    /// Messages received since slots were last given back.
+    taken: usize,
     /// The armed eventfd read. Kept across dropped `recv` futures, so a wakeup is never lost.
     read: Option<EventRead>,
     buf: Option<Box<[u8; 8]>>,
     bell: Option<Doorbell>,
+    /// `bell`'s address, handed to the channel's waker when it is published.
+    bell_addr: Option<BellAddr>,
     _not_send: PhantomData<*mut ()>,
 }
 
@@ -305,6 +619,7 @@ impl<T: Send + 'static> EventReceiver<T> {
     /// short of fd exhaustion of the ring).
     pub async fn recv(&mut self) -> Option<T> {
         loop {
+            self.bind_bell();
             match self.take(true) {
                 Ok(next) => return next,
                 Err(()) => self.wait().await,
@@ -318,35 +633,73 @@ impl<T: Send + 'static> EventReceiver<T> {
         self.take(false).ok().flatten()
     }
 
-    /// `Ok(Some)` a message, `Ok(None)` closed, `Err` empty (armed for a wakeup if `arm`).
+    /// Not waiting any more. Only the receiver writes the flag: look before writing, so the
+    /// line stays shared while it is clear.
+    fn awake(&self) {
+        let waiting = &self.shared.wake.waiting;
+        if waiting.load(Ordering::Relaxed) {
+            waiting.store(false, Ordering::Relaxed);
+        }
+    }
+
+    fn got(&mut self, value: T) -> Option<T> {
+        self.awake();
+        self.taken += 1;
+        if self.taken >= self.shared.chunk {
+            self.give_back();
+        }
+        Some(value)
+    }
+
+    /// Return the slots of received messages.
+    fn give_back(&mut self) {
+        if self.taken != 0 {
+            self.shared
+                .queued
+                .count
+                .fetch_sub(self.taken, Ordering::Relaxed);
+            self.taken = 0;
+        }
+    }
+
+    /// `Ok(Some)` a message, `Ok(None)` closed, `Err` empty (the waker published if `arm`).
     fn take(&mut self, arm: bool) -> Result<Option<T>, ()> {
-        let shared = &*self.shared;
         loop {
-            if let Some(value) = self.consumer.pop(&shared.queue) {
-                return Ok(Some(value));
+            if let Some(value) = self.rx.try_recv() {
+                return Ok(self.got(value));
+            }
+            self.give_back();
+            if self.shared.senders.load(Ordering::Acquire) == 0 {
+                // Every send happened before the last sender's drop: one more look sees it.
+                return Ok(match self.rx.try_recv() {
+                    Some(value) => self.got(value),
+                    None => {
+                        self.awake();
+                        None
+                    }
+                });
             }
             if !arm {
-                if shared.senders.load(Ordering::Acquire) != 0 {
-                    return Err(());
-                }
-                // The last sender may have pushed just before it left: look again.
-                if shared.queue.is_empty() {
-                    return Ok(None);
-                }
-                continue;
+                return Err(());
             }
-
-            shared.armed.store(true, Ordering::Relaxed);
-            // Pairs with the fence in `wake_if_armed`: either the sender sees `armed`, or we
-            // see its message (or its drop) below.
-            fence(Ordering::SeqCst);
-            let closed = shared.senders.load(Ordering::Relaxed) == 0;
-            if !shared.queue.is_empty() || closed {
-                // A sender may still claim `armed` and wake us: a spurious wakeup at most.
-                shared.armed.store(false, Ordering::Relaxed);
-                if closed && shared.queue.is_empty() {
+            // Waiting from here on (before the publish, so whoever claims the waker sees it),
+            // then publish the waker (with our doorbell) and look once more: a sender either
+            // claims it and rings, or we get its message here.
+            self.shared.wake.waiting.store(true, Ordering::SeqCst);
+            let waker = bell_waker(&self.bell_addr);
+            let mut cx = Context::from_waker(&waker);
+            match self.rx.poll_recv(&mut cx) {
+                Poll::Ready(Ok(value)) => return Ok(self.got(value)),
+                // Not with `_keepalive` alive.
+                Poll::Ready(Err(_)) => {
+                    self.awake();
                     return Ok(None);
                 }
+                Poll::Pending => {}
+            }
+            // Pairs with the last sender's drop: either it sees `waiting` and rings, or we see
+            // `senders == 0` and look again.
+            if self.shared.senders.load(Ordering::SeqCst) == 0 {
                 continue;
             }
             return Err(());
@@ -359,22 +712,23 @@ impl<T: Send + 'static> EventReceiver<T> {
             return;
         }
         self.bell = None;
-        match Doorbell::register() {
-            Ok(bell) => {
-                *self.shared.bell.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(bell.addr().clone());
-                self.bell = Some(bell);
-            }
-            // Without a ring handle, senders fall back to the eventfd.
-            Err(_) => *self.shared.bell.lock().unwrap_or_else(|e| e.into_inner()) = None,
+        self.bell_addr = None;
+        if let Ok(bell) = Doorbell::register() {
+            self.bell_addr = Some(bell.addr().clone());
+            self.bell = Some(bell);
         }
+        // Without a ring handle, senders fall back to the eventfd.
+        *self
+            .shared
+            .close_bell
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = self.bell_addr.clone();
     }
 
     async fn wait(&mut self) {
-        self.bind_bell();
         if self.read.is_none() {
             let buf = self.buf.take().unwrap_or_else(|| Box::new([0; 8]));
-            let efd = self.shared.efd.clone();
+            let efd = self.shared.wake.efd.clone();
             let mut data = (buf, efd);
             let sqe =
                 opcode::Read::new(types::Fd(data.1.as_raw_fd()), data.0.as_mut_ptr(), 8).build();
@@ -419,7 +773,7 @@ impl<T: Send + 'static> EventReceiver<T> {
     /// The state (and, with the `metrics` feature, the counters) of this channel.
     pub fn stats(&self) -> EventChannelStats {
         #[cfg(feature = "metrics")]
-        let c = &self.shared.counters;
+        let c = &self.shared.wake.counters;
         EventChannelStats {
             #[cfg(feature = "metrics")]
             eventfd_wakeups: c.eventfd_wakeups.load(Ordering::Relaxed),
@@ -427,7 +781,7 @@ impl<T: Send + 'static> EventReceiver<T> {
             ring_wakeups: c.ring_wakeups.load(Ordering::Relaxed),
             #[cfg(feature = "metrics")]
             full: c.full.load(Ordering::Relaxed),
-            capacity: self.shared.queue.capacity(),
+            capacity: self.shared.queued.high_water.load(Ordering::Relaxed),
         }
     }
 
@@ -440,14 +794,16 @@ impl<T: Send + 'static> EventReceiver<T> {
 impl<T: Send + 'static> Drop for EventReceiver<T> {
     fn drop(&mut self) {
         self.shared.receiver_alive.store(false, Ordering::Release);
-        self.shared.armed.store(false, Ordering::Relaxed);
-        *self.shared.bell.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        // Messages of the current batch are dropped with it; the queue frees the rest once the
-        // senders are gone too.
-        self.consumer.clear(&self.shared.queue);
+        self.shared.wake.waiting.store(false, Ordering::Relaxed);
+        *self
+            .shared
+            .close_bell
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        // `rx` drops the queued messages; senders get `Closed` from now on.
         // Complete the armed read now, rather than leaving it in the ring (or cancelling it).
         if self.read.is_some() {
-            doorbell::write_eventfd(&self.shared.efd);
+            doorbell::write_eventfd(&self.shared.wake.efd);
         }
     }
 }

@@ -26,8 +26,8 @@ use crate::utils::slab::Slab;
 mod ignored;
 mod lifecycle;
 #[cfg(feature = "sync")]
-mod waker;
-#[cfg(feature = "sync")]
+pub(crate) mod waker;
+#[cfg(feature = "signal")]
 pub(crate) use waker::UnparkHandle;
 
 pub(crate) const TIMEOUT_USERDATA: u64 = u64::MAX - 1;
@@ -481,13 +481,13 @@ pub(crate) struct UringInner {
     #[cfg(feature = "sync")]
     eventfd_installed: bool,
 
-    // Waker receiver
+    // Receiver of the remote-waker queue
     #[cfg(feature = "sync")]
-    waker_queue: super::thread::WakerQueue,
+    waker_rx: super::thread::WakerReceiver,
 
-    // Drains `waker_queue`
+    // Keeps the remote-waker queue from running out of senders (never sends)
     #[cfg(feature = "sync")]
-    waker_consumer: super::lf_queue::Consumer<std::task::Waker>,
+    _waker_keepalive: super::thread::WakerSender,
 
     // Uring support ext_arg
     ext_arg: bool,
@@ -571,22 +571,25 @@ impl IoUringDriver {
             }
         };
 
-        // Effectively unbounded: slots are mapped (and faulted in) only as needed.
-        let waker_queue =
-            std::sync::Arc::new(super::lf_queue::LfQueue::new(1024, super::lf_queue::LIMIT)?);
+        let cfg = EnterConfig::new(&uring, opts);
+        // Wakes are posted into the ring itself, except on DEFER_TASKRUN (see `waker`).
+        let post_to = (cfg.setup_flags & SETUP_DEFER_TASKRUN == 0).then(|| uring.as_raw_fd());
+        let shared_waker = std::sync::Arc::new(waker::EventWaker::new(waker, post_to));
+        // Unbounded: nodes live in a lazily mapped arena that grows as needed.
+        let (waker_queue, waker_rx, waker_keepalive) =
+            super::thread::waker_queue(shared_waker.clone())?;
 
         let inner = Rc::new(UnsafeCell::new(UringInner {
             ops: Ops::new(),
             timespec: Timespec::new(),
             ext_arg: uring.params().is_feature_ext_arg(),
-            cfg: EnterConfig::new(&uring, opts),
+            cfg,
             uring,
-            shared_waker: std::sync::Arc::new(waker::EventWaker::new(waker)),
+            shared_waker,
             eventfd_installed: false,
             eventfd_read_dst: [0_u8; 8],
-            waker_queue: waker_queue.clone(),
-            // Wake order does not matter: skip reversing each batch.
-            waker_consumer: super::lf_queue::Consumer::unordered(),
+            waker_rx,
+            _waker_keepalive: waker_keepalive,
             external: Default::default(),
             sqes_consumed: 0,
             #[cfg(feature = "metrics")]
@@ -600,8 +603,6 @@ impl IoUringDriver {
         let thread_id = crate::builder::BUILD_THREAD_ID.with(|id| *id);
         let driver = IoUringDriver { inner, thread_id };
 
-        // Register unpark handle
-        super::thread::register_unpark_handle(thread_id, driver.unpark());
         super::thread::register_waker_sender(thread_id, waker_queue);
         Ok(driver)
     }
@@ -681,7 +682,7 @@ impl IoUringDriver {
         #[cfg(feature = "sync")]
         {
             // Process foreign wakers
-            while let Some(w) = inner.waker_consumer.pop(&inner.waker_queue) {
+            while let Some(w) = inner.waker_rx.try_recv() {
                 w.wake();
                 need_wait = false;
                 metric!(crate::runtime_stats::note_remote_wakes(1));
@@ -693,16 +694,24 @@ impl IoUringDriver {
                     .shared_waker
                     .awake
                     .store(false, std::sync::atomic::Ordering::Release);
-                // Pairs with the fence in `Context::remote_wake`: either the waking thread sees
-                // `awake == false` and writes the eventfd, or the drain below sees its waker.
+                // Pairs with the fence in `EventWaker` users (timer, Ctrl-C): either they see
+                // `awake == false` and write the eventfd, or we see their change.
                 std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-            }
 
-            // Process foreign wakers left
-            while let Some(w) = inner.waker_consumer.pop(&inner.waker_queue) {
-                w.wake();
-                need_wait = false;
-                metric!(crate::runtime_stats::note_remote_wakes(1));
+                // Publish the queue's `DriverWaker` and look once more: either a sender sees it
+                // (and, `awake` being false, writes the eventfd) or we take its waker here. A
+                // waker left published while we are awake costs its claimer no write.
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                if let std::task::Poll::Ready(Ok(w)) = inner.waker_rx.poll_recv(&mut cx) {
+                    w.wake();
+                    need_wait = false;
+                    metric!(crate::runtime_stats::note_remote_wakes(1));
+                    // Take the rest without publishing again.
+                    while let Some(w) = inner.waker_rx.try_recv() {
+                        w.wake();
+                        metric!(crate::runtime_stats::note_remote_wakes(1));
+                    }
+                }
             }
         }
 
@@ -815,7 +824,7 @@ impl Driver for IoUringDriver {
         #[cfg(feature = "sync")]
         {
             let inner = unsafe { &mut *self.inner.get() };
-            while let Some(w) = inner.waker_consumer.pop(&inner.waker_queue) {
+            while let Some(w) = inner.waker_rx.try_recv() {
                 w.wake();
                 metric!(crate::runtime_stats::note_remote_wakes(1));
             }
@@ -1820,15 +1829,16 @@ impl Drop for IoUringDriver {
         // Deregister thread id
         #[cfg(feature = "sync")]
         {
-            use crate::driver::thread::{unregister_unpark_handle, unregister_waker_sender};
-            unregister_unpark_handle(self.thread_id);
-            unregister_waker_sender(self.thread_id);
+            crate::driver::thread::unregister_waker_sender(self.thread_id);
         }
     }
 }
 
 impl Drop for UringInner {
     fn drop(&mut self) {
+        // Wakers on other threads post into the ring by its fd: stop them before it closes.
+        #[cfg(feature = "sync")]
+        self.shared_waker.close_ring();
         // no need to wait for completion, as the kernel will clean up the ring asynchronically.
         let _ = self.uring.submitter().submit();
         if self.cfg.ring_index >= 0 {

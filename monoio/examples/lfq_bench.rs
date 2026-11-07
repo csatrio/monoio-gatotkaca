@@ -229,9 +229,27 @@ fn wake_round(a: &Args, producers: usize) -> Duration {
         // Let the tasks register their wakers before the producers start.
         monoio::task::yield_now().await;
         monoio::task::yield_now().await;
+        #[cfg(feature = "metrics")]
+        monoio::reset_runtime_stats();
         start.set(Some(Instant::now()));
         go.store(true, Ordering::Release);
-        done_rx.await.unwrap()
+        let d = done_rx.await.unwrap();
+        // Scheduler counters of the round (`LFQ_STATS=1`, `metrics` feature).
+        #[cfg(feature = "metrics")]
+        if std::env::var_os("LFQ_STATS").is_some() {
+            let s = monoio::runtime_stats();
+            println!(
+                "STATS wake producers={producers} rounds={} parks={} submits={} polled={} \
+                 remote_wakes={} wakes_per_round={:.1}",
+                s.rounds,
+                s.parks,
+                s.submits,
+                s.tasks_polled,
+                s.remote_wakes,
+                s.remote_wakes as f64 / s.rounds.max(1) as f64
+            );
+        }
+        d
     });
     stop.store(true, Ordering::Relaxed);
     for h in handles {

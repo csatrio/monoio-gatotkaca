@@ -107,29 +107,40 @@ impl Context {
     /// The waker is dropped if that runtime is gone.
     #[cfg(feature = "sync")]
     pub(crate) fn remote_wake(&self, id: usize, mut waker: std::task::Waker) {
-        use crate::driver::unpark::Unpark;
+        use adaptif_gatotkaca_utils::GkTrySendError;
         let mut targets = self.remote_targets.borrow_mut();
         let Some(target) = targets.get(id) else {
             return;
         };
-        // The queue only fills at 2^31 wakers; back off rather than lose a wakeup.
-        while let Err(w) = target.queue.push(waker) {
-            waker = w;
-            std::thread::yield_now();
+        loop {
+            match target.sender.try_send(waker) {
+                Ok(()) => break,
+                // The waker arena could not map more memory: back off rather than lose a
+                // wakeup.
+                Err(GkTrySendError::Full(w)) => {
+                    waker = w;
+                    std::thread::yield_now();
+                }
+                // The runtime is gone (its driver dropped the receiver).
+                Err(GkTrySendError::Closed(w)) => {
+                    targets.evict(id);
+                    // Drop the waker only after the borrow ends: dropping a task may wake.
+                    drop(targets);
+                    drop(w);
+                    return;
+                }
+            }
         }
-        // Pairs with the fence in the driver's park: either we see it is going to sleep, or it
-        // sees our waker when it drains again.
-        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-        let _ = target.unpark.unpark();
+        // No fence or unpark here: the send itself wakes the driver if it published its waker
+        // (see `DriverWaker`).
     }
 }
 
-/// Where to send wakers of another runtime's tasks.
+/// Where to send wakers of another runtime's tasks: this thread's own sender into its
+/// remote-waker queue.
 #[cfg(feature = "sync")]
-#[derive(Clone)]
 pub(crate) struct RemoteTarget {
-    queue: crate::driver::thread::WakerQueue,
-    unpark: crate::driver::UnparkHandle,
+    sender: crate::driver::thread::WakerSender,
 }
 
 /// Per-thread cache of [`RemoteTarget`]s, with the last one used checked first.
@@ -142,24 +153,32 @@ pub(crate) struct RemoteTargets {
 
 #[cfg(feature = "sync")]
 impl RemoteTargets {
-    fn get(&mut self, id: usize) -> Option<&RemoteTarget> {
-        if self.last.as_ref().is_some_and(|(last, _)| *last == id) {
-            return self.last.as_ref().map(|(_, t)| t);
-        }
-        let target = match self.map.get(&(id as u64)) {
-            Some(t) => t.clone(),
-            None => {
-                use crate::driver::thread::{get_unpark_handle, get_waker_sender};
-                let target = RemoteTarget {
-                    queue: get_waker_sender(id)?,
-                    unpark: get_unpark_handle(id)?,
-                };
-                self.map.insert(id as u64, target.clone());
-                target
+    fn get(&mut self, id: usize) -> Option<&mut RemoteTarget> {
+        if !matches!(&self.last, Some((last, _)) if *last == id) {
+            let target = match self.map.remove(&(id as u64)) {
+                Some(t) => t,
+                None => {
+                    use crate::driver::thread::get_waker_sender;
+                    RemoteTarget {
+                        // Registers this thread with the runtime's queue (one slab).
+                        sender: get_waker_sender(id)?.sender().ok()?,
+                    }
+                }
+            };
+            if let Some((old, t)) = self.last.replace((id, target)) {
+                self.map.insert(old as u64, t);
             }
-        };
-        self.last = Some((id, target));
-        self.last.as_ref().map(|(_, t)| t)
+        }
+        self.last.as_mut().map(|(_, t)| t)
+    }
+
+    /// Forget runtime `id` (gone): its sender is dropped.
+    fn evict(&mut self, id: usize) {
+        if matches!(&self.last, Some((last, _)) if *last == id) {
+            self.last = None;
+        } else {
+            self.map.remove(&(id as u64));
+        }
     }
 }
 

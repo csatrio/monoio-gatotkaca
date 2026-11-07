@@ -9,11 +9,12 @@ mod chain;
 pub(crate) mod doorbell;
 mod fixed_buf;
 pub(crate) mod fixed_files;
-pub(crate) mod lf_queue;
+#[cfg_attr(not(feature = "sync"), allow(dead_code))]
+pub(crate) mod gk_arena;
 mod msg_ring;
 pub(crate) mod msghdr_pool;
 pub mod raw;
-mod uring;
+pub(crate) mod uring;
 mod util;
 
 use std::{
@@ -130,7 +131,7 @@ impl Inner {
 }
 
 /// The UnparkHandle.
-#[cfg(feature = "sync")]
+#[cfg(feature = "signal")]
 pub(crate) use self::uring::UnparkHandle;
 
 #[cfg(feature = "signal")]

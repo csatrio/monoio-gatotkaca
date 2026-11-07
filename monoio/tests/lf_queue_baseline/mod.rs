@@ -1,5 +1,5 @@
-//! A lock-free, many-producer queue drained in batches, shared by `uring::event_channel` and the
-//! driver's remote-waker queue.
+//! The crate's former lock-free queue (behind `uring::event_channel` and the remote-waker queue
+//! until both moved to `GkTreiberChannel`), kept as the baseline of `queue_bench`.
 //!
 //! - Messages live in nodes of an mmap'd [`arena`]; a producer takes a free node with one CAS.
 //! - The inbox is a Treiber stack (`adaptif-gatotkaca-utils`): a producer pushes with one CAS,
@@ -108,8 +108,7 @@ impl<T> Consumer<T> {
 
     /// Values come out in any order (newest first within a batch). Cheaper: the batch is not
     /// reversed.
-    // Used by the remote-waker queue (feature `sync`).
-    #[cfg_attr(not(feature = "sync"), allow(dead_code))]
+    #[allow(dead_code)]
     pub(crate) fn unordered() -> Self {
         Self {
             fifo: false,
