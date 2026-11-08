@@ -8,11 +8,23 @@ license.workspace = true
 name = "adaptif-gatotkaca-monoio"
 readme = "README.md"
 repository.workspace = true
-version = "0.9.1"
+version = "0.10.0"
 
 # The library keeps the name `monoio` so `use monoio::..` and the macros keep working.
 [lib]
 name = "monoio"
+
+# docs.rs: every API-bearing feature (not `unstable`, `debug`, the vendored OpenSSL build or the
+# `min-kernel-*` floors), and `--cfg docsrs` for the `doc(cfg(..))` badges. docs.rs builds on
+# x86_64 Linux only: the crate is Linux-only.
+[package.metadata.docs.rs]
+features = [
+    "async-cancel", "bytes", "macros", "utils", "sync", "signal", "signal-termination",
+    "metrics", "zero-copy", "splice", "mkdirat", "unlinkat", "renameat", "symlinkat",
+    "tls-rustls-ring", "tls-native-alpn",
+]
+rustdoc-args = ["--cfg", "docsrs"]
+targets = ["x86_64-unknown-linux-gnu"]
 
 # common dependencies
 [dependencies]

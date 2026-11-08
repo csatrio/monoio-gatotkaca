@@ -1,4 +1,4 @@
-//! Forked from https://github.com/kennytm/async-ctrlc/blob/master/src/lib.rs
+//! Forked from <https://github.com/kennytm/async-ctrlc/blob/master/src/lib.rs>
 
 use std::{
     future::Future,

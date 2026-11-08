@@ -4,6 +4,8 @@ Releases of `adaptif-gatotkaca-monoio` (library name `monoio`), newest first. Th
 
 ## Performance since the fork (rounds 1–3)
 
+For a direct comparison of a release with the fork point under one client, see [BASELINE.md](performance-improvement/BASELINE.md) (0.10.0: the fork's recommended server +17% at 8 connections, +30% at 2000).
+
 Where the runtime stands against upstream Monoio 0.2.4 after the three performance rounds (0.6.0, 0.8.0, 0.9.0). All numbers come from the gatotkaca-transport harness (one pinned core, loopback, Ryzen 5 4600G, Linux 7.0, tokio 1.54.1 as the reference) and the `reqresp`/`smallframes` reproducers in this crate; the gate files under [performance-improvement/](performance-improvement/) hold the full tables. Two things to keep in mind when reading them: upstream 0.2.4 was never run on the harness itself, but 0.5.0's default path submits the same SQEs as upstream (0.3.0–0.5.0 removed drivers and added opt-in APIs), so the first harness run on 0.5.0 is the upstream figure; and each round was measured against the previous release in the same session, so the per-round deltas describe that release's default path and must not be multiplied across rounds. The "against tokio" column is the one that is comparable across the whole period, since tokio was re-run every time.
 
 ### Where it started (0.5.0, default path = upstream)
@@ -33,6 +35,48 @@ Mixed web load, 64 KiB streams × 4096 connections next to 8 KiB json and proxy 
 ¹ `defer_taskrun`, `skip_empty_enter`, `register_ring_fd`, `drain_taskrun(2)`, batch accept, eager acks, multishot receive on a 72 KiB working-set ring (AGENTS.md, "Recommended configuration for request/response servers"). The replication figures in the second column are 0.8.0 with the ring flags of the time (`coop:skipenter`, FINDINGS.md §17), the closest measured stand-in for the upstream path on that load.
 
 In short: upstream monoio was already the faster runtime for bulk transfers and remains so (+42% payload per CPU-second); the rounds removed the cases where it lost, so that small requests next to bulk work, few and many replication connections, and their tail latencies are now at or ahead of tokio from one configuration, and a request/response frame costs about a quarter fewer user-space instructions than in 0.8.0. By the harness's 8% rule most of the replication wins are ties; the losses (−7% to −32%, and the 80× small-request tail) are gone. All of it on loopback and one machine; a real NIC, cold caches and connection churn are still unmeasured ([TODO.md](TODO.md)).
+
+## 0.10.0 (2026-11-09)
+A multi-ring runtime (`RuntimeBuilder::multi_thread()`: one io_uring ring per thread, connections balanced by the kernel with `SO_REUSEPORT`), a shared `spawn_blocking` pool, and defaults chosen from what the running kernel supports. `adaptif-gatotkaca-monoio-macros` 0.3.0 goes with it (its `worker_threads` expansion needs `monoio::multi_thread`). Commits `0.9.1..0.10.0`.
+
+**Changed behaviour**
+- `RuntimeBuilder::new()` picks the ring from the kernel (`RuntimeBuilder::kernel_defaults`, on by default): `register_ring_fd` always; when no ring flag is set by hand, `skip_empty_enter` and, on Linux 6.1+, `defer_taskrun` (with `single_issuer` and `taskrun_flag`) plus `drain_taskrun(2)` — the ring part of the recommended request/response configuration. A `defer_taskrun` ring accepts submissions only from the thread that built it and runs completions only when that thread enters the kernel. `kernel_defaults(false)` gives the plain ring of 0.9.
+- The CQ defaults to `2 * entries`, at least 8192 and at most 65536 (was `2 * entries`), unless `cq_size` or `uring_builder` chose one.
+- Rings without `defer_taskrun` flush the SQ every 32 queued SQEs during a round (`submit_batch`, below); counted in `sq_full_flushes`.
+- `#[monoio::main(worker_threads = n)]` runs on a `multi_thread` runtime: the body runs on every worker (worker 0 is the main thread), the call returns once all returned and re-raises a panic from any worker, which also stops the others (it used to ignore the other threads' panics). With `sync` the workers share one blocking pool.
+- `utils::ThreadPerCore` is built on `multi_thread` (API unchanged, plus `TpcHandle::handle()`): a core whose future returned keeps driving its ring until all have, and a panic on one core stops the others.
+- `blocking::DefaultThreadPool` is a new pool (below); the `threadpool` crate is gone from the dependencies.
+- `RuntimeBuilder` is `Send` whatever the driver type.
+
+**Multi-ring runtime** (`src/multi_thread/`, no feature needed)
+- `RuntimeBuilder::multi_thread()` → `MultiThreadBuilder`: `worker_threads`, thread names and stack size, `on_thread_start/stop/park/unpark`, `pin_threads` (`utils`), `steer_by_cpu`, `share_io_wq`, `listen(addr, ListenerOpts)` (one `SO_REUSEPORT` socket per worker, bound in `build`), `shutdown_grace`, `stop_on_panic` (default on), `blocking_pool` and `remote_spawn` (`sync`).
+- `block_on(|w: WorkerInfo| async { .. })` runs the factory on every worker and returns `Vec<Result<T, WorkerError>>`; `launch(f)` runs worker 0 on a thread too. `Handle::shutdown()` from any thread; `multi_thread::stopping()`; `WorkerError::{Panicked, Stopped, Gone}`.
+- Remote spawn (opt-in, `sync`): `Handle::spawn_on` / `spawn` / `spawn_on_all` send a `Send` closure through the worker's control channel and return a `RemoteJoinHandle`.
+- Connection steering (`SO_INCOMING_CPU`, Linux 6.1+): automatic with pinned rings, on only when every interface the listeners receive on spreads receive processing over the ring CPUs (RPS or RSS); `Handle::steering()` says why it is on or off. `ListenerOpts::incoming_cpu` for sockets bound by hand.
+- `multi_thread_bench` (loopback echo, and `--serve` / `--connect` over a real NIC): 1 / 2 / 4 rings 162–167k / 335–337k / 548–566k msg/s on a Ryzen 5 4600G (client-bound from 4). Over a 1 Gbit single-queue NIC: steering without RPS put every connection on one ring (−57%); with RPS every connection ran on its packet CPU at 4% less server CPU. Details and host tuning (`tcp_migrate_req`, RPS/RFS) in [MULTI-THREAD.md](performance-improvement/MULTI-THREAD.md).
+- Two hangs the test suite found are fixed before release: a panicking `spawn` task left the other workers waiting, and remote tasks parked on a wakeup never resolved their handle after shutdown.
+
+**Blocking pool** (`sync`)
+- `blocking::DefaultThreadPool`: one pool for many runtimes (each clone a producer handle). Queue `Ring` (default: a per-runtime ring adapted from tokio's run queue, strict FIFO per runtime) or `Mpmc` (`GkTreiberMpmc`); tokio's searching/sleeping wake protocol; grows to `max_threads`, shrinks after `keep_alive`. `spawn_blocking` returns `JoinError::Panic` for a panicking closure; `spawn_blocking_mandatory` runs even if queued at shutdown. Loom models of the ring and the wakes. [BLOCKING-POOL.md](performance-improvement/BLOCKING-POOL.md).
+
+**Kernel detection and defaults**
+- `uring::kernel_support()` / `KernelSupport`: what the kernel has (`defer_taskrun`, `futex_wait`, `send_msg_ring`, `msg_ring`, `ext_arg`, `min_timeout`), detected once per process from a throwaway ring, never from the version number.
+- Cargo features `min-kernel-6-1`, `min-kernel-6-7`, `min-kernel-6-13`: those checks become constants, and the first runtime `build()` fails with `Unsupported` on an older kernel.
+- Waking a parked ring from another thread: a plain ring gets a CQE posted with `IORING_REGISTER_SEND_MSG_RING` (6.13+), now also for `event_channel` senders without a ring; a `defer_taskrun` ring keeps an `IORING_OP_FUTEX_WAIT` armed (6.7+) instead of an eventfd read, for the runtime's remote wakes and for `event_channel`; older kernels use the eventfd.
+
+**Ring sizing**
+- `RuntimeBuilder::submit_batch(n)`: flush the SQ once `n` SQEs are queued. Default 32 on rings without `defer_taskrun`, off on `defer_taskrun` rings (there a flush runs deferred task work past `drain_taskrun`'s bound).
+- `DriverStats::cq_overflow_seen`: enters that found CQEs the kernel parked because the CQ was full (`IORING_FEAT_NODROP`); `cq_overflow` only counts dropped ones and stays 0 then.
+
+**Other**: `RuntimeBuilder::on_thread_park` / `on_thread_unpark`. `bench/xversion`, a harness that runs one server source against the fork point and this release ([BASELINE.md](performance-improvement/BASELINE.md)). `reqresp --ring plain` and `--ring batch<N>`; `wake_latency --only et`. The `reqresp`, `smallframes` and `multi_thread_bench` clients give up on a connect that keeps failing instead of hanging the run. docs.rs builds with every API-bearing feature and the feature badges; the README's links point to the repository.
+
+**Measured** (Ryzen 5 4600G, Linux 7.0, loopback)
+- Kernel defaults, `reqresp --path eager`: 2000 connections × 4 KiB 99.7k → 113.4k frames/s (+13.7%), p99 24.4 → 22.8 ms; 8 connections within noise.
+- `submit_batch(32)` on rings without `defer_taskrun`, 2000 connections: plain 100k → 115–119k frames/s, `coop_taskrun` 100–103k → 117k; no effect at 8 connections or next to bulk streams. Ring size (`entries` 256–16384) changes nothing on `defer_taskrun` rings.
+- Wakes into a parked ring, round trip p50: plain thread over `event_channel` 5.4–5.8 → 4.9 µs on both ring kinds; runtime remote wake into a `defer_taskrun` ring 5.70 → 5.25 µs.
+- Against the fork point (upstream 0.2.4, `bench/xversion`, median of three): the fork's recommended server +17% frames/s at 8 connections (p99 111 → 99 µs) and +30% at 2000 (p99 24.7 → 18.0 ms); the same simple server loop +3% at 2000; ring-to-ring and thread-to-ring wakes −15% to −16%.
+
+**Dependencies**: `adaptif-gatotkaca-utils` 0.14.0 → 0.15.0; `threadpool` only as a dev-dependency (benchmark baseline).
 
 ## 0.9.1 (2026-11-08)
 Both cross-thread queues move to `GkTreiberChannel` from `adaptif-gatotkaca-utils` 0.14.0, and a parked runtime is woken without its eventfd where that is faster. No API removed; `event_channel`'s ordering and `stats().capacity` change meaning (below). Commits `fa0a331`..HEAD.

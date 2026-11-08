@@ -10,7 +10,7 @@ This is a stripped-down fork of [Monoio](https://github.com/bytedance/monoio) by
 - IO takes ownership of buffers, which io_uring requires. Calls return `(result, buffer)`.
 - Intended for IO-bound servers such as proxies and load balancers. It is not a general-purpose replacement for Tokio: with very unbalanced workloads some cores sit idle and Tokio's work stealing can do better.
 
-For the design, feature flags and configuration, see [AGENTS.md](AGENTS.md).
+For the design, feature flags and configuration, see [AGENTS.md](https://github.com/csatrio/monoio-gatotkaca/blob/main/AGENTS.md).
 
 ## Requirements
 - Rust 1.85 or newer (nightly only for the `unstable` feature).
@@ -27,7 +27,7 @@ For the design, feature flags and configuration, see [AGENTS.md](AGENTS.md).
 ## Quick start
 ```toml
 [dependencies]
-adaptif-gatotkaca-monoio = "0.9"
+adaptif-gatotkaca-monoio = "0.10"
 ```
 The library is still named `monoio`, so code says `use monoio::...` and `#[monoio::main]`.
 
@@ -66,14 +66,14 @@ async fn echo(mut stream: TcpStream) -> std::io::Result<()> {
     }
 }
 ```
-Try it with `nc 127.0.0.1 50002`. More runnable programs live in [examples/](examples/) and, for load reproducers (`fairness`, `smallframes`, `reqresp`, `thread_per_core`), in `monoio/examples/`.
+Try it with `nc 127.0.0.1 50002`. More runnable programs live in [examples/](https://github.com/csatrio/monoio-gatotkaca/tree/main/examples/) and, for load reproducers (`fairness`, `smallframes`, `reqresp`, `thread_per_core`), in `monoio/examples/`.
 
 ## Using it
 - **Runtime options.** Build one with `RuntimeBuilder` or configure `#[monoio::main(...)]` with `entries`, `timer_enabled` and `worker_threads`. The timer is off by default, and `monoio::time` panics unless you enable it.
 - **Multiple cores.** One runtime (one io_uring ring) per thread, all running the same server code: see [Multi-ring servers](#multi-ring-servers) below. `worker_threads = n` in the macro uses it, and `monoio::utils::ThreadPerCore` is the pinned, one-per-CPU variant.
 - **Talking between tasks.** Within a thread use [local-sync](https://crates.io/crates/local-sync). Between runtime threads use `monoio::uring::msg_ring` (`IORING_OP_MSG_RING`); from any thread into a runtime thread, `monoio::uring::event_channel()`. Neither needs the `sync` feature; with it, any async channel or atomics work too.
 - **Timeouts and cancellation.** Dropping a future does not reliably cancel the kernel operation. Use the `Cancelable*` IO traits with `Canceller`/`CancelHandle`, then await the future to get your buffer back. A cancelled op may still have completed, so check for `ECANCELED` (os error 125). `TcpStream::read_with_deadline`/`write_with_deadline` attach a kernel link timeout without the timer; with the timer, `monoio::time::Deadline` is one re-armable timer per connection for request deadlines.
-- **Servers.** Accept with `listener.accept_batch_into(..)` (a multishot accept kept in the listener), not one `accept()` per loop round. For request/response loops see "Recommended configuration for request/response servers" in [AGENTS.md](AGENTS.md): the ring part (`defer_taskrun`, `drain_taskrun(2)`) is the default on Linux 6.1+, the rest (replies through `send_eager`, ...) is up to the server.
+- **Servers.** Accept with `listener.accept_batch_into(..)` (a multishot accept kept in the listener), not one `accept()` per loop round. For request/response loops see "Recommended configuration for request/response servers" in [AGENTS.md](https://github.com/csatrio/monoio-gatotkaca/blob/main/AGENTS.md): the ring part (`defer_taskrun`, `drain_taskrun(2)`) is the default on Linux 6.1+, the rest (replies through `send_eager`, ...) is up to the server.
 - **Raw io_uring.** The `io_uring` and `libc` crates are re-exported (`monoio::io_uring`, `monoio::uring::libc`, plus `monoio::uring::{opcode, squeue, cqueue, types, IoUring, Probe}`), so you don't need your own dependency on them. The same goes for TLS: `monoio::tls::rustls::rustls` and `monoio::tls::native::native_tls`. For operations the crate doesn't wrap, `monoio::uring::submit(sqe, data)` (unsafe) queues any `io_uring::squeue::Entry` and resolves to `(Cqe, data)`. `monoio::uring::with_ring(|ring| ..)` (unsafe) gives you the underlying `IoUring` for registering files or probing opcodes. Both are also methods on `IoUringDriver`, reachable with `Runtime::driver()`. The SQE must point into heap memory owned by `data`; to use multishot or other ops yourself, push SQEs inside `with_ring` tagged with `monoio::uring::user_data(id)` and receive their completions with `monoio::uring::set_cqe_hook(|id, cqe| ..)`. Never reap the completion queue yourself.
 - **Provided buffers and shared worker pool.** `monoio::uring::BufRing` registers a kernel-selected buffer pool (`IOSQE_BUFFER_SELECT`, Linux 5.19+): `stream.recv_multi(&ring)` receives into it, or submit a `Recv`/`RecvMulti` with the ring's group yourself and call `ring.take(cqe)` for the data. `RuntimeBuilder::attach_wq(fd)` shares the io-wq of another runtime (`IORING_SETUP_ATTACH_WQ`). Both work with the timer enabled.
 - **Registered (fixed) buffers.** `monoio::uring::FixedBufPool::new(count, size)` registers a pool (Linux 5.13+); `pool.get()` gives a `FixedBuf` for `File::read_fixed_at`/`write_fixed_at` and `TcpStream::recv_fixed`/`send_fixed`. Fixed files: `RuntimeBuilder::with_fixed_files(n)` and `stream.register_fixed()`, or `listener.accept_direct()`/`accept_batch_direct_into(..)` for sockets with no fd at all.
@@ -128,10 +128,10 @@ By default the kernel spreads connections over the rings by hashing their addres
   sysctl -w net.ipv4.tcp_migrate_req=1                       # a closing ring's queued connections move to another ring
   ```
   RFS alone, without steering, gave the same CPU saving in our test.
-- **Details.** Measurements are in [docs/performance-improvement/MULTI-THREAD.md](docs/performance-improvement/MULTI-THREAD.md), and the API is in [AGENTS.md](AGENTS.md).
+- **Details.** Measurements are in [docs/performance-improvement/MULTI-THREAD.md](https://github.com/csatrio/monoio-gatotkaca/blob/main/docs/performance-improvement/MULTI-THREAD.md), and the API is in [AGENTS.md](https://github.com/csatrio/monoio-gatotkaca/blob/main/AGENTS.md).
 
 ## Cargo features
-Defaults: `async-cancel`, `bytes`, `macros`, `utils`. Optional: `sync`, `signal`, `signal-termination`, `zero-copy`, `splice`, `mkdirat`, `unlinkat`, `renameat`, `symlinkat`, `metrics` (driver and scheduler counters; off for production builds), `min-kernel-6-1` / `min-kernel-6-7` / `min-kernel-6-13` (assume that kernel, drop the fallbacks), `debug`, `unstable`, and TLS: `tls-rustls` (with `tls-rustls-ring` or `tls-rustls-aws-lc-rs` for the crypto provider), `tls-native`, `tls-native-alpn`, `tls-native-vendored` (`monoio::tls`, see the `tls-*` examples). See [AGENTS.md](AGENTS.md) for what each one does and its kernel requirement.
+Defaults: `async-cancel`, `bytes`, `macros`, `utils`. Optional: `sync`, `signal`, `signal-termination`, `zero-copy`, `splice`, `mkdirat`, `unlinkat`, `renameat`, `symlinkat`, `metrics` (driver and scheduler counters; off for production builds), `min-kernel-6-1` / `min-kernel-6-7` / `min-kernel-6-13` (assume that kernel, drop the fallbacks), `debug`, `unstable`, and TLS: `tls-rustls` (with `tls-rustls-ring` or `tls-rustls-aws-lc-rs` for the crypto provider), `tls-native`, `tls-native-alpn`, `tls-native-vendored` (`monoio::tls`, see the `tls-*` examples). See [AGENTS.md](https://github.com/csatrio/monoio-gatotkaca/blob/main/AGENTS.md) for what each one does and its kernel requirement.
 
 ## Development
 ```sh
@@ -141,10 +141,10 @@ cargo run -p monoio-examples --example echo
 ```
 
 ## Documentation
-- [AGENTS.md](AGENTS.md): design, APIs, feature flags and configuration.
-- [docs/RELEASES.md](docs/RELEASES.md): what each release changed.
-- [docs/TODO.md](docs/TODO.md): open work and known limits.
-- [docs/performance-improvement/](docs/performance-improvement/): the performance rounds, each with a spec (`ROUNDn.md`), a work plan (`ROUNDn-PLAN.md`) and the gate results (`roundn/G*.md`).
+- [AGENTS.md](https://github.com/csatrio/monoio-gatotkaca/blob/main/AGENTS.md): design, APIs, feature flags and configuration.
+- [docs/RELEASES.md](https://github.com/csatrio/monoio-gatotkaca/blob/main/docs/RELEASES.md): what each release changed.
+- [docs/TODO.md](https://github.com/csatrio/monoio-gatotkaca/blob/main/docs/TODO.md): open work and known limits.
+- [docs/performance-improvement/](https://github.com/csatrio/monoio-gatotkaca/tree/main/docs/performance-improvement/): the performance rounds, each with a spec (`ROUNDn.md`), a work plan (`ROUNDn-PLAN.md`) and the gate results (`roundn/G*.md`).
 
 ## Related projects
 - [local-sync](https://github.com/monoio-rs/local-sync): thread-local channels.
@@ -152,6 +152,6 @@ cargo run -p monoio-examples --example echo
 - [monoio-codec](https://github.com/monoio-rs/monoio-codec): codec utilities.
 
 ## Credits and license
-This crate is a modified fork of [Monoio](https://github.com/bytedance/monoio), Copyright (c) 2024 Monoio Contributors, and its TLS support is derived from [monoio-tls](https://github.com/monoio-rs/monoio-tls). Both are licensed under MIT or Apache-2.0, as is this crate: see [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE). Code derived from Mio, Tokio, Tokio-uring, Futures-rs and Slab is covered by [LICENSE-THIRD-PARTY](LICENSE-THIRD-PARTY). [NOTICE](./NOTICE) lists the changes made to the original.
+This crate is a modified fork of [Monoio](https://github.com/bytedance/monoio), Copyright (c) 2024 Monoio Contributors, and its TLS support is derived from [monoio-tls](https://github.com/monoio-rs/monoio-tls). Both are licensed under MIT or Apache-2.0, as is this crate: see [LICENSE-MIT](https://github.com/csatrio/monoio-gatotkaca/blob/main/LICENSE-MIT) and [LICENSE-APACHE](https://github.com/csatrio/monoio-gatotkaca/blob/main/LICENSE-APACHE). Code derived from Mio, Tokio, Tokio-uring, Futures-rs and Slab is covered by [LICENSE-THIRD-PARTY](https://github.com/csatrio/monoio-gatotkaca/blob/main/LICENSE-THIRD-PARTY). [NOTICE](https://github.com/csatrio/monoio-gatotkaca/blob/main/NOTICE) lists the changes made to the original.
 
 Maintained by [csatrio](https://github.com/csatrio) for [Adaptif](https://www.adaptif.co.id).

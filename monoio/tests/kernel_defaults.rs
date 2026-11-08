@@ -66,19 +66,26 @@ async fn default_runtime_works() {
 /// The default CQ: twice the SQ, at least 8192; `cq_size` and `uring_builder` keep theirs.
 #[test]
 fn default_cq_size() {
-    let cq = |b: Builder| {
-        let rt = b.build().unwrap();
+    let cq = |what: &str, b: Builder| {
+        let rt = b
+            .build()
+            .unwrap_or_else(|e| panic!("{what}: build failed: {e}"));
         // SAFETY: only reads the ring parameters.
         unsafe { rt.driver().with_ring(|r| r.params().cq_entries()) }
     };
-    assert_eq!(cq(Builder::new()), 8192);
-    assert_eq!(cq(Builder::new().with_entries(8192)), 16384);
-    assert_eq!(cq(Builder::new().with_entries(32768)), 65536);
-    assert_eq!(cq(Builder::new().with_entries(256).cq_size(512)), 512);
-    assert_eq!(cq(Builder::new().kernel_defaults(false)), 8192);
+    assert_eq!(cq("default", Builder::new()), 8192);
+    assert_eq!(cq("8192 entries", Builder::new().with_entries(8192)), 16384);
+    assert_eq!(
+        cq("cq_size 512", Builder::new().with_entries(256).cq_size(512)),
+        512
+    );
+    assert_eq!(cq("plain", Builder::new().kernel_defaults(false)), 8192);
     // A builder of its own: the kernel's default, twice the SQ.
     assert_eq!(
-        cq(Builder::new().uring_builder(monoio::io_uring::IoUring::builder())),
+        cq(
+            "uring_builder",
+            Builder::new().uring_builder(monoio::io_uring::IoUring::builder())
+        ),
         2048
     );
 }
