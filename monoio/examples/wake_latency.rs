@@ -9,6 +9,11 @@
 //! - `tr`: a plain thread (first of `--peer-cpus`) wakes a task on a parked runtime and spins
 //!   until the task answers through an atomic. Reports the round trip (one wake, one store).
 //!
+//! - `et`: a plain thread sends a `u64` over an `event_channel` into a parked runtime and spins
+//!   until the receiving task answers through an atomic, once per `--wake` mode: `auto`
+//!   (`IORING_REGISTER_SEND_MSG_RING`, eventfd on `defer_taskrun` rings), `eventfd`, `futex`
+//!   (`IORING_OP_FUTEX_WAIT`).
+//!
 //! `--ring defer` builds the runtimes with `defer_taskrun`.
 //!
 //! ```text
@@ -36,6 +41,7 @@ struct Args {
     rounds: usize,
     which: Vec<String>,
     defer: bool,
+    wake: Vec<String>,
 }
 
 fn parse() -> Args {
@@ -44,8 +50,15 @@ fn parse() -> Args {
         peer_cpus: vec![3],
         iters: 200_000,
         rounds: 5,
-        which: vec!["pp".into(), "rr".into(), "ec".into(), "tr".into()],
+        which: vec![
+            "pp".into(),
+            "rr".into(),
+            "ec".into(),
+            "tr".into(),
+            "et".into(),
+        ],
         defer: false,
+        wake: vec!["eventfd".into(), "auto".into(), "futex".into()],
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -57,6 +70,7 @@ fn parse() -> Args {
             "--rounds" => a.rounds = v.parse().unwrap(),
             "--only" => a.which = v.split(',').map(String::from).collect(),
             "--ring" => a.defer = v == "defer",
+            "--wake" => a.wake = v.split(',').map(String::from).collect(),
             _ => panic!("unknown argument {k}"),
         }
     }
@@ -215,6 +229,48 @@ fn tr_round(a: &Args) -> Vec<u64> {
     times
 }
 
+/// Round-trip times of `et` with wake mode `mode`, in nanoseconds.
+fn et_round(a: &Args, mode: monoio::uring::EventWakeMode) -> Vec<u64> {
+    let pong = Arc::new(AtomicBool::new(false));
+    let iters = a.iters;
+    let (give, take) = std::sync::mpsc::channel();
+    let driver = {
+        let pong = pong.clone();
+        let cpu = a.cpu;
+        thread::spawn(move || {
+            pin(cpu);
+            let (tx, mut rx) = monoio::uring::EventChannelBuilder::new()
+                .wake_mode(mode)
+                .build::<u64>()
+                .unwrap();
+            give.send(tx).unwrap();
+            runtime().block_on(async move {
+                while rx.recv().await.is_some() {
+                    pong.store(true, Ordering::Release);
+                }
+            })
+        })
+    };
+    let tx = take.recv().unwrap();
+    let mut times = Vec::with_capacity(iters);
+    for i in 0..iters as u64 {
+        let t = Instant::now();
+        tx.send(i).unwrap();
+        while !pong.swap(false, Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+        times.push(t.elapsed().as_nanos() as u64);
+        // Give the runtime time to park again, so every wake finds it asleep.
+        let idle = Instant::now();
+        while idle.elapsed() < Duration::from_micros(20) {
+            std::hint::spin_loop();
+        }
+    }
+    drop(tx);
+    driver.join().unwrap();
+    times
+}
+
 /// Round-trip times of `pp`: two plain threads waking each other with `Thread::unpark` (a
 /// futex), the floor for any wake of a sleeping thread.
 fn pp_round(a: &Args) -> Vec<u64> {
@@ -299,5 +355,19 @@ fn main() {
         pin(a.peer_cpus[0]);
         let rounds = (0..a.rounds).map(|_| tr_round(&a)).collect();
         report("tr", rounds);
+    }
+    if a.which.iter().any(|w| w == "et") {
+        use monoio::uring::EventWakeMode;
+        pin(a.peer_cpus[0]);
+        for w in &a.wake {
+            let mode = match w.as_str() {
+                "auto" => EventWakeMode::Auto,
+                "eventfd" => EventWakeMode::Eventfd,
+                "futex" => EventWakeMode::Futex,
+                _ => panic!("unknown --wake {w}"),
+            };
+            let rounds = (0..a.rounds).map(|_| et_round(&a, mode)).collect();
+            report(&format!("et-{w}"), rounds);
+        }
     }
 }

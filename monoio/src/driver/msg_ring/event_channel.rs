@@ -68,6 +68,23 @@ const MAX_SLAB: usize = 256;
 pub struct EventChannelBuilder {
     initial: u32,
     max: u32,
+    mode: EventWakeMode,
+}
+
+/// How a thread without a ring wakes a sleeping receiver (experimental, for benchmarks).
+/// Senders on ring threads always queue a `MSG_RING` SQE.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EventWakeMode {
+    /// `IORING_REGISTER_SEND_MSG_RING` (Linux 6.13+) into the receiver's ring, the eventfd on
+    /// `DEFER_TASKRUN` receivers and older kernels.
+    #[default]
+    Auto,
+    /// Always the eventfd (the receiver keeps a read armed on it).
+    Eventfd,
+    /// The receiver keeps an `IORING_OP_FUTEX_WAIT` armed (Linux 6.7+); senders store and
+    /// `FUTEX_WAKE`.
+    Futex,
 }
 
 impl Default for EventChannelBuilder {
@@ -89,6 +106,7 @@ impl EventChannelBuilder {
         Self {
             initial: Self::DEFAULT_INITIAL_CAPACITY,
             max: Self::DEFAULT_MAX_CAPACITY,
+            mode: EventWakeMode::Auto,
         }
     }
 
@@ -102,6 +120,13 @@ impl EventChannelBuilder {
     /// The most messages that can be queued at once (at most 2^31).
     pub fn max_capacity(mut self, slots: u32) -> Self {
         self.max = slots;
+        self
+    }
+
+    /// How threads without a ring wake the receiver (experimental, for benchmarks).
+    #[doc(hidden)]
+    pub fn wake_mode(mut self, mode: EventWakeMode) -> Self {
+        self.mode = mode;
         self
     }
 
@@ -120,6 +145,8 @@ impl EventChannelBuilder {
             // SAFETY: `fd` is a fresh fd we own.
             efd: GkSharedFd::new(unsafe { OwnedFd::from_raw_fd(fd) }),
             waiting: CachePadded::new(AtomicBool::new(false)),
+            mode: self.mode,
+            futex: AtomicU32::new(0),
             #[cfg(feature = "metrics")]
             counters: Counters::default(),
         });
@@ -181,7 +208,7 @@ struct Counters {
 }
 
 /// What a wakeup needs, shared by the channel's waker and the senders.
-struct Wake {
+pub(crate) struct Wake {
     ref_count: AtomicU32,
     /// Blocking (no EFD_NONBLOCK): io_uring would answer EAGAIN on a non-blocking eventfd
     /// instead of waiting. A write blocks only when the counter would overflow, which 1 per
@@ -191,6 +218,11 @@ struct Wake {
     /// the sender that rings it, or by the receiver when it returns. A wakeup while it is clear
     /// is skipped: the receiver is awake or already rung, and looks again before it sleeps.
     waiting: CachePadded<AtomicBool>,
+    mode: EventWakeMode,
+    /// `EventWakeMode::Futex`: the word the receiver's `FUTEX_WAIT` waits on while it is 0. A
+    /// sender stores 1 and wakes it; the receiver stores 0 when the wait completes, before it
+    /// sets `waiting` again.
+    futex: AtomicU32,
     #[cfg(feature = "metrics")]
     counters: Counters,
 }
@@ -201,26 +233,46 @@ impl Wake {
     /// Ring if the receiver waits, clearing `waiting`: of the wakeups until the receiver
     /// waits again, only the first rings. SeqCst: pairs with the receiver setting `waiting`
     /// before it publishes its waker (or before it checks `senders`).
-    fn ring_if_waiting(&self, bell: Option<&BellAddr>) {
-        if self.waiting.load(Ordering::SeqCst) && self.waiting.swap(false, Ordering::SeqCst) {
-            self.ring(bell);
+    fn ring_if_waiting(this: &GkRefCounted<Self>, bell: Option<&BellAddr>) {
+        if this.waiting.load(Ordering::SeqCst) && this.waiting.swap(false, Ordering::SeqCst) {
+            Self::ring(this, bell);
         }
     }
 
-    /// Ring `bell` from the current ring thread, or write the eventfd.
-    fn ring(&self, bell: Option<&BellAddr>) {
-        match bell {
-            Some(addr) if doorbell::ring_from_current(addr, &self.efd) => {
-                metric!(self.counters.ring_wakeups.fetch_add(1, Ordering::Relaxed));
-            }
-            _ => {
-                doorbell::write_eventfd(&self.efd);
-                metric!(self
-                    .counters
-                    .eventfd_wakeups
-                    .fetch_add(1, Ordering::Relaxed));
+    /// Ring `bell` from the current ring thread, else (mode `Auto`) post it into the
+    /// receiver's ring, else the fallback (eventfd or futex).
+    fn ring(this: &GkRefCounted<Self>, bell: Option<&BellAddr>) {
+        if let Some(addr) = bell {
+            if doorbell::ring_from_current(addr, this)
+                || (this.mode == EventWakeMode::Auto && doorbell::ring_remote(addr))
+            {
+                metric!(this.counters.ring_wakeups.fetch_add(1, Ordering::Relaxed));
+                return;
             }
         }
+        this.signal_fallback();
+    }
+
+    /// Wake the receiver's armed wait: an eventfd write, or (mode `Futex`) a futex wake.
+    pub(crate) fn signal_fallback(&self) {
+        if self.mode == EventWakeMode::Futex {
+            self.futex.store(1, Ordering::Release);
+            // SAFETY: a futex wake on a live `u32` of this process.
+            unsafe {
+                libc::syscall(
+                    libc::SYS_futex,
+                    self.futex.as_ptr(),
+                    libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
+                    1,
+                )
+            };
+        } else {
+            doorbell::write_eventfd(&self.efd);
+        }
+        metric!(self
+            .counters
+            .eventfd_wakeups
+            .fetch_add(1, Ordering::Relaxed));
     }
 }
 
@@ -244,7 +296,7 @@ impl GkWaker for BellWaker {
     /// Also called when a thread's sender into the channel is dropped: skipped unless the
     /// receiver waits.
     fn unpark(&self) {
-        self.wake.ring_if_waiting(self.bell.as_ref());
+        Wake::ring_if_waiting(&self.wake, self.bell.as_ref());
     }
 }
 
@@ -563,7 +615,7 @@ impl<T: Send + 'static> Drop for EventSender<T> {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            self.shared.wake.ring_if_waiting(bell.as_ref());
+            Wake::ring_if_waiting(&self.shared.wake, bell.as_ref());
         }
     }
 }
@@ -574,7 +626,7 @@ impl<T: Send + 'static> fmt::Debug for EventSender<T> {
     }
 }
 
-type EventRead = RawOp<(Box<[u8; 8]>, GkRefCounted<GkSharedFd>)>;
+type EventRead = RawOp<(Box<[u8; 8]>, GkRefCounted<Wake>)>;
 
 /// State and counters of an [`event_channel`]. The counters (all fields but `capacity`) need
 /// the `metrics` feature.
@@ -737,12 +789,17 @@ impl<T: Send + 'static> EventReceiver<T> {
     async fn wait(&mut self) {
         if self.read.is_none() {
             let buf = self.buf.take().unwrap_or_else(|| Box::new([0; 8]));
-            let efd = self.shared.wake.efd.clone();
-            let mut data = (buf, efd);
-            let sqe =
-                opcode::Read::new(types::Fd(data.1.as_raw_fd()), data.0.as_mut_ptr(), 8).build();
-            // SAFETY: the SQE points into the boxed buffer owned by `data`, which also keeps the
-            // eventfd open; a read is single-shot and returns no fd.
+            let wake = self.shared.wake.clone();
+            let mut data = (buf, wake);
+            let sqe = if data.1.mode == EventWakeMode::Futex {
+                // FUTEX2_SIZE_U32 | FUTEX2_PRIVATE
+                const FLAGS: u32 = 0x02 | 128;
+                opcode::FutexWait::new(data.1.futex.as_ptr(), 0, u32::MAX as u64, FLAGS).build()
+            } else {
+                opcode::Read::new(types::Fd(data.1.efd.as_raw_fd()), data.0.as_mut_ptr(), 8).build()
+            };
+            // SAFETY: the SQE points into the boxed buffer or the futex word, both owned by
+            // `data`, which also keeps the eventfd open; both ops are single-shot, no fd.
             let op = unsafe { raw::submit(sqe, data) }.expect("event_channel: submit read");
             self.read = Some(op);
         }
@@ -754,14 +811,17 @@ impl<T: Send + 'static> EventReceiver<T> {
                 }
             }
             let op = self.read.as_mut().expect("armed read");
-            let (cqe, (buf, _)) = std::task::ready!(std::pin::Pin::new(op).poll(cx));
+            let (cqe, (buf, wake)) = std::task::ready!(std::pin::Pin::new(op).poll(cx));
             self.read = None;
             self.buf = Some(buf);
+            // Before `waiting` is set again: a sender that rings after that stores 1 later,
+            // and the next wait sees it (EAGAIN) instead of sleeping.
+            wake.futex.store(0, Ordering::Relaxed);
             match cqe.res() {
                 r if r >= 0 => {}
                 r if r == -libc::EINTR || r == -libc::EAGAIN || r == -libc::ECANCELED => {}
                 r => panic!(
-                    "event_channel: eventfd read failed: {}",
+                    "event_channel: wait failed: {}",
                     io::Error::from_raw_os_error(-r)
                 ),
             }
@@ -810,9 +870,9 @@ impl<T: Send + 'static> Drop for EventReceiver<T> {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
         // `rx` drops the queued messages; senders get `Closed` from now on.
-        // Complete the armed read now, rather than leaving it in the ring (or cancelling it).
+        // Complete the armed wait now, rather than leaving it in the ring (or cancelling it).
         if self.read.is_some() {
-            doorbell::write_eventfd(&self.shared.wake.efd);
+            self.shared.wake.signal_fallback();
         }
     }
 }

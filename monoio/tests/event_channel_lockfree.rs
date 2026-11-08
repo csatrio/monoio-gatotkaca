@@ -311,3 +311,62 @@ async fn ping_pong_never_loses_a_wakeup() {
     .expect("lost wakeup: receiver hung");
     t.join().unwrap();
 }
+
+/// The ping-pong of a plain thread with a receiver, for each way a plain thread can wake it,
+/// on a default ring and on a `defer_taskrun` ring; then the receiver dropped while its wait is
+/// armed.
+#[test]
+fn every_wake_mode_never_loses_a_wakeup() {
+    use uring::EventWakeMode;
+    const ROUNDS: u32 = 5_000;
+    for defer in [false, true] {
+        for mode in [
+            EventWakeMode::Auto,
+            EventWakeMode::Eventfd,
+            EventWakeMode::Futex,
+        ] {
+            let b = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new();
+            let mut rt = if defer { b.defer_taskrun() } else { b }.build().unwrap();
+            rt.block_on(async move {
+                let (tx, mut rx) = uring::EventChannelBuilder::new()
+                    .wake_mode(mode)
+                    .build::<u32>()
+                    .unwrap();
+                let (ack_tx, ack_rx) = std::sync::mpsc::channel::<u32>();
+                let t = thread::spawn(move || {
+                    for i in 0..ROUNDS {
+                        tx.send(i).unwrap();
+                        assert_eq!(ack_rx.recv().unwrap(), i);
+                    }
+                    tx
+                });
+                for i in 0..ROUNDS {
+                    assert_eq!(rx.recv().await, Some(i), "{mode:?} defer={defer}");
+                    ack_tx.send(i).unwrap();
+                }
+                let tx = t.join().unwrap();
+                // Closing wakes a waiting receiver too.
+                let t = thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(5));
+                    drop(tx);
+                });
+                assert_eq!(rx.recv().await, None, "{mode:?} defer={defer}");
+                t.join().unwrap();
+                // Arm a wait, then drop the receiver with it armed.
+                let (_tx, mut rx) = uring::EventChannelBuilder::new()
+                    .wake_mode(mode)
+                    .build::<u32>()
+                    .unwrap();
+                {
+                    let mut fut = std::pin::pin!(rx.recv());
+                    std::future::poll_fn(|cx| {
+                        assert!(std::future::Future::poll(fut.as_mut(), cx).is_pending());
+                        std::task::Poll::Ready(())
+                    })
+                    .await;
+                }
+                drop(rx);
+            });
+        }
+    }
+}

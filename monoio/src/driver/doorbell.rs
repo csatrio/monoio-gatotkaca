@@ -4,18 +4,24 @@
 //! `MSG_RING` whose target `user_data` names the bell; the target's tick wakes the bell's task.
 //! On the receiver's own ring the bell is rung directly. The sender's own completion of the
 //! `MSG_RING` comes back to its ring: on failure the caller's fallback (an eventfd write) runs.
+//! A thread without a ring rings with `IORING_REGISTER_SEND_MSG_RING` (Linux 6.13+,
+//! [`ring_remote`]), except on `DEFER_TASKRUN` receivers.
 
 use std::{
-    os::fd::{AsRawFd, OwnedFd},
+    os::fd::{AsRawFd, OwnedFd, RawFd},
     rc::Rc,
+    sync::atomic::{AtomicU8, Ordering},
     task::{Context, Poll, Waker},
 };
 
 use io_uring::{opcode, types};
 
-use crate::utils::gk_rc::{GkRefCounted, GkSharedFd};
+use crate::utils::gk_rc::GkRefCounted;
 
-use super::{msg_ring::RingHandle, Inner, CURRENT};
+use super::{
+    msg_ring::{RingHandle, Wake},
+    Inner, CURRENT,
+};
 
 /// `user_data` prefix of a bell message on the target ring (low 32 bits: the bell slot).
 pub(crate) const BELL_PREFIX: u64 = 0b1101 << 60;
@@ -40,10 +46,10 @@ struct Bell {
 }
 
 /// Kept until the sender's `MSG_RING` completes: the target ring fd stays open, and on failure
-/// the eventfd is written instead.
+/// the channel's fallback wakeup (eventfd or futex) runs instead.
 struct PendingBell {
     _target: RingHandle,
-    fallback: GkRefCounted<GkSharedFd>,
+    fallback: GkRefCounted<Wake>,
 }
 
 impl Doorbells {
@@ -102,7 +108,7 @@ impl Doorbells {
         } else if let Some(pending) = self.pending.get_mut(slot as usize).and_then(Option::take) {
             self.free_pending.push(slot);
             if res < 0 {
-                write_eventfd(&pending.fallback);
+                pending.fallback.signal_fallback();
             }
         }
     }
@@ -147,6 +153,9 @@ pub(crate) struct BellAddr {
     /// Identity of the receiver's ring, to ring it directly from its own thread.
     ring_id: usize,
     slot: u32,
+    /// The receiver's ring is `DEFER_TASKRUN`: a remote `MSG_RING` reaches it through task work
+    /// and raised the 99.9th percentile four- to sixfold there, so plain threads don't use it.
+    defer: bool,
 }
 
 /// A bell registered on the current ring, owned by the waiting side (`!Send`).
@@ -164,13 +173,17 @@ impl Doorbell {
         let ring = super::msg_ring::ring_handle()?;
         CURRENT.with(|inner| {
             // SAFETY: called from task code; the driver state is not borrowed.
-            let slot = unsafe { (*inner.0.get()).doorbells.register() };
+            let (slot, defer) = unsafe {
+                let uring = &mut *inner.0.get();
+                (uring.doorbells.register(), uring.is_defer_taskrun())
+            };
             Ok(Self {
                 driver: inner.clone(),
                 addr: BellAddr {
                     ring,
                     ring_id: ring_id(inner),
                     slot,
+                    defer,
                 },
             })
         })
@@ -207,7 +220,7 @@ fn ring_id(inner: &Inner) -> usize {
 /// otherwise with a `MSG_RING` submitted on the next tick (`fallback` is written if that
 /// fails). Returns `false` if not on a ring thread or the SQ stays full: the caller then
 /// writes `fallback` itself.
-pub(crate) fn ring_from_current(addr: &BellAddr, fallback: &GkRefCounted<GkSharedFd>) -> bool {
+pub(crate) fn ring_from_current(addr: &BellAddr, fallback: &GkRefCounted<Wake>) -> bool {
     if !CURRENT.is_set() {
         return false;
     }
@@ -240,4 +253,54 @@ pub(crate) fn ring_from_current(addr: &BellAddr, fallback: &GkRefCounted<GkShare
         }
         true
     })
+}
+
+/// Ring `addr` from a thread without a ring (or another runtime's), with one
+/// `IORING_REGISTER_SEND_MSG_RING` call (Linux 6.13+): the bell's CQE lands straight in the
+/// receiver's CQ, so the receiver skips the eventfd poll, the read retried through task work
+/// and its re-arm. `false` on a `DEFER_TASKRUN` receiver, an older kernel or a failure: the
+/// caller falls back.
+pub(crate) fn ring_remote(addr: &BellAddr) -> bool {
+    !addr.defer && send_msg_ring(addr.ring.as_raw_fd(), BELL_PREFIX | addr.slot as u64)
+}
+
+/// `IORING_REGISTER_SEND_MSG_RING`: run one `MSG_RING` SQE without a source ring.
+const REGISTER_SEND_MSG_RING: libc::c_uint = 31;
+
+/// Whether the kernel has `IORING_REGISTER_SEND_MSG_RING`, probed by the first wake.
+static SEND_MSG_RING: AtomicU8 = AtomicU8::new(UNKNOWN);
+const UNKNOWN: u8 = 0;
+const SUPPORTED: u8 = 1;
+const UNSUPPORTED: u8 = 2;
+
+/// Post a CQE with `user_data` (res 0) into the ring behind `ring_fd` from any thread, with
+/// `IORING_REGISTER_SEND_MSG_RING` (Linux 6.13+). `false`: the kernel lacks the call or it
+/// failed; the caller falls back. The caller keeps `ring_fd` open during the call.
+pub(crate) fn send_msg_ring(ring_fd: RawFd, user_data: u64) -> bool {
+    if SEND_MSG_RING.load(Ordering::Relaxed) == UNSUPPORTED {
+        return false;
+    }
+    let sqe = io_uring::opcode::MsgRingData::new(io_uring::types::Fd(ring_fd), 0, user_data, None)
+        .build();
+    // SAFETY: `sqe` is a valid, initialised SQE (`squeue::Entry` is `repr(C)` around
+    // `io_uring_sqe`), read by the kernel during the call; the caller keeps the fd open.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_io_uring_register,
+            -1,
+            REGISTER_SEND_MSG_RING,
+            &sqe as *const io_uring::squeue::Entry,
+            1,
+        )
+    };
+    if ret >= 0 {
+        SEND_MSG_RING.store(SUPPORTED, Ordering::Relaxed);
+        return true;
+    }
+    // An old kernel rejects the opcode (`EINVAL`); remember that only before the first
+    // success, so a later failure of a working call (target exiting) is just a fallback.
+    if SEND_MSG_RING.load(Ordering::Relaxed) == UNKNOWN {
+        SEND_MSG_RING.store(UNSUPPORTED, Ordering::Relaxed);
+    }
+    false
 }

@@ -850,6 +850,11 @@ impl Driver for IoUringDriver {
 }
 
 impl UringInner {
+    /// Whether the ring was set up with `IORING_SETUP_DEFER_TASKRUN`.
+    pub(crate) fn is_defer_taskrun(&self) -> bool {
+        self.cfg.setup_flags & SETUP_DEFER_TASKRUN != 0
+    }
+
     #[cfg(feature = "metrics")]
     pub(super) fn stats(&mut self) -> DriverStats {
         // The kernel's own counter: read on demand, not on every tick.

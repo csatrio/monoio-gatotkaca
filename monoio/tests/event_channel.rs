@@ -104,9 +104,12 @@ async fn batch_wakes_once() {
     assert_eq!(rx.recv().await, None);
     #[cfg(feature = "metrics")]
     assert_eq!(rx.wakeups(), 2);
-    // A plain thread wakes through the eventfd.
+    // A plain thread posts into the ring (Linux 6.13+) or writes the eventfd.
     #[cfg(feature = "metrics")]
-    assert_eq!(rx.stats().eventfd_wakeups, 2);
+    {
+        let s = rx.stats();
+        assert_eq!(s.eventfd_wakeups + s.ring_wakeups, 2);
+    }
     t.join().unwrap();
 }
 

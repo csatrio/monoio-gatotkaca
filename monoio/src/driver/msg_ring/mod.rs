@@ -24,8 +24,10 @@ use std::{
 
 use crate::utils::gk_rc::{GkRefCounted, GkSharedFd};
 
+pub(crate) use self::event_channel::Wake;
 pub use self::event_channel::{
-    event_channel, EventChannelBuilder, EventChannelStats, EventReceiver, EventSender, SendError,
+    event_channel, EventChannelBuilder, EventChannelStats, EventReceiver, EventSender,
+    EventWakeMode, SendError,
 };
 use super::raw::{opcode, squeue, types};
 use super::{

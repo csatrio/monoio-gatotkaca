@@ -12,7 +12,7 @@
 use std::{
     os::unix::prelude::{AsRawFd, RawFd},
     sync::{
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, Ordering},
         RwLock,
     },
 };
@@ -22,15 +22,6 @@ use crate::driver::unpark::Unpark;
 /// `user_data` of the wake CQE posted into the driver's ring. The driver ignores it: the CQE
 /// only ends the wait.
 pub(crate) const REMOTE_WAKE_USERDATA: u64 = u64::MAX - 3;
-
-/// `IORING_REGISTER_SEND_MSG_RING`: run one `MSG_RING` SQE without a source ring.
-const REGISTER_SEND_MSG_RING: libc::c_uint = 31;
-
-/// Whether the kernel has `IORING_REGISTER_SEND_MSG_RING`, probed by the first wake.
-static SEND_MSG_RING: AtomicU8 = AtomicU8::new(UNKNOWN);
-const UNKNOWN: u8 = 0;
-const SUPPORTED: u8 = 1;
-const UNSUPPORTED: u8 = 2;
 
 pub(crate) struct EventWaker {
     // RawFd
@@ -78,43 +69,12 @@ impl EventWaker {
         let Some(ring) = &self.ring else {
             return false;
         };
-        if SEND_MSG_RING.load(Ordering::Relaxed) == UNSUPPORTED {
-            return false;
-        }
         let ring = ring.read().unwrap_or_else(|e| e.into_inner());
         // The driver is gone: nobody to wake.
         if *ring < 0 {
             return true;
         }
-        let sqe = io_uring::opcode::MsgRingData::new(
-            io_uring::types::Fd(*ring),
-            0,
-            REMOTE_WAKE_USERDATA,
-            None,
-        )
-        .build();
-        // SAFETY: `sqe` is a valid, initialised SQE (`squeue::Entry` is `repr(C)` around
-        // `io_uring_sqe`), read by the kernel during the call; the ring fd is open while the
-        // read lock is held.
-        let ret = unsafe {
-            libc::syscall(
-                libc::SYS_io_uring_register,
-                -1,
-                REGISTER_SEND_MSG_RING,
-                &sqe as *const io_uring::squeue::Entry,
-                1,
-            )
-        };
-        if ret >= 0 {
-            SEND_MSG_RING.store(SUPPORTED, Ordering::Relaxed);
-            return true;
-        }
-        // An old kernel rejects the opcode (`EINVAL`); remember that only before the first
-        // success, so a later failure of a working call (target exiting) is just a fallback.
-        if SEND_MSG_RING.load(Ordering::Relaxed) == UNKNOWN {
-            SEND_MSG_RING.store(UNSUPPORTED, Ordering::Relaxed);
-        }
-        false
+        crate::driver::doorbell::send_msg_ring(*ring, REMOTE_WAKE_USERDATA)
     }
 
     /// The driver is closing its ring: wakers must not post to the fd any more.
