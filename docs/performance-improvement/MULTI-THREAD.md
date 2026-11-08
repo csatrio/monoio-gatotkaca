@@ -169,6 +169,30 @@ Every run gave 172.1–172.4k msg/s, so the comparison is server CPU.
 - **Not measured.** A multi-queue NIC (RSS: one hard interrupt per CPU, no RPS hand-off from the interrupt CPU) is
   where steering should matter more.
 
+### Host tuning
+
+Both machines already had most of the usual settings: BBR with `fq`, `somaxconn` 65535, large buffers,
+`tcp_tw_reuse`, TCP Fast Open, no slow start after idle, 1M file descriptors. Two additions, from the runs above:
+
+- **`/etc/sysctl.d/99-monoio-rings.conf`**
+  - `net.ipv4.tcp_migrate_req = 1`: when a ring's listener closes, its queued connections move to another socket in
+    the SO_REUSEPORT group instead of being reset.
+  - `net.core.rps_sock_flow_entries = 32768`: the global RFS table.
+- **`/etc/udev/rules.d/60-rps-rfs.rules`**: on the wired NIC's receive queue, `rps_cpus` = all CPUs and
+  `rps_flow_cnt` = 32768. These live in sysfs, so sysctl.d can't set them.
+
+Effect on the laptop server (64 connections, client unchanged; throughput stays at the network limit, 171k msg/s):
+
+| | Before | After |
+|---|---|---|
+| Unpinned rings: p99 | 846 µs | 615 µs |
+| Pinned rings: p99 | 472 µs | 444 µs |
+| Pinned rings: interrupt CPU | 86% busy | 46% busy |
+| Pinned rings: total server CPU | 275% | 301% |
+
+RPS costs about 9% more CPU in total (the hand-off from the interrupt CPU) and removes the one-CPU bottleneck of a
+single-queue NIC.
+
 ## Bugs the tests found
 
 1. **A panic in a plain `monoio::spawn` task hung the other workers** (with `sync`).
