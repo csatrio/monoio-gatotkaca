@@ -138,6 +138,9 @@ pub(crate) struct DriverOptions {
     pub(crate) skip_empty_enter: bool,
     /// Bounded drain of deferred task work after a waiting enter.
     drain: TaskrunDrain,
+    /// Flush the SQ once this many SQEs are queued (0: only when it is full); `None`:
+    /// [`DEFAULT_SUBMIT_BATCH`] on rings without `DEFER_TASKRUN`, off on those.
+    pub(crate) submit_batch: Option<u32>,
 }
 
 impl DriverOptions {
@@ -217,6 +220,11 @@ pub struct DriverStats {
     /// by [`stats`](IoUringDriver::stats); [`reset_stats`](IoUringDriver::reset_stats) does not
     /// clear it.
     pub cq_overflow: u64,
+    /// Enters made while the kernel flagged overflowed CQEs (`IORING_SQ_CQ_OVERFLOW`). With
+    /// `IORING_FEAT_NODROP` (5.5+) a full CQ does not drop CQEs: the kernel keeps them in a
+    /// side list and flushes them into the CQ on a later enter, which `cq_overflow` does not
+    /// count. Nonzero means the CQ is too small for the burst (raise `cq_size`).
+    pub cq_overflow_seen: u64,
     /// Operations submitted by the driver (including `uring::submit`), indexed by the SQE opcode
     /// (`opcode::Nop::CODE`, ...). Opcodes from 63 up share the last slot. SQEs pushed through
     /// `uring::with_ring` and the driver's own cancel, timeout and eventfd SQEs are not counted.
@@ -261,7 +269,7 @@ pub struct DriverStats {
 
 /// `DriverStats` is all `u64`s: this many. Checked against the struct in metrics builds, so the
 /// `metrics_off` test can tell without the type that the driver holds no counters.
-const DRIVER_STATS_U64S: usize = 21 + 7 + 64 + 4 * 64;
+const DRIVER_STATS_U64S: usize = 22 + 7 + 64 + 4 * 64;
 #[cfg(feature = "metrics")]
 const _: () = assert!(lifecycle::OP_TICK_BUCKETS == 4);
 #[cfg(feature = "metrics")]
@@ -295,6 +303,7 @@ impl Default for DriverStats {
             cancels_pushed: 0,
             cancels_lost: 0,
             cq_overflow: 0,
+            cq_overflow_seen: 0,
             ops_by_opcode: [0; 64],
             multishot_cqes: 0,
             multishot_queue_high_water: 0,
@@ -341,6 +350,21 @@ struct EnterConfig {
     skip_empty_enter: bool,
     /// Drain after a waiting enter; `Off` unless the ring is DEFER_TASKRUN with TASKRUN_FLAG.
     drain: TaskrunDrain,
+    /// SQEs queued before a push flushes the SQ (`submit_batch`; the SQ size when off or with
+    /// SQPOLL, whose thread takes the SQEs itself).
+    sq_limit: usize,
+}
+
+/// Default `submit_batch` of rings without `DEFER_TASKRUN`: measured best at 2000 connections
+/// (plain and `coop_taskrun` rings, `reqresp --path eager`: +15% frames/s against flushing only
+/// a full SQ; 16 to 64 all within 3%).
+const DEFAULT_SUBMIT_BATCH: u32 = 32;
+
+/// Free SQ slots for a push of `n` SQEs before the driver flushes: up to `limit` queued (never
+/// below `n`, so a chain longer than the batch still fits an empty SQ), at most the SQ size.
+#[inline]
+fn sq_free(len: usize, capacity: usize, limit: usize, n: usize) -> usize {
+    capacity.min(limit.max(n)).saturating_sub(len)
 }
 
 impl EnterConfig {
@@ -382,6 +406,20 @@ impl EnterConfig {
             -1
         };
 
+        // On a DEFER_TASKRUN ring a mid-round flush is an enter that also runs deferred task
+        // work (the kernel flags it), i.e. an unbounded `drain_taskrun`: not by default there.
+        let batch = opts
+            .submit_batch
+            .unwrap_or(if setup_flags & SETUP_DEFER_TASKRUN != 0 {
+                0
+            } else {
+                DEFAULT_SUBMIT_BATCH
+            });
+        let sq_limit = if batch == 0 || setup_flags & SETUP_SQPOLL != 0 {
+            usize::MAX
+        } else {
+            batch as usize
+        };
         EnterConfig {
             setup_flags,
             ring_index,
@@ -389,6 +427,7 @@ impl EnterConfig {
             min_wait_batch,
             skip_empty_enter,
             drain,
+            sq_limit,
         }
     }
 
@@ -525,7 +564,7 @@ struct Ops {
 }
 
 impl IoUringDriver {
-    const DEFAULT_ENTRIES: u32 = 1024;
+    pub(crate) const DEFAULT_ENTRIES: u32 = 1024;
 
     #[cfg(not(feature = "sync"))]
     pub(crate) fn new_with_entries(
@@ -643,7 +682,7 @@ impl IoUringDriver {
     fn flush_space(inner: &mut UringInner, need: usize) -> io::Result<()> {
         let sq = inner.uring.submission();
         debug_assert!(sq.capacity() >= need);
-        if sq.len() + need > sq.capacity() {
+        if sq_free(sq.len(), sq.capacity(), inner.cfg.sq_limit, need) < need {
             drop(sq);
             metric!(inner.stats.sq_full_flushes += 1);
             inner.submit()?;
@@ -1108,6 +1147,9 @@ impl UringInner {
         let sq = self.uring.submission();
         let len = sq.len() as u32;
         let cq_overflow = sq.cq_overflow();
+        metric!(if cq_overflow {
+            self.stats.cq_overflow_seen += 1;
+        });
         let taskrun = sq.taskrun();
         let need_wakeup = self.cfg.setup_flags & SETUP_SQPOLL != 0 && sq.need_wakeup();
         drop(sq);
@@ -1196,9 +1238,12 @@ impl UringInner {
     /// Make room for one SQE: flush the SQ (and reap CQEs) while it is full, a few times.
     #[inline]
     pub(crate) fn reserve_sqe(&mut self) -> io::Result<()> {
-        if !self.uring.submission().is_full() {
+        let limit = self.cfg.sq_limit;
+        let sq = self.uring.submission();
+        if sq_free(sq.len(), sq.capacity(), limit, 1) > 0 {
             return Ok(());
         }
+        drop(sq);
         self.reserve_sqes(1)
     }
 
@@ -1211,8 +1256,9 @@ impl UringInner {
     #[inline(never)]
     fn reserve_sqes(&mut self, n: usize) -> io::Result<()> {
         let free = |inner: &mut Self| {
+            let limit = inner.cfg.sq_limit;
             let sq = inner.uring.submission();
-            sq.capacity() - sq.len()
+            sq_free(sq.len(), sq.capacity(), limit, n)
         };
         if n > self.uring.submission().capacity() {
             return Err(io::Error::new(
@@ -1308,8 +1354,9 @@ impl UringInner {
 
         // One SQ view for the room check and the push: every view loads the kernel's head when
         // it is made and stores the tail when it is dropped.
+        let limit = self.cfg.sq_limit;
         let mut sq = self.uring.submission();
-        if sq.is_full() {
+        if sq_free(sq.len(), sq.capacity(), limit, 1) == 0 {
             // Flush the queue to the kernel (and reap CQEs), a few times.
             drop(sq);
             self.reserve_sqes(1)?;
@@ -1346,8 +1393,9 @@ impl UringInner {
     /// nothing is left behind.
     fn push_chain<const N: usize>(&mut self, sqes: [squeue::Entry; N]) -> io::Result<[usize; N]> {
         // One SQ view for the room check and the push, see `push_op`.
+        let limit = self.cfg.sq_limit;
         let mut sq = self.uring.submission();
-        if sq.capacity() - sq.len() < N {
+        if sq_free(sq.len(), sq.capacity(), limit, N) < N {
             drop(sq);
             self.reserve_sqes(N)?;
             sq = self.uring.submission();
@@ -1397,8 +1445,9 @@ impl UringInner {
             .user_data(LINK_TIMEOUT_USERDATA);
 
         // One SQ view for the room check and the push, see `push_op`.
+        let limit = self.cfg.sq_limit;
         let mut sq = self.uring.submission();
-        if sq.capacity() - sq.len() < 2 {
+        if sq_free(sq.len(), sq.capacity(), limit, 2) < 2 {
             drop(sq);
             self.reserve_sqes(2)?;
             sq = self.uring.submission();
@@ -1436,8 +1485,9 @@ impl UringInner {
         let tail = data.uring_op();
 
         // One SQ view for the room check and the push, see `push_op`.
+        let limit = self.cfg.sq_limit;
         let mut sq = self.uring.submission();
-        if sq.capacity() - sq.len() < 2 {
+        if sq_free(sq.len(), sq.capacity(), limit, 2) < 2 {
             drop(sq);
             self.reserve_sqes(2)?;
             sq = self.uring.submission();
@@ -1484,8 +1534,9 @@ impl UringInner {
     /// failed; it completes the slot. Returns the slot index; on failure nothing is left behind.
     fn push_shared_chain<const N: usize>(&mut self, sqes: [squeue::Entry; N]) -> io::Result<usize> {
         // One SQ view for the room check and the push, see `push_op`.
+        let limit = self.cfg.sq_limit;
         let mut sq = self.uring.submission();
-        if sq.capacity() - sq.len() < N {
+        if sq_free(sq.len(), sq.capacity(), limit, N) < N {
             drop(sq);
             self.reserve_sqes(N)?;
             sq = self.uring.submission();

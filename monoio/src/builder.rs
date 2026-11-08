@@ -65,10 +65,32 @@ struct KernelDefaults {
     ring_flags_set: bool,
     /// `min_wait` or `drain_taskrun` was set by hand.
     wait_set: bool,
+    /// The CQ size was chosen by hand (`cq_size`, or a builder from `uring_builder`).
+    cq_set: bool,
 }
 
+/// Smallest default CQ (`RuntimeBuilder::cq_size`): 128 KiB of 16-byte CQEs.
+const DEFAULT_MIN_CQ: u32 = 8192;
+/// The kernel's largest CQ (`IORING_MAX_CQ_ENTRIES`).
+const MAX_CQ: u32 = 65536;
+
 impl KernelDefaults {
-    fn apply(self, urb: &mut io_uring::Builder, opts: &mut DriverOptions, sqpoll: bool) {
+    fn apply(
+        self,
+        urb: &mut io_uring::Builder,
+        opts: &mut DriverOptions,
+        sqpoll: bool,
+        entries: Option<u32>,
+    ) {
+        // Not kernel-dependent, so also without `kernel_defaults`: a CQ big enough for the
+        // completions of a few thousand connections (CQEs are 16 bytes), and the SQ flushed in
+        // batches during long rounds.
+        if !self.cq_set {
+            let entries = entries
+                .unwrap_or(crate::driver::IoUringDriver::DEFAULT_ENTRIES)
+                .next_power_of_two();
+            urb.setup_cqsize((2 * entries).clamp(DEFAULT_MIN_CQ, MAX_CQ));
+        }
         if !self.enabled {
             return;
         }
@@ -130,6 +152,7 @@ impl<T> RuntimeBuilder<T> {
                 enabled: true,
                 ring_flags_set: false,
                 wait_set: false,
+                cq_set: false,
             },
 
             #[cfg(feature = "sync")]
@@ -173,7 +196,7 @@ impl Buildable for IoUringDriver {
         let mut urb = this.urb;
         let mut opts = this.opts;
         this.defaults
-            .apply(&mut urb, &mut opts, this.sqpoll.cfg.is_some());
+            .apply(&mut urb, &mut opts, this.sqpoll.cfg.is_some(), this.entries);
         this.sqpoll.apply(&mut urb)?;
 
         BUILD_THREAD_ID.set(&thread_id, || {
@@ -258,6 +281,7 @@ impl<D> RuntimeBuilder<D> {
     pub fn uring_builder(mut self, urb: io_uring::Builder) -> Self {
         self.urb = urb;
         self.defaults.ring_flags_set = true;
+        self.defaults.cq_set = true;
         self
     }
 
@@ -305,12 +329,35 @@ impl<D> RuntimeBuilder<D> {
         self
     }
 
-    /// Set the CQ size (`IORING_SETUP_CQSIZE`); the default is twice the SQ entries. A bigger CQ
-    /// helps when multishot operations post many CQEs. Call it after
-    /// [`uring_builder`](Self::uring_builder).
+    /// Set the CQ size (`IORING_SETUP_CQSIZE`). The default is twice the SQ entries, at least
+    /// 8192 (128 KiB of CQEs) and at most 65536 (the kernel's limit), unless a builder from
+    /// [`uring_builder`](Self::uring_builder) is used (its own CQ size, or the kernel's default
+    /// of twice the SQ). Size it for the completions that can arrive between two reaps: about
+    /// every operation in flight, plus the bursts of multishot operations. A full CQ makes the
+    /// kernel park CQEs in a side list (`IORING_FEAT_NODROP`), which raised the reply p99 by
+    /// about 20% at 2000 connections with multishot receive on a plain ring; with the `metrics`
+    /// feature `DriverStats::cq_overflow_seen` counts it. Call it after `uring_builder`.
     #[must_use]
     pub fn cq_size(mut self, entries: u32) -> Self {
+        self.defaults.cq_set = true;
         self.urb.setup_cqsize(entries);
+        self
+    }
+
+    /// Flush the SQ to the kernel once `n` SQEs are queued (0: only when the SQ is full),
+    /// counted in `DriverStats::sq_full_flushes`. The kernel then starts those operations
+    /// while the rest of the round still runs, instead of getting the whole round's SQEs at its
+    /// end. It matters when one round queues hundreds of SQEs: a ring without `defer_taskrun`
+    /// serving thousands of connections (2000 connections, `reqresp --path eager`: +15%
+    /// frames/s on plain and `coop_taskrun` rings).
+    ///
+    /// Default: 32 on rings without `defer_taskrun`, off on `defer_taskrun` rings. There a
+    /// flush is an enter that also runs the deferred task work the kernel flags, so it would
+    /// deliver completions past the bound of [`drain_taskrun`](Self::drain_taskrun), and the
+    /// drain already keeps rounds to about a hundred operations. Ignored with SQPOLL.
+    #[must_use]
+    pub fn submit_batch(mut self, n: u32) -> Self {
+        self.opts.submit_batch = Some(n);
         self
     }
 

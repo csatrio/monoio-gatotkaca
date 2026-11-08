@@ -266,3 +266,45 @@ fn driver_state_holds_the_counters() {
     const { assert!(URING_INNER_SIZE > DRIVER_STATS_SIZE) };
     eprintln!("UringInner: {URING_INNER_SIZE} bytes (DriverStats: {DRIVER_STATS_SIZE} bytes)");
 }
+
+// More CQEs than the CQ holds: with `IORING_FEAT_NODROP` the kernel parks the rest in a side
+// list and raises `IORING_SQ_CQ_OVERFLOW`, dropping nothing (`cq_overflow` stays 0). The
+// driver's next enter sees the flag: `cq_overflow_seen`.
+#[test]
+fn cq_overflow_seen_counts_parked_cqes() {
+    let mut rt = RuntimeBuilder::<IoUringDriver>::new()
+        .kernel_defaults(false)
+        .with_entries(256)
+        .cq_size(256)
+        .submit_batch(0)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        nop().await;
+        monoio::reset_driver_stats();
+        // 600 NOPs through the raw ring in three submits, nothing reaped in between: the CQ
+        // (256) overflows. Without a CQE hook the driver discards these completions.
+        unsafe {
+            monoio::uring::with_ring(|ring| {
+                for _ in 0..3 {
+                    {
+                        let mut sq = ring.submission();
+                        for i in 0..200 {
+                            let sqe = opcode::Nop::new()
+                                .build()
+                                .user_data(monoio::uring::user_data(i));
+                            sq.push(&sqe).unwrap();
+                        }
+                    }
+                    ring.submit().unwrap();
+                }
+            })
+        };
+        for _ in 0..4 {
+            nop().await;
+        }
+        let s = monoio::driver_stats();
+        assert!(s.cq_overflow_seen >= 1, "{s:?}");
+        assert_eq!(s.cq_overflow, 0, "NODROP keeps them: {s:?}");
+    });
+}

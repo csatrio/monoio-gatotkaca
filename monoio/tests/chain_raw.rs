@@ -126,15 +126,30 @@ async fn chain_larger_than_the_sq() {
 
 /// With one free SQ slot left, the driver flushes the queue before pushing the chain rather than
 /// in the middle of it: the link holds, so the failure of the first SQE cancels the second.
-#[monoio::test(entries = 256)]
-async fn chain_on_a_nearly_full_sq_is_not_split() {
+/// "Free" counts up to the flush point: the SQ size with `submit_batch(0)`, else the batch (a
+/// ring without `defer_taskrun` flushes every 32 SQEs by default).
+#[test]
+fn chain_on_a_nearly_full_sq_is_not_split() {
+    for (batch, limit) in [(Some(0), None), (None, Some(32))] {
+        let mut b = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
+            .kernel_defaults(false)
+            .with_entries(256);
+        if let Some(n) = batch {
+            b = b.submit_batch(n);
+        }
+        b.build().unwrap().block_on(chain_at_the_flush_point(limit));
+    }
+}
+
+async fn chain_at_the_flush_point(limit: Option<usize>) {
     let capacity = unsafe { uring::with_ring(|r| r.params().sq_entries()) } as usize;
-    let fillers: Vec<_> = (0..capacity - 1)
+    let limit = limit.unwrap_or(capacity);
+    let fillers: Vec<_> = (0..limit - 1)
         .map(|_| unsafe { uring::submit(nop(), ()) }.unwrap())
         .collect();
     assert_eq!(
         unsafe { uring::with_ring(|r| r.submission().len()) },
-        capacity - 1
+        limit - 1
     );
     #[cfg(feature = "metrics")]
     let flushes = monoio::driver_stats().sq_full_flushes;

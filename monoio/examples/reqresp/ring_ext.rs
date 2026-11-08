@@ -14,5 +14,9 @@ pub fn apply(
     if let Some(n) = item.strip_prefix("drain").and_then(|n| n.parse().ok()) {
         return Ok(rb.drain_taskrun(n));
     }
+    // `batch<N>`: `submit_batch(N)`, flush the SQ once N SQEs are queued (0: when full).
+    if let Some(n) = item.strip_prefix("batch").and_then(|n| n.parse().ok()) {
+        return Ok(rb.submit_batch(n));
+    }
     Err(rb)
 }
