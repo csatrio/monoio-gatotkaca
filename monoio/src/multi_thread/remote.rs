@@ -6,7 +6,7 @@ use std::{
     future::Future,
     panic::{catch_unwind, AssertUnwindSafe},
     pin::Pin,
-    sync::{atomic::Ordering, Arc, Mutex},
+    sync::{atomic::Ordering, Arc, Mutex, Weak},
     task::{Context, Poll, Waker},
     thread,
 };
@@ -36,6 +36,10 @@ impl Handle {
             "multi_thread: remote spawn is off; enable it with MultiThreadBuilder::remote_spawn(true)"
         );
         let (done, join) = oneshot();
+        // A worker's runtime never drops a task parked on a wakeup it holds (a timer, an op,
+        // a channel), so the worker cancels what is left when it shuts down.
+        let slot: Weak<dyn Cancel + Send + Sync> = Arc::downgrade(&join.slot) as _;
+        self.shared.workers[i].remote.add(slot);
         let job: Box<dyn FnOnce() + Send> =
             Box::new(move || match catch_unwind(AssertUnwindSafe(f)) {
                 Ok(fut) => {
@@ -103,6 +107,56 @@ fn send(ctl: &EventSender<Msg>, mut msg: Msg) {
     }
 }
 
+// ===== pending slots of a worker =====
+
+trait Cancel {
+    fn cancel(&self);
+    fn is_done(&self) -> bool;
+}
+
+impl<T> Cancel for Slot<T> {
+    fn cancel(&self) {
+        self.set(Err(JoinError::Canceled));
+    }
+
+    fn is_done(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).done
+    }
+}
+
+/// Join slots of the remote tasks spawned on one worker.
+#[derive(Default)]
+pub(super) struct Pending(Mutex<PendingSlots>);
+
+#[derive(Default)]
+struct PendingSlots {
+    slots: Vec<Weak<dyn Cancel + Send + Sync>>,
+    /// Drop finished slots when the list reaches this length.
+    prune_at: usize,
+}
+
+impl Pending {
+    fn add(&self, slot: Weak<dyn Cancel + Send + Sync>) {
+        let mut p = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if p.slots.len() >= p.prune_at {
+            p.slots
+                .retain(|w| w.upgrade().is_some_and(|s| !s.is_done()));
+            p.prune_at = (p.slots.len() * 2).max(64);
+        }
+        p.slots.push(slot);
+    }
+
+    /// The worker runs no more: every task still pending on it is canceled.
+    pub(super) fn cancel_all(&self) {
+        let slots = std::mem::take(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()).slots);
+        for slot in slots {
+            if let Some(s) = slot.upgrade() {
+                s.cancel();
+            }
+        }
+    }
+}
+
 // ===== join handle =====
 
 /// Awaits a task spawned with [`Handle::spawn_on`] from any thread: `Ok(output)`,
@@ -161,9 +215,13 @@ impl<T> Drop for Done<T> {
 }
 
 impl<T> Slot<T> {
+    /// The first result wins (a canceled slot ignores a later one).
     fn set(&self, result: Result<T, JoinError>) {
         let waker = {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if s.done {
+                return;
+            }
             s.result = Some(result);
             s.done = true;
             s.waker.take()

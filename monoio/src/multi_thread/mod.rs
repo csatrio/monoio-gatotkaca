@@ -64,7 +64,7 @@
 
 use std::{
     any::Any,
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fmt,
     future::{poll_fn, Future},
     io,
@@ -72,6 +72,7 @@ use std::{
     os::fd::{AsRawFd, RawFd},
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     pin::Pin,
+    rc::Rc,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc, Arc, Condvar, Mutex,
@@ -564,13 +565,13 @@ where
             }
         }
         let mut rings = vec![ring0];
-        let mut workers = vec![Worker { ctl: ctl0 }];
+        let mut workers = vec![Worker::new(ctl0)];
         if error.is_none() {
             for (k, s) in started.iter().enumerate() {
                 match s.ready.recv() {
                     Ok(Ok((ring, ctl))) => {
                         rings.push(ring);
-                        workers.push(Worker { ctl });
+                        workers.push(Worker::new(ctl));
                     }
                     Ok(Err(e)) => {
                         error = Some(self.start_error(k + 1, e));
@@ -842,7 +843,9 @@ where
             }
         }
         // The runtime (and the tasks still on it) goes before the handle.
+        let (handle, index) = (w.handle.clone(), w.index);
         drop(w);
+        handle.worker_gone(index);
         WORKER.with(|w| w.borrow_mut().take());
     })?;
     Ok(Starting { thread, ready, cmd })
@@ -951,16 +954,19 @@ impl RunState {
     }
 }
 
-/// A worker's share of a run; reports it finished exactly once, also when the `block_on` unwinds.
+/// A worker's share of a run; reports it finished exactly once. `reported` is shared with
+/// [`WorkerThread::run`]: with `sync`, `Runtime::block_on` runs its future as a task, which a
+/// panic unwinding `block_on` leaves in the runtime (dropped only with it), so `run` reports
+/// for it then.
 struct Participant {
     run: Arc<RunState>,
     shared: Arc<Shared>,
-    reported: bool,
+    reported: Rc<Cell<bool>>,
 }
 
 impl Participant {
     fn report(&mut self, panicked: bool) {
-        if !std::mem::replace(&mut self.reported, true) {
+        if !self.reported.replace(true) {
             self.run.finish(&self.shared, panicked);
         }
     }
@@ -969,7 +975,7 @@ impl Participant {
 impl Drop for Participant {
     fn drop(&mut self) {
         let panicking = thread::panicking();
-        if !self.reported {
+        if !self.reported.get() {
             self.report(panicking);
         } else if panicking {
             self.run.panicked(&self.shared);
@@ -1004,16 +1010,17 @@ impl<D: Driver> WorkerThread<D> {
             return Err(WorkerError::Gone);
         }
         let info = self.info();
-        let run = run.clone();
+        let reported = Rc::new(Cell::new(false));
+        let p = Participant {
+            run: run.clone(),
+            shared: shared.clone(),
+            reported: reported.clone(),
+        };
         let ctl = &mut self.ctl;
         let rt = &mut self.rt;
         let out = catch_unwind(AssertUnwindSafe(|| {
             rt.block_on(async move {
-                let mut p = Participant {
-                    run,
-                    shared,
-                    reported: false,
-                };
+                let mut p = p;
                 let (root, result) = match catch_unwind(AssertUnwindSafe(|| make(info))) {
                     Ok(fut) => (Some(Box::pin(CatchUnwind { inner: fut })), None),
                     Err(panic) => {
@@ -1025,11 +1032,25 @@ impl<D: Driver> WorkerThread<D> {
             })
         }));
         // The wakeups sent while finishing (`MSG_RING` from this ring) sit in its submission
-        // queue: push them to the kernel before this thread stops driving the ring.
-        let driver = self.rt.driver();
-        let _ = driver.with(|| driver.submit());
+        // queue: push them to the kernel before this thread stops driving the ring (with the
+        // runtime current: the submit also reaps, and a reaped wakeup wakes a task of it).
+        let rt = &self.rt;
+        rt.enter(|| {
+            let _ = rt.driver().submit();
+        });
         out.unwrap_or_else(|panic| {
             self.poisoned = true;
+            // The unwind may have left the participant inside the runtime, unreported. Report
+            // with the runtime current: the wakeups include this worker's own, whose completion
+            // the submit reaps and wakes a task of this runtime with.
+            rt.enter(|| {
+                if reported.replace(true) {
+                    run.panicked(&shared);
+                } else {
+                    run.finish(&shared, true);
+                }
+                let _ = rt.driver().submit();
+            });
             Err(WorkerError::Panicked(panic))
         })
     }
@@ -1365,6 +1386,9 @@ impl<D: Driver> Drop for MultiThreadRuntime<D> {
         for t in std::mem::take(&mut self.threads) {
             let _ = t.join();
         }
+        // Worker 0 runs no more: its tasks still waiting on a wakeup are never polled or
+        // dropped by the runtime.
+        self.handle.worker_gone(0);
         // Then worker 0's runtime with its tasks (a field, dropped after this), last, so it
         // outlives the rings attached to its io-wq.
     }
@@ -1467,6 +1491,19 @@ struct Shared {
 
 struct Worker {
     ctl: EventSender<Msg>,
+    /// Join slots of remote tasks spawned on this worker, canceled when it shuts down.
+    #[cfg(feature = "sync")]
+    remote: remote::Pending,
+}
+
+impl Worker {
+    fn new(ctl: EventSender<Msg>) -> Self {
+        Self {
+            ctl,
+            #[cfg(feature = "sync")]
+            remote: Default::default(),
+        }
+    }
 }
 
 impl Shared {
@@ -1525,6 +1562,14 @@ fn wake_stop_waiters() {
 }
 
 impl Handle {
+    /// Worker `index` runs no more: resolve its remote tasks' handles with `Canceled`.
+    fn worker_gone(&self, index: usize) {
+        #[cfg(feature = "sync")]
+        self.shared.workers[index].remote.cancel_all();
+        #[cfg(not(feature = "sync"))]
+        let _ = index;
+    }
+
     /// The handle of the runtime whose worker runs on this thread.
     ///
     /// # Panics
