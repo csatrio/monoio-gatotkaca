@@ -279,10 +279,11 @@ fn drain_is_off_where_it_does_not_apply() {
             .drain_taskrun(0),
         Builder::new().defer_taskrun(),
     );
+    // A plain ring: `new()` alone picks `defer_taskrun` on kernels that have it.
     check(
-        "default ring, drain 4",
-        Builder::new().drain_taskrun(4),
-        Builder::new(),
+        "plain ring, drain 4",
+        Builder::new().kernel_defaults(false).drain_taskrun(4),
+        Builder::new().kernel_defaults(false),
     );
     check(
         "coop_taskrun, drain 4",

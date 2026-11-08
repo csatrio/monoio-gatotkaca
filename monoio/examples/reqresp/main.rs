@@ -222,6 +222,8 @@ fn server_builder(a: &Args, accept_opts: &accept::Opts) -> RuntimeBuilder<IoUrin
     }
     for item in &a.ring {
         rb = match item.as_str() {
+            // The ring as before kernel defaults: no flags, nothing registered.
+            "plain" => rb.kernel_defaults(false),
             "coop" => rb.coop_taskrun().taskrun_flag(),
             "defer" => rb.defer_taskrun(),
             "skipenter" => rb.skip_empty_enter(),

@@ -6,13 +6,15 @@
 //! poll on the eventfd, retries the pending read through task work and re-arms the read before
 //! the next sleep (`wake_latency`: about 1 µs less per wake, -15%). A `DEFER_TASKRUN` ring
 //! gets a remote `MSG_RING` through task work too, which there saved 2-4% of the median and
-//! raised the 99.9th percentile four- to sixfold, so such rings and kernels before 6.13 use
+//! raised the 99.9th percentile four- to sixfold, so such rings keep an
+//! `IORING_OP_FUTEX_WAIT` armed instead (Linux 6.7+; the waker stores to the futex word and
+//! calls `FUTEX_WAKE`, which skips the eventfd's read retry), and kernels without either use
 //! the eventfd.
 
 use std::{
     os::unix::prelude::{AsRawFd, RawFd},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         RwLock,
     },
 };
@@ -34,15 +36,22 @@ pub(crate) struct EventWaker {
     /// driver closes it. A waker holds the read lock while it posts, so the fd number cannot
     /// be closed (and reused) under it.
     ring: Option<RwLock<RawFd>>,
+    /// The driver waits on `futex` instead of the eventfd (a `DEFER_TASKRUN` ring on Linux
+    /// 6.7+). The driver keeps a `FUTEX_WAIT` armed while the word is 0 and stores 0 when the
+    /// wait completes; a waker stores 1 and wakes it.
+    pub(crate) use_futex: bool,
+    pub(crate) futex: AtomicU32,
 }
 
 impl EventWaker {
-    pub(crate) fn new(file: std::fs::File, ring: Option<RawFd>) -> Self {
+    pub(crate) fn new(file: std::fs::File, ring: Option<RawFd>, use_futex: bool) -> Self {
         Self {
             raw: file.as_raw_fd(),
             _file: file,
             awake: AtomicBool::new(true),
             ring: ring.map(RwLock::new),
+            use_futex,
+            futex: AtomicU32::new(0),
         }
     }
 
@@ -52,6 +61,19 @@ impl EventWaker {
             return Ok(());
         }
         if self.post_to_ring() {
+            return Ok(());
+        }
+        if self.use_futex {
+            self.futex.store(1, Ordering::Release);
+            // SAFETY: a futex wake on a live `u32` of this process.
+            unsafe {
+                libc::syscall(
+                    libc::SYS_futex,
+                    self.futex.as_ptr(),
+                    libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
+                    1,
+                )
+            };
             return Ok(());
         }
         // Write data into EventFd to wake the executor.

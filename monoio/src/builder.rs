@@ -45,6 +45,9 @@ pub struct RuntimeBuilder<D> {
     // `on_thread_park` / `on_thread_unpark`
     park_hooks: crate::runtime::ParkHooks,
 
+    // what `build()` adds by itself on kernels that support it, see `kernel_defaults`
+    defaults: KernelDefaults,
+
     // blocking handle
     #[cfg(feature = "sync")]
     blocking_handle: crate::blocking::BlockingHandle,
@@ -53,6 +56,37 @@ pub struct RuntimeBuilder<D> {
 }
 
 scoped_thread_local!(pub(crate) static BUILD_THREAD_ID: usize);
+
+/// What `build()` adds on kernels that support it (`RuntimeBuilder::kernel_defaults`).
+#[derive(Debug, Clone, Copy)]
+struct KernelDefaults {
+    enabled: bool,
+    /// A ring flag (or SQPOLL) was set by hand: leave the flags alone.
+    ring_flags_set: bool,
+    /// `min_wait` or `drain_taskrun` was set by hand.
+    wait_set: bool,
+}
+
+impl KernelDefaults {
+    fn apply(self, urb: &mut io_uring::Builder, opts: &mut DriverOptions, sqpoll: bool) {
+        if !self.enabled {
+            return;
+        }
+        opts.register_ring_fd = true;
+        if self.ring_flags_set || sqpoll {
+            return;
+        }
+        opts.skip_empty_enter = true;
+        if crate::driver::kernel::has_defer_taskrun() {
+            urb.setup_single_issuer()
+                .setup_defer_taskrun()
+                .setup_taskrun_flag();
+            if !self.wait_set {
+                opts.drain_taskrun(2);
+            }
+        }
+    }
+}
 
 impl<T> Default for RuntimeBuilder<T> {
     /// Create a default runtime builder.
@@ -92,6 +126,11 @@ impl<T> RuntimeBuilder<T> {
             fixed_files: [0, 0],
             sqpoll: sqpoll_check::SqpollSettings::default(),
             park_hooks: Default::default(),
+            defaults: KernelDefaults {
+                enabled: true,
+                ring_flags_set: false,
+                wait_set: false,
+            },
 
             #[cfg(feature = "sync")]
             blocking_handle: crate::blocking::BlockingStrategy::ExecuteLocal.into(),
@@ -130,11 +169,15 @@ impl Buildable for IoUringDriver {
         #[cfg(feature = "sync")]
         let blocking_handle = this.blocking_handle;
 
+        crate::driver::kernel::check_min_kernel()?;
         let mut urb = this.urb;
+        let mut opts = this.opts;
+        this.defaults
+            .apply(&mut urb, &mut opts, this.sqpoll.cfg.is_some());
         this.sqpoll.apply(&mut urb)?;
 
         BUILD_THREAD_ID.set(&thread_id, || {
-            let driver = IoUringDriver::new_with_entries(&urb, this.entries, this.opts)?;
+            let driver = IoUringDriver::new_with_entries(&urb, this.entries, opts)?;
             if let Some(mut max) = this.iowq_max_workers {
                 // Safety: the runtime does not exist yet, nothing else touches the ring.
                 unsafe {
@@ -174,6 +217,25 @@ impl<D> RuntimeBuilder<D> {
         self
     }
 
+    /// Let `build()` pick the ring setup from what the running kernel supports (on by
+    /// default; see [`uring::kernel_support`](crate::uring::kernel_support)):
+    ///
+    /// - `register_ring_fd` (5.18+, falls back silently) and `skip_empty_enter`, always;
+    /// - on Linux 6.1+ (`IORING_SETUP_DEFER_TASKRUN`): `defer_taskrun` (with `single_issuer`
+    ///   and `taskrun_flag`) and `drain_taskrun(2)`, the recommended request/response server
+    ///   setup. Not when any ring flag was chosen by hand (`uring_builder`, `coop_taskrun`,
+    ///   `taskrun_flag`, `single_issuer`, `defer_taskrun`, `sqpoll`); `drain_taskrun(2)` not
+    ///   when `min_wait` or `drain_taskrun` was set.
+    ///
+    /// A `defer_taskrun` ring accepts submissions only from the thread that built it (always
+    /// the case for a monoio runtime) and runs completions only when its thread enters the
+    /// kernel. `kernel_defaults(false)` builds a plain ring with none of the above, as before.
+    #[must_use]
+    pub fn kernel_defaults(mut self, on: bool) -> Self {
+        self.defaults.enabled = on;
+        self
+    }
+
     /// Share the kernel async worker pool of another ring (`IORING_SETUP_ATTACH_WQ`).
     ///
     /// `fd` is the ring fd of an existing runtime, e.g. `runtime.driver().as_raw_fd()`; that
@@ -195,6 +257,7 @@ impl<D> RuntimeBuilder<D> {
     #[must_use]
     pub fn uring_builder(mut self, urb: io_uring::Builder) -> Self {
         self.urb = urb;
+        self.defaults.ring_flags_set = true;
         self
     }
 
@@ -204,6 +267,7 @@ impl<D> RuntimeBuilder<D> {
     #[must_use]
     pub fn coop_taskrun(mut self) -> Self {
         self.urb.setup_coop_taskrun();
+        self.defaults.ring_flags_set = true;
         self
     }
 
@@ -214,6 +278,7 @@ impl<D> RuntimeBuilder<D> {
     #[must_use]
     pub fn taskrun_flag(mut self) -> Self {
         self.urb.setup_taskrun_flag();
+        self.defaults.ring_flags_set = true;
         self
     }
 
@@ -222,6 +287,7 @@ impl<D> RuntimeBuilder<D> {
     #[must_use]
     pub fn single_issuer(mut self) -> Self {
         self.urb.setup_single_issuer();
+        self.defaults.ring_flags_set = true;
         self
     }
 
@@ -231,6 +297,7 @@ impl<D> RuntimeBuilder<D> {
     /// running). Call it after [`uring_builder`](Self::uring_builder).
     #[must_use]
     pub fn defer_taskrun(mut self) -> Self {
+        self.defaults.ring_flags_set = true;
         self.urb
             .setup_single_issuer()
             .setup_defer_taskrun()
@@ -264,6 +331,7 @@ impl<D> RuntimeBuilder<D> {
     /// other threads.
     #[must_use]
     pub fn min_wait(mut self, wait: Duration, batch: u32) -> Self {
+        self.defaults.wait_set = true;
         self.opts.min_wait = Some(wait);
         self.opts.min_wait_batch = batch;
         self
@@ -314,6 +382,7 @@ impl<D> RuntimeBuilder<D> {
     /// enters and `enter_left_taskrun` the waits that left work.
     #[must_use]
     pub fn drain_taskrun(mut self, max: u32) -> Self {
+        self.defaults.wait_set = true;
         self.opts.drain_taskrun(max);
         self
     }
@@ -455,6 +524,7 @@ impl<D> RuntimeBuilder<D> {
     #[must_use]
     pub fn sqpoll(mut self, idle: Duration, cpu: Option<u32>) -> Self {
         self.sqpoll.cfg = Some((idle, cpu));
+        self.defaults.ring_flags_set = true;
         self
     }
 
@@ -519,6 +589,7 @@ where
             fixed_files: this.fixed_files,
             sqpoll: this.sqpoll,
             park_hooks: this.park_hooks,
+            defaults: this.defaults,
             #[cfg(feature = "sync")]
             blocking_handle: this.blocking_handle,
             _mark: PhantomData,
@@ -555,6 +626,7 @@ impl<D: time_wrap::TimeWrapable> RuntimeBuilder<D> {
             fixed_files,
             sqpoll,
             park_hooks,
+            defaults,
             #[cfg(feature = "sync")]
             blocking_handle,
             ..
@@ -571,6 +643,7 @@ impl<D: time_wrap::TimeWrapable> RuntimeBuilder<D> {
             fixed_files,
             sqpoll,
             park_hooks,
+            defaults,
             #[cfg(feature = "sync")]
             blocking_handle,
             _mark: PhantomData,
@@ -629,6 +702,7 @@ impl<D> RuntimeBuilder<D> {
             fixed_files: self.fixed_files,
             sqpoll: self.sqpoll,
             park_hooks: self.park_hooks.clone(),
+            defaults: self.defaults,
             #[cfg(feature = "sync")]
             blocking_handle: crate::blocking::BlockingStrategy::ExecuteLocal.into(),
             _mark: PhantomData,

@@ -81,6 +81,11 @@ macros = ["monoio-macros"]
 sync = ["once_cell"]
 # enable bind cpu set
 utils = ["nix"]
+# declare a minimum kernel: the runtime relies on its io_uring features without the fallbacks
+# for older kernels (compiled out), and building a runtime on an older kernel fails
+min-kernel-6-1 = []
+min-kernel-6-7 = ["min-kernel-6-1"]
+min-kernel-6-13 = ["min-kernel-6-7"]
 # compile in the runtime counters (driver_stats, runtime_stats, pool counters); off: no instrumentation on hot paths
 metrics = []
 # enable debug if you want to know what runtime does

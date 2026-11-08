@@ -572,9 +572,12 @@ impl IoUringDriver {
         };
 
         let cfg = EnterConfig::new(&uring, opts);
-        // Wakes are posted into the ring itself, except on DEFER_TASKRUN (see `waker`).
-        let post_to = (cfg.setup_flags & SETUP_DEFER_TASKRUN == 0).then(|| uring.as_raw_fd());
-        let shared_waker = std::sync::Arc::new(waker::EventWaker::new(waker, post_to));
+        // Wakes are posted into the ring itself, except on DEFER_TASKRUN, which waits on a
+        // futex where the kernel has `FUTEX_WAIT` (see `waker`).
+        let defer = cfg.setup_flags & SETUP_DEFER_TASKRUN != 0;
+        let post_to = (!defer).then(|| uring.as_raw_fd());
+        let use_futex = defer && crate::driver::kernel::has_futex_wait();
+        let shared_waker = std::sync::Arc::new(waker::EventWaker::new(waker, post_to, use_futex));
         // Unbounded: nodes live in a lazily mapped arena that grows as needed.
         let (waker_queue, waker_rx, waker_keepalive) =
             super::thread::waker_queue(shared_waker.clone())?;
@@ -650,12 +653,20 @@ impl IoUringDriver {
 
     #[cfg(feature = "sync")]
     fn install_eventfd(&self, inner: &mut UringInner, fd: RawFd) {
-        let entry = opcode::Read::new(
-            io_uring::types::Fd(fd),
-            inner.eventfd_read_dst.as_mut_ptr(),
-            8,
-        )
-        .build()
+        let entry = if inner.shared_waker.use_futex {
+            // FUTEX2_SIZE_U32 | FUTEX2_PRIVATE; the word lives in the `Arc`ed waker, which the
+            // driver keeps until the ring is gone.
+            const FLAGS: u32 = 0x02 | 128;
+            opcode::FutexWait::new(inner.shared_waker.futex.as_ptr(), 0, u32::MAX as u64, FLAGS)
+                .build()
+        } else {
+            opcode::Read::new(
+                io_uring::types::Fd(fd),
+                inner.eventfd_read_dst.as_mut_ptr(),
+                8,
+            )
+            .build()
+        }
         .user_data(EVENTFD_USERDATA);
 
         let mut sq = inner.uring.submission();
@@ -934,7 +945,14 @@ impl UringInner {
             let index = cqe.user_data();
             match index {
                 #[cfg(feature = "sync")]
-                EVENTFD_USERDATA => self.eventfd_installed = false,
+                EVENTFD_USERDATA => {
+                    self.eventfd_installed = false;
+                    // Futex mode: armed again only while the word is 0. A waker that stores
+                    // 1 after this makes the next wait complete at once (EAGAIN).
+                    self.shared_waker
+                        .futex
+                        .store(0, std::sync::atomic::Ordering::Relaxed);
+                }
                 // Operations of this driver: `user_data` is a slab index (bit 61 clear: the
                 // tail of a `send_then_recv` pair lands here too, it is the pair's plain
                 // completion).

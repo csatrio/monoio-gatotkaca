@@ -200,7 +200,10 @@ fn kernel_version() -> (u32, u32) {
 // Without `IORING_SETUP_TASKRUN_FLAG` the kernel never raises `IORING_SQ_TASKRUN`.
 #[test]
 fn enter_left_taskrun_is_zero_without_taskrun_flag() {
-    let mut rt = RuntimeBuilder::<IoUringDriver>::new().build().unwrap();
+    let mut rt = RuntimeBuilder::<IoUringDriver>::new()
+        .kernel_defaults(false)
+        .build()
+        .unwrap();
     let s = ready_burst(&mut rt);
     assert!(s.enter_wait > 0, "{s:?}");
     assert_eq!(s.enter_left_taskrun, 0, "plain ring: {s:?}");

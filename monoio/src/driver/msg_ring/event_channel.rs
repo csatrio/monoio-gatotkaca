@@ -71,13 +71,14 @@ pub struct EventChannelBuilder {
     mode: EventWakeMode,
 }
 
-/// How a thread without a ring wakes a sleeping receiver (experimental, for benchmarks).
-/// Senders on ring threads always queue a `MSG_RING` SQE.
+/// How a thread without a ring wakes a sleeping receiver (for benchmarks; `Auto` picks the
+/// best the kernel has). Senders on ring threads always queue a `MSG_RING` SQE.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EventWakeMode {
-    /// `IORING_REGISTER_SEND_MSG_RING` (Linux 6.13+) into the receiver's ring, the eventfd on
-    /// `DEFER_TASKRUN` receivers and older kernels.
+    /// `IORING_REGISTER_SEND_MSG_RING` (Linux 6.13+) into the receiver's ring; on a
+    /// `DEFER_TASKRUN` receiver a futex wait (Linux 6.7+) instead; the eventfd on older
+    /// kernels.
     #[default]
     Auto,
     /// Always the eventfd (the receiver keeps a read armed on it).
@@ -146,6 +147,7 @@ impl EventChannelBuilder {
             efd: GkSharedFd::new(unsafe { OwnedFd::from_raw_fd(fd) }),
             waiting: CachePadded::new(AtomicBool::new(false)),
             mode: self.mode,
+            use_futex: AtomicBool::new(self.mode == EventWakeMode::Futex),
             futex: AtomicU32::new(0),
             #[cfg(feature = "metrics")]
             counters: Counters::default(),
@@ -219,9 +221,11 @@ pub(crate) struct Wake {
     /// is skipped: the receiver is awake or already rung, and looks again before it sleeps.
     waiting: CachePadded<AtomicBool>,
     mode: EventWakeMode,
-    /// `EventWakeMode::Futex`: the word the receiver's `FUTEX_WAIT` waits on while it is 0. A
-    /// sender stores 1 and wakes it; the receiver stores 0 when the wait completes, before it
-    /// sets `waiting` again.
+    /// The receiver waits on `futex` rather than the eventfd. Chosen by the receiver when it
+    /// binds to a ring with no wait armed, before it sets `waiting`.
+    use_futex: AtomicBool,
+    /// The word the receiver's `FUTEX_WAIT` waits on while it is 0. A sender stores 1 and wakes
+    /// it; the receiver stores 0 when the wait completes, before it sets `waiting` again.
     futex: AtomicU32,
     #[cfg(feature = "metrics")]
     counters: Counters,
@@ -255,7 +259,7 @@ impl Wake {
 
     /// Wake the receiver's armed wait: an eventfd write, or (mode `Futex`) a futex wake.
     pub(crate) fn signal_fallback(&self) {
-        if self.mode == EventWakeMode::Futex {
+        if self.use_futex.load(Ordering::Relaxed) {
             self.futex.store(1, Ordering::Release);
             // SAFETY: a futex wake on a live `u32` of this process.
             unsafe {
@@ -778,6 +782,19 @@ impl<T: Send + 'static> EventReceiver<T> {
             self.bell_addr = Some(bell.addr().clone());
             self.bell = Some(bell);
         }
+        // How senders without a ring wake us; switched only while no wait is armed.
+        if self.read.is_none() {
+            let wake = &self.shared.wake;
+            let futex = match wake.mode {
+                EventWakeMode::Futex => true,
+                EventWakeMode::Eventfd => false,
+                EventWakeMode::Auto => {
+                    self.bell_addr.as_ref().is_some_and(BellAddr::is_defer)
+                        && crate::driver::kernel::has_futex_wait()
+                }
+            };
+            wake.use_futex.store(futex, Ordering::Relaxed);
+        }
         // Without a ring handle, senders fall back to the eventfd.
         *self
             .shared
@@ -791,7 +808,7 @@ impl<T: Send + 'static> EventReceiver<T> {
             let buf = self.buf.take().unwrap_or_else(|| Box::new([0; 8]));
             let wake = self.shared.wake.clone();
             let mut data = (buf, wake);
-            let sqe = if data.1.mode == EventWakeMode::Futex {
+            let sqe = if data.1.use_futex.load(Ordering::Relaxed) {
                 // FUTEX2_SIZE_U32 | FUTEX2_PRIVATE
                 const FLAGS: u32 = 0x02 | 128;
                 opcode::FutexWait::new(data.1.futex.as_ptr(), 0, u32::MAX as u64, FLAGS).build()

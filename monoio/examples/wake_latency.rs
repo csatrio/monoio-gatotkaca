@@ -120,7 +120,8 @@ fn runtime() -> monoio::Runtime<monoio::IoUringDriver> {
     if DEFER.load(Ordering::Relaxed) {
         b.defer_taskrun().build().unwrap()
     } else {
-        b.build().unwrap()
+        // A plain ring (`new()` alone picks `defer_taskrun` on kernels that have it).
+        b.kernel_defaults(false).build().unwrap()
     }
 }
 

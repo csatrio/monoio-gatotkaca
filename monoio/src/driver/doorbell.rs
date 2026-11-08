@@ -10,7 +10,6 @@
 use std::{
     os::fd::{AsRawFd, OwnedFd, RawFd},
     rc::Rc,
-    sync::atomic::{AtomicU8, Ordering},
     task::{Context, Poll, Waker},
 };
 
@@ -164,6 +163,13 @@ pub(crate) struct Doorbell {
     addr: BellAddr,
 }
 
+impl BellAddr {
+    /// Whether the bell's ring is `DEFER_TASKRUN`.
+    pub(crate) fn is_defer(&self) -> bool {
+        self.defer
+    }
+}
+
 impl Doorbell {
     /// Register a bell on the current runtime's ring.
     ///
@@ -267,19 +273,16 @@ pub(crate) fn ring_remote(addr: &BellAddr) -> bool {
 /// `IORING_REGISTER_SEND_MSG_RING`: run one `MSG_RING` SQE without a source ring.
 const REGISTER_SEND_MSG_RING: libc::c_uint = 31;
 
-/// Whether the kernel has `IORING_REGISTER_SEND_MSG_RING`, probed by the first wake.
-static SEND_MSG_RING: AtomicU8 = AtomicU8::new(UNKNOWN);
-const UNKNOWN: u8 = 0;
-const SUPPORTED: u8 = 1;
-const UNSUPPORTED: u8 = 2;
-
 /// Post a CQE with `user_data` (res 0) into the ring behind `ring_fd` from any thread, with
-/// `IORING_REGISTER_SEND_MSG_RING` (Linux 6.13+). `false`: the kernel lacks the call or it
-/// failed; the caller falls back. The caller keeps `ring_fd` open during the call.
+/// `IORING_REGISTER_SEND_MSG_RING` (Linux 6.13+). `false`: the kernel lacks the call (see
+/// [`kernel_support`](super::kernel::kernel_support)) or it failed; the caller falls back. The
+/// caller keeps `ring_fd` open during the call.
 pub(crate) fn send_msg_ring(ring_fd: RawFd, user_data: u64) -> bool {
-    if SEND_MSG_RING.load(Ordering::Relaxed) == UNSUPPORTED {
-        return false;
-    }
+    super::kernel::has_send_msg_ring() && send_msg_ring_raw(ring_fd, user_data)
+}
+
+/// The call itself, without the support check.
+pub(crate) fn send_msg_ring_raw(ring_fd: RawFd, user_data: u64) -> bool {
     let sqe = io_uring::opcode::MsgRingData::new(io_uring::types::Fd(ring_fd), 0, user_data, None)
         .build();
     // SAFETY: `sqe` is a valid, initialised SQE (`squeue::Entry` is `repr(C)` around
@@ -293,14 +296,5 @@ pub(crate) fn send_msg_ring(ring_fd: RawFd, user_data: u64) -> bool {
             1,
         )
     };
-    if ret >= 0 {
-        SEND_MSG_RING.store(SUPPORTED, Ordering::Relaxed);
-        return true;
-    }
-    // An old kernel rejects the opcode (`EINVAL`); remember that only before the first
-    // success, so a later failure of a working call (target exiting) is just a fallback.
-    if SEND_MSG_RING.load(Ordering::Relaxed) == UNKNOWN {
-        SEND_MSG_RING.store(UNSUPPORTED, Ordering::Relaxed);
-    }
-    false
+    ret >= 0
 }

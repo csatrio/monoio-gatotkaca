@@ -74,7 +74,15 @@ async fn test_fd_leak_cancel_fail() {
     assert_eq!(r.unwrap(), 1);
     assert_eq!(buf[0], 0);
     drop(conn);
-    rx2.recv_timeout(Duration::from_secs(1)).unwrap();
+    // Wait without blocking the thread: the close is submitted by the runtime's next enter
+    // (a blocked thread never makes it, on a `defer_taskrun` ring nor on any other).
+    for _ in 0..100 {
+        if rx2.try_recv().is_ok() {
+            return;
+        }
+        monoio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the other thread never saw the connection closed");
 }
 
 // This test is used to prove the runtime try best to cancel pending op when op is dropped.

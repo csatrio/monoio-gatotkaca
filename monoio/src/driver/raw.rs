@@ -34,6 +34,7 @@ pub use super::fixed_buf::{
     WriteFixedFuture,
 };
 pub use super::fixed_files::{fixed_file_stats, FixedFileStats};
+pub use super::kernel::{kernel_support, KernelSupport};
 pub use super::msg_ring::{
     event_channel, msg_receiver, msg_ring, msg_ring_nowait, ring_handle, EventChannelBuilder,
     EventChannelStats, EventReceiver, EventSender, EventWakeMode, Mailbox, RingHandle, SendError,
