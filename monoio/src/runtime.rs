@@ -239,6 +239,19 @@ impl<D> Runtime<D> {
         self.context.reset_runtime_stats()
     }
 
+    /// Run `f` with this runtime current (as inside `block_on`, without driving it): it may
+    /// spawn tasks (they run at the next `block_on`) and use the ring.
+    pub(crate) fn enter<R>(&self, f: impl FnOnce() -> R) -> R
+    where
+        D: Driver,
+    {
+        assert!(
+            !CURRENT.is_set(),
+            "Can not enter a runtime inside a runtime"
+        );
+        self.driver.with(|| CURRENT.set(&self.context, f))
+    }
+
     /// Block on
     pub fn block_on<F>(&mut self, future: F) -> F::Output
     where

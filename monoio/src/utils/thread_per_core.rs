@@ -1,22 +1,19 @@
 //! Thread-per-core helper: N pinned runtimes, one per CPU, started and joined together.
 //!
-//! See [`ThreadPerCore`].
+//! See [`ThreadPerCore`]. Built on [`multi_thread`](crate::multi_thread).
 
-use std::{
-    fmt,
-    future::Future,
-    io,
-    os::fd::{AsRawFd, RawFd},
-    sync::{atomic::AtomicU32, mpsc, Arc, Condvar, Mutex},
-    thread::{self, JoinHandle},
-};
+use std::{fmt, future::Future, io, os::fd::AsRawFd, sync::Arc, thread};
 
 use crate::{
     driver::{raw::RingHandle, Driver, IoUringDriver},
+    multi_thread::{Handle, Label, Launched, MultiThreadBuilder, WorkerError, WorkerInfo},
     time::TimeDriver,
-    utils::bind_to_cpu_set,
-    utils::gk_rc::{gk_new, impl_gk_rc, GkRefCounted},
     Buildable, RuntimeBuilder,
+};
+
+const LABEL: Label = Label {
+    owner: "ThreadPerCore",
+    unit: "core",
 };
 
 /// What a core knows about itself and its peers, passed to the closures of [`ThreadPerCore`].
@@ -33,6 +30,17 @@ pub struct CoreInfo {
     /// core may message any peer from its first poll on. Empty in the
     /// [`builder`](ThreadPerCore::builder) closure, which runs before that.
     pub rings: Arc<[RingHandle]>,
+}
+
+impl CoreInfo {
+    fn new(w: &WorkerInfo, cpus: &[usize]) -> Self {
+        Self {
+            index: w.index,
+            cpu: w.cpu.unwrap_or(cpus[w.index]),
+            cores: w.workers,
+            rings: w.rings.clone(),
+        }
+    }
 }
 
 impl fmt::Debug for CoreInfo {
@@ -70,22 +78,34 @@ type BuilderFn<D> = dyn Fn(&CoreInfo) -> RuntimeBuilder<D> + Send + Sync;
 /// let _results = handle.join();
 /// ```
 ///
+/// A thin layer over [`multi_thread`](crate::multi_thread) (one worker per CPU, every worker
+/// on its own thread, pinned, runtime built by the [`builder`](Self::builder) closure).
+///
 /// - **Driver.** By default each core runs `RuntimeBuilder::new().enable_timer()` (driver
 ///   `TimeDriver<IoUringDriver>`). [`builder`](Self::builder) replaces it with any
 ///   `RuntimeBuilder<D>`, with or without the timer (`D` is then `IoUringDriver`).
-/// - **Startup.** Each thread pins itself ([`bind_to_cpu_set`]), calls the builder closure and
-///   builds its runtime. [`run`](Self::run) waits until every core has done so. If any core
-///   fails (pinning, build, a panic in the builder closure, thread spawn), no closure runs: the
-///   started cores drop their runtimes, their threads are joined and `run` returns the first
+/// - **Startup.** Each thread pins itself ([`bind_to_cpu_set`](crate::utils::bind_to_cpu_set)),
+///   calls the builder closure and builds its runtime. [`run`](Self::run) waits until every
+///   core has done so. If any core fails (pinning, build, a panic in the builder closure,
+///   thread spawn), no closure runs, the started cores are stopped and `run` returns the first
 ///   error (naming the core and CPU). Otherwise every core gets the full [`CoreInfo::rings`]
-///   and runs `block_on(f(info))`.
-/// - **Shutdown.** Each core's thread ends when its future returns (tasks still spawned on it
-///   are dropped with the runtime). [`TpcHandle::join`] waits for all of them.
+///   and runs `f(info)`.
+/// - **End.** A core whose future returned keeps driving its ring (its spawned tasks keep
+///   running, it still receives `msg_ring`s) until every core's future returned; then all
+///   threads end and the tasks still spawned are dropped with their runtimes.
+///   [`TpcHandle::join`] waits for that. [`TpcHandle::handle`] gives the runtime's
+///   [`Handle`]: [`Handle::shutdown`] from any thread drops every core's future
+///   ([`multi_thread::stopping()`](crate::multi_thread::stopping) resolves on the cores first).
+/// - **Panics.** A panic in one core's future stops the others (their futures are dropped);
+///   `join` returns the payload for the core that panicked and an `Err` with a message
+///   payload for the stopped ones.
 /// - **SO_REUSEPORT.** Bind a listener per core with
 ///   `TcpListener::bind_with_config(addr, &ListenerOpts::new().reuse_port(true))`. The kernel
 ///   picks the socket by a hash of the connection's addresses, so the split is only even on
-///   average. Steering by CPU (`SO_INCOMING_CPU`, a `SO_ATTACH_REUSEPORT_CBPF` program) is not
-///   done here.
+///   average. To steer by CPU, add
+///   [`incoming_cpu(Some(core.cpu))`](crate::net::ListenerOpts::incoming_cpu)
+///   (`SO_INCOMING_CPU`): the kernel then prefers the core on the CPU that processed the
+///   connection's packets (needs a NIC whose receive queues spread flows over these CPUs).
 pub struct ThreadPerCore<D = TimeDriver<IoUringDriver>> {
     cpus: Vec<usize>,
     builder: Arc<BuilderFn<D>>,
@@ -120,7 +140,8 @@ impl ThreadPerCore {
 impl<D> ThreadPerCore<D> {
     /// The runtime builder of each core, called on that core's thread after pinning (so
     /// [`CoreInfo::rings`] is still empty). Return `RuntimeBuilder::<IoUringDriver>::new()`
-    /// for a runtime without the timer, or add `.enable_timer()`.
+    /// for a runtime without the timer, or add `.enable_timer()`. With the `sync` feature the
+    /// blocking settings stay as this closure sets them (no pool is attached otherwise).
     ///
     /// Don't set `attach_wq` yourself; use [`attach_wq`](Self::attach_wq), which is applied
     /// after this closure (so it survives `uring_builder`).
@@ -138,10 +159,8 @@ impl<D> ThreadPerCore<D> {
     }
 
     /// Share one io-wq (`IORING_SETUP_ATTACH_WQ`) between all cores. Core 0 is built first and
-    /// is the primary; the others attach to its ring. Core 0's runtime is kept alive until the
-    /// threads of all other cores have ended (its thread waits for them after its own future
-    /// returned, or while unwinding from a panic), so do not make core 0's future wait for a
-    /// thread that waits for core 0's *thread* to end.
+    /// is the primary; the others attach to its ring. Core 0's runtime is dropped after the
+    /// threads of all other cores have ended.
     ///
     /// Default off: each ring has its own io-wq.
     #[must_use]
@@ -157,7 +176,7 @@ impl<D> ThreadPerCore<D> {
         self
     }
 
-    /// Start every core and run `f(info)` on each with `block_on`.
+    /// Start every core and run `f(info)` on each.
     ///
     /// Returns once all runtimes are built (see the type docs for the error behaviour), with a
     /// handle to join the cores. `cpus` must not be empty (`InvalidInput`).
@@ -168,254 +187,81 @@ impl<D> ThreadPerCore<D> {
         Fut: Future<Output = T> + 'static,
         T: Send + 'static,
     {
-        let cores = self.cpus.len();
-        if cores == 0 {
+        if self.cpus.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "ThreadPerCore: empty CPU list",
             ));
         }
-        let f = Arc::new(f);
-        // With attach_wq, core 0 waits until the others are gone.
-        let latch = gk_new(Latch::new(if self.attach_wq { cores - 1 } else { 0 }));
-
-        let mut started: Vec<Started<T>> = Vec::with_capacity(cores);
-        let mut rings: Vec<RingHandle> = Vec::with_capacity(cores);
-        let mut error: Option<io::Error> = None;
-
-        let mut index = 0;
-        while index < cores {
-            let wq_fd = match (self.attach_wq, rings.first()) {
-                (true, Some(primary)) => Some(primary.as_raw_fd()),
-                _ => None,
-            };
-            match self.spawn_core(index, wq_fd, &f, &latch) {
-                Ok(s) => started.push(s),
-                Err(e) => {
-                    error = Some(e);
-                    break;
-                }
-            }
-            index += 1;
-            // With attach_wq, core 0 must exist before the others can attach to it.
-            if self.attach_wq && index == 1 {
-                match collect(&self.cpus, &mut started[..1], &mut rings) {
-                    Ok(()) => {}
-                    Err(e) => {
-                        error = Some(e);
-                        break;
-                    }
-                }
-            }
-        }
-        if self.attach_wq {
-            // Cores that were never started will not count down themselves.
-            for _ in index.max(1)..cores {
-                latch.count_down();
-            }
-        }
-        if error.is_none() {
-            let from = rings.len();
-            if let Err(e) = collect(&self.cpus, &mut started[from..], &mut rings) {
-                error = Some(e);
-            }
-        }
-
-        if let Some(e) = error {
-            for s in &started {
-                let _ = s.go.send(None);
-            }
-            for s in started {
-                let _ = s.thread.join();
-            }
-            return Err(e);
-        }
-
-        let rings: Arc<[RingHandle]> = rings.into();
-        let mut threads = Vec::with_capacity(cores);
-        for s in started {
-            // The thread waits on this receiver, so the send cannot fail unless it panicked,
-            // which `join` reports.
-            let _ = s.go.send(Some(rings.clone()));
-            threads.push(s.thread);
-        }
-        Ok(TpcHandle { threads })
+        let cpus: Arc<[usize]> = self.cpus.into();
+        let builder = self.builder;
+        let build_cpus = cpus.clone();
+        let launched = MultiThreadBuilder::per_worker(
+            move |w: &WorkerInfo| builder(&CoreInfo::new(w, &build_cpus)),
+            LABEL,
+        )
+        .worker_threads(cpus.len())
+        .pin_threads(cpus.iter().copied())
+        .thread_name(self.thread_name)
+        .share_io_wq(self.attach_wq)
+        .launch(move |w: WorkerInfo| f(CoreInfo::new(&w, &cpus)))?;
+        Ok(TpcHandle { launched })
     }
-
-    fn spawn_core<F, Fut, T>(
-        &self,
-        index: usize,
-        wq_fd: Option<RawFd>,
-        f: &Arc<F>,
-        latch: &GkRefCounted<Latch>,
-    ) -> io::Result<Started<T>>
-    where
-        D: Buildable + Driver + AsRawFd + 'static,
-        F: Fn(CoreInfo) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = T> + 'static,
-        T: Send + 'static,
-    {
-        let (ready_tx, ready) = mpsc::channel::<io::Result<RingHandle>>();
-        let (go, go_rx) = mpsc::channel::<Option<Arc<[RingHandle]>>>();
-        let cpu = self.cpus[index];
-        let cores = self.cpus.len();
-        let attach = self.attach_wq;
-        let builder = self.builder.clone();
-        let f = f.clone();
-        let latch = latch.clone();
-
-        let thread = thread::Builder::new()
-            .name(format!("{}-{index}", self.thread_name))
-            .spawn(move || -> Option<T> {
-                // Declared first, dropped last: a secondary counts down after its runtime is gone.
-                let _secondary = (attach && index > 0).then(|| CountDown(latch.clone()));
-                let mut info = CoreInfo {
-                    index,
-                    cpu,
-                    cores,
-                    rings: Arc::from(Vec::new()),
-                };
-                let built = bind_to_cpu_set(Some(cpu))
-                    .map_err(|e| io::Error::from_raw_os_error(e as i32))
-                    .and_then(|()| {
-                        let mut b = builder(&info);
-                        if let Some(fd) = wq_fd {
-                            b = b.attach_wq(fd);
-                        }
-                        <D as Buildable>::build(b)
-                    })
-                    .and_then(|rt| RingHandle::new(rt.driver()).map(|h| (rt, h)));
-                let mut rt = match built {
-                    Ok((rt, handle)) => {
-                        let _ = ready_tx.send(Ok(handle));
-                        rt
-                    }
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e));
-                        return None;
-                    }
-                };
-                drop(ready_tx);
-                // Declared after the runtime, dropped before it: the primary's runtime lives
-                // until every secondary has ended.
-                let _primary = (attach && index == 0).then(|| WaitZero(latch.clone()));
-                info.rings = go_rx.recv().ok().flatten()?;
-                Some(rt.block_on(f(info)))
-            })?;
-        Ok(Started { thread, ready, go })
-    }
-}
-
-/// Wait for the startup reports of `started`, appending their rings.
-fn collect<T>(
-    cpus: &[usize],
-    started: &mut [Started<T>],
-    rings: &mut Vec<RingHandle>,
-) -> io::Result<()> {
-    for s in started {
-        let index = rings.len();
-        let cpu = cpus[index];
-        match s.ready.recv() {
-            Ok(Ok(handle)) => rings.push(handle),
-            Ok(Err(e)) => {
-                return Err(io::Error::new(
-                    e.kind(),
-                    format!("ThreadPerCore: core {index} (cpu {cpu}) failed to start: {e}"),
-                ))
-            }
-            Err(_) => {
-                return Err(io::Error::other(format!(
-                    "ThreadPerCore: core {index} (cpu {cpu}) panicked during startup"
-                )))
-            }
-        }
-    }
-    Ok(())
-}
-
-struct Started<T> {
-    thread: JoinHandle<Option<T>>,
-    ready: mpsc::Receiver<io::Result<RingHandle>>,
-    go: mpsc::Sender<Option<Arc<[RingHandle]>>>,
 }
 
 /// The running cores of a [`ThreadPerCore`].
-#[derive(Debug)]
 pub struct TpcHandle<T> {
-    threads: Vec<JoinHandle<Option<T>>>,
+    launched: Launched<T>,
+}
+
+impl<T> fmt::Debug for TpcHandle<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TpcHandle")
+            .field("cores", &self.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<T> TpcHandle<T> {
     /// Number of cores.
     pub fn len(&self) -> usize {
-        self.threads.len()
+        self.launched.handle().workers()
     }
 
     /// Always false: `run` never starts zero cores.
     pub fn is_empty(&self) -> bool {
-        self.threads.is_empty()
+        self.len() == 0
     }
 
-    /// Wait for every core's thread and return each result in core order; `Err` holds the
-    /// panic payload of a core whose future (or runtime) panicked.
+    /// The runtime's handle, usable from any thread: [`Handle::shutdown`] stops every core
+    /// (each core's [`stopping()`](crate::multi_thread::stopping) resolves, then its future is
+    /// dropped), [`Handle::rings`] for `msg_ring` from outside.
+    pub fn handle(&self) -> &Handle {
+        self.launched.handle()
+    }
+
+    /// Wait until every core's future returned (or was stopped) and the threads ended; each
+    /// result in core order. `Err` holds the panic payload of a core whose future (or runtime)
+    /// panicked, or a `&'static str` payload for a core whose future was dropped because
+    /// another core panicked or [`Handle::shutdown`] was called.
     pub fn join(self) -> Vec<thread::Result<T>> {
-        self.threads
+        let handle = self.launched.handle().clone();
+        let results = self.launched.join();
+        let shutdown = handle.is_stopping();
+        results
             .into_iter()
-            .map(|t| match t.join() {
-                Ok(Some(v)) => Ok(v),
-                // Not reachable: every thread got its rings before the handle was returned.
-                Ok(None) => Err(Box::new("ThreadPerCore: core did not start") as _),
-                Err(p) => Err(p),
+            .map(|r| {
+                r.map_err(|e| match e {
+                    WorkerError::Panicked(p) => p,
+                    WorkerError::Stopped if shutdown => {
+                        Box::new("ThreadPerCore: core stopped by a shutdown") as _
+                    }
+                    WorkerError::Stopped => {
+                        Box::new("ThreadPerCore: core stopped after another core panicked") as _
+                    }
+                    WorkerError::Gone => Box::new("ThreadPerCore: core gone") as _,
+                })
             })
             .collect()
-    }
-}
-
-struct Latch {
-    ref_count: AtomicU32,
-    count: Mutex<usize>,
-    zero: Condvar,
-}
-
-impl_gk_rc!(Latch);
-
-impl Latch {
-    fn new(count: usize) -> Self {
-        Self {
-            ref_count: AtomicU32::new(1),
-            count: Mutex::new(count),
-            zero: Condvar::new(),
-        }
-    }
-
-    fn count_down(&self) {
-        let mut c = self.count.lock().unwrap_or_else(|e| e.into_inner());
-        *c = c.saturating_sub(1);
-        if *c == 0 {
-            self.zero.notify_all();
-        }
-    }
-
-    fn wait_zero(&self) {
-        let mut c = self.count.lock().unwrap_or_else(|e| e.into_inner());
-        while *c > 0 {
-            c = self.zero.wait(c).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-}
-
-struct CountDown(GkRefCounted<Latch>);
-
-impl Drop for CountDown {
-    fn drop(&mut self) {
-        self.0.count_down();
-    }
-}
-
-struct WaitZero(GkRefCounted<Latch>);
-
-impl Drop for WaitZero {
-    fn drop(&mut self) {
-        self.0.wait_zero();
     }
 }

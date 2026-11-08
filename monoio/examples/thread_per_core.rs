@@ -6,8 +6,8 @@
 //! accepted after `--secs` (or on Ctrl-C when built with `--features signal`).
 //!
 //! The kernel picks the listener of a new connection by a hash of its addresses, so the split
-//! is even only on average. Steering by CPU (`SO_INCOMING_CPU`, a reuse-port BPF program) is
-//! out of scope here.
+//! is even only on average. To steer connections to the core whose CPU took their
+//! packets, bind with `ListenerOpts::new().incoming_cpu(Some(core.cpu))` (`SO_INCOMING_CPU`).
 
 use std::{cell::Cell, rc::Rc, sync::mpsc, time::Duration};
 

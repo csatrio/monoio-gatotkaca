@@ -26,6 +26,7 @@ extern crate alloc;
 
 #[cfg(feature = "sync")]
 pub mod blocking;
+pub mod multi_thread;
 
 pub mod buf;
 pub mod fs;

@@ -21,6 +21,8 @@ pub use crate::driver::op::{
     send_zc::{SendZcFuture, ZcPending},
 };
 pub use listener::TcpListener;
+
+pub(crate) use listener::bind_std;
 pub use multishot::{AcceptStream, DirectAcceptStream, MultiRecvReader, RecvStream};
 pub use split::{TcpOwnedReadHalf, TcpOwnedWriteHalf};
 pub use stream::{TcpConnectOpts, TcpStream};

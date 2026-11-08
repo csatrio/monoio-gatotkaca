@@ -138,7 +138,7 @@ fn build_config(input: syn::ItemFn, args: AttributeArgs) -> Result<FinalConfig, 
                     }
                     "worker_threads" | "workers" | "threads" => {
                         config.set_threads(lit.clone(), syn::spanned::Spanned::span(lit))?;
-                        // Function must return `()` since it will be swallowed.
+                        // Function must return `()`: the body runs once per worker.
                         if !matches!(config.threads, None | Some((1, _)))
                             && !matches!(input.sig.output, syn::ReturnType::Default)
                         {
@@ -242,7 +242,7 @@ fn parse_knobs(mut input: syn::ItemFn, is_test: bool, config: FinalConfig) -> To
         // Check covered when building config.
         debug_assert!(matches!(input.sig.output, syn::ReturnType::Default));
 
-        let threads = config.threads.unwrap();
+        let threads = config.threads.unwrap() as usize;
         let threads_expr = if threads == 0 {
             // auto detected parallism
             quote!(::std::thread::available_parallelism()
@@ -251,29 +251,12 @@ fn parse_knobs(mut input: syn::ItemFn, is_test: bool, config: FinalConfig) -> To
         } else {
             quote!(#threads)
         };
+        // The body runs on every worker of a `RuntimeBuilder::multi_thread()` runtime (worker
+        // 0 is this thread); the call returns once all of them returned and re-raises the
+        // first panic.
         input.block = syn::parse2(quote_spanned! {last_stmt_end_span=>
             {
-                let body = async #body;
-
-                #[allow(clippy::needless_collect)]
-                let threads: Vec<_> = (1 .. #threads_expr)
-                    .map(|_| {
-                        ::std::thread::spawn(|| {
-                            #rt.build()
-                                .expect("Failed building the Runtime")
-                                .block_on(async #body);
-                        })
-                    })
-                    .collect();
-                // Run on main threads
-                #rt.build()
-                    .expect("Failed building the Runtime")
-                    .block_on(body);
-
-                // Wait for other threads
-                threads.into_iter().for_each(|t| {
-                    let _ = t.join();
-                });
+                monoio::multi_thread::__run_main(#rt, #threads_expr, || async #body)
             }
         })
         .expect("Parsing failure");

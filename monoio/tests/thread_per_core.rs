@@ -226,3 +226,96 @@ fn empty_cpu_list() {
     let err = ThreadPerCore::new([]).run(|_| async {}).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
 }
+
+#[test]
+fn panic_stops_other_cores() {
+    let Some(cpus) = two_cpus() else { return };
+    let handle = ThreadPerCore::new(cpus)
+        .builder(|_| RuntimeBuilder::<IoUringDriver>::new())
+        .run(|core| async move {
+            if core.index == 1 {
+                panic!("core 1 panics");
+            }
+            std::future::pending::<()>().await;
+        });
+    let handle = match handle {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("skip: could not start 2 cores: {e}");
+            return;
+        }
+    };
+    let start = Instant::now();
+    let results = handle.join();
+    assert!(start.elapsed() < Duration::from_secs(10));
+    let msg = |p: &Box<dyn std::any::Any + Send>| {
+        p.downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| p.downcast_ref::<String>().cloned())
+            .unwrap_or_default()
+    };
+    let core0 = results[0].as_ref().expect_err("core 0 must be stopped");
+    assert!(msg(core0).contains("stopped"), "{}", msg(core0));
+    let core1 = results[1].as_ref().expect_err("core 1 panicked");
+    assert_eq!(msg(core1), "core 1 panics");
+}
+
+#[test]
+fn handle_shutdown_stops_cores() {
+    let Some(cpus) = two_cpus() else { return };
+    let handle = ThreadPerCore::new(cpus)
+        .builder(|_| RuntimeBuilder::<IoUringDriver>::new())
+        .run(|_| std::future::pending::<()>());
+    let handle = match handle {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("skip: could not start 2 cores: {e}");
+            return;
+        }
+    };
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(!handle.handle().is_stopping());
+    handle.handle().shutdown();
+    let start = Instant::now();
+    let results = handle.join();
+    assert!(start.elapsed() < Duration::from_secs(10));
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|r| r.is_err()));
+}
+
+#[test]
+fn returned_core_keeps_running_tasks() {
+    let Some(cpus) = two_cpus() else { return };
+    let flag = Arc::new(AtomicBool::new(false));
+    let handle = {
+        let flag = flag.clone();
+        // The default builder enables the timer.
+        ThreadPerCore::new(cpus).run(move |core| {
+            let flag = flag.clone();
+            async move {
+                if core.index == 0 {
+                    monoio::spawn(async move {
+                        monoio::time::sleep(Duration::from_millis(20)).await;
+                        flag.store(true, Ordering::SeqCst);
+                    });
+                } else {
+                    monoio::time::sleep(Duration::from_millis(100)).await;
+                }
+                core.index
+            }
+        })
+    };
+    let handle = match handle {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("skip: could not start 2 cores: {e}");
+            return;
+        }
+    };
+    let results: Vec<_> = handle.join().into_iter().map(Result::unwrap).collect();
+    assert_eq!(results, vec![0, 1]);
+    assert!(
+        flag.load(Ordering::SeqCst),
+        "core 0's task did not run after its future returned"
+    );
+}

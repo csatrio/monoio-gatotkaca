@@ -581,7 +581,8 @@ impl<D: time_wrap::TimeWrapable> RuntimeBuilder<D> {
 impl<D> RuntimeBuilder<D> {
     /// Run `f` on the runtime's thread right before it parks (waits in `io_uring_enter` for
     /// completions), inside the runtime context. Like tokio's `on_thread_park`: keep it short,
-    /// it runs on every park.
+    /// it runs on every park. With [`multi_thread`](Self::multi_thread) every ring thread
+    /// runs it.
     #[must_use]
     pub fn on_thread_park<F>(mut self, f: F) -> Self
     where
@@ -600,6 +601,38 @@ impl<D> RuntimeBuilder<D> {
     {
         self.park_hooks.on_unpark = Some(std::sync::Arc::new(f));
         self
+    }
+
+    /// Override the park hooks that are set in `hooks` (multi-threaded runtime).
+    pub(crate) fn with_park_hooks(mut self, hooks: &crate::runtime::ParkHooks) -> Self {
+        if let Some(h) = &hooks.on_park {
+            self.park_hooks.on_park = Some(h.clone());
+        }
+        if let Some(h) = &hooks.on_unpark {
+            self.park_hooks.on_unpark = Some(h.clone());
+        }
+        self
+    }
+
+    /// A copy of every setting except the blocking handle (a `Box<dyn ThreadPool>` can't be
+    /// copied; the copy gets the default strategy), for building one runtime per thread.
+    pub(crate) fn clone_template(&self) -> Self {
+        Self {
+            entries: self.entries,
+            urb: self.urb.clone(),
+            opts: self.opts,
+            task_budget: self.task_budget,
+            coop_budget: self.coop_budget,
+            lifo_slot: self.lifo_slot,
+            small_io_max: self.small_io_max,
+            iowq_max_workers: self.iowq_max_workers,
+            fixed_files: self.fixed_files,
+            sqpoll: self.sqpoll,
+            park_hooks: self.park_hooks.clone(),
+            #[cfg(feature = "sync")]
+            blocking_handle: crate::blocking::BlockingStrategy::ExecuteLocal.into(),
+            _mark: PhantomData,
+        }
     }
 
     /// Attach thread pool, this will overwrite blocking strategy.
