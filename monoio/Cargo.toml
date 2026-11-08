@@ -18,7 +18,7 @@ name = "monoio"
 [dependencies]
 # Lock-free Treiber stack, cache padding and CAS backoff (re-exported crossbeam-utils) for
 # `uring::event_channel` and the remote-waker queue.
-adaptif-gatotkaca-utils = "0.14.0"
+adaptif-gatotkaca-utils = "0.15.0"
 monoio-macros = { workspace = true, optional = true }
 
 auto-const-array = "0.2.2"
@@ -28,7 +28,6 @@ socket2 = { version = "0.6.5", features = ["all"] }
 memchr = "2.8.3"
 
 bytes = { version = "1.12.1", optional = true }
-threadpool = { version = "1.8.1", optional = true }
 tracing = { version = "0.1.44", default-features = false, features = [
     "std",
 ], optional = true }
@@ -49,6 +48,13 @@ rustls = { version = "0.23.46", default-features = false, features = ["std", "tl
 futures = "0.3.34"
 local-sync = "0.1.1"
 tempfile = "3.27.0"
+# baseline pool for the blocking_bench example
+threadpool = "1.8.1"
+
+# model tests of the blocking pool (`src/blocking/loom_tests.rs`), with `--cfg loom`
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7.2"
+
 
 [features]
 # use nightly only feature flags
@@ -72,7 +78,7 @@ symlinkat = []
 # enable `async main` macros support
 macros = ["monoio-macros"]
 # allow waker to be sent across threads
-sync = ["threadpool", "once_cell"]
+sync = ["once_cell"]
 # enable bind cpu set
 utils = ["nix"]
 # compile in the runtime counters (driver_stats, runtime_stats, pool counters); off: no instrumentation on hot paths
@@ -111,6 +117,11 @@ required-features = ["utils"]
 [[example]]
 name = "smallframes"
 required-features = ["bytes", "utils"]
+
+# spawn_blocking pool: submit cost, round trip, throughput, fairness (new pool vs threadpool)
+[[example]]
+name = "blocking_bench"
+required-features = ["sync"]
 
 # request/response reproducer for round 3 (docs/performance-improvement/ROUND3-PLAN.md, r3-repro)
 [[example]]
