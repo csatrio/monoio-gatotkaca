@@ -14,6 +14,8 @@ pub struct ListenerOpts {
     pub recv_buf_size: Option<usize>,
     /// TCP fast open.
     pub tcp_fast_open: bool,
+    /// `SO_INCOMING_CPU` or None to leave it unset.
+    pub incoming_cpu: Option<usize>,
 }
 
 impl Default for ListenerOpts {
@@ -34,6 +36,7 @@ impl ListenerOpts {
             send_buf_size: None,
             recv_buf_size: None,
             tcp_fast_open: false,
+            incoming_cpu: None,
         }
     }
 
@@ -86,6 +89,21 @@ impl ListenerOpts {
     #[inline]
     pub fn tcp_fast_open(mut self, fast_open: bool) -> Self {
         self.tcp_fast_open = fast_open;
+        self
+    }
+
+    /// Specify SO_INCOMING_CPU.
+    ///
+    /// Inside an SO_REUSEPORT group the kernel then prefers, for a new connection, the
+    /// listener whose CPU matches the CPU that processed the incoming SYN (Linux 6.1+ inside
+    /// a reuseport group). Only useful when the thread accepting on this listener is pinned
+    /// to that CPU (e.g. `MultiThreadBuilder::pin_threads`) and the NIC's RSS/RPS spreads
+    /// flows across those CPUs. Over loopback every connection is processed on the
+    /// connecting client's CPU, so a local benchmark puts all connections on one listener.
+    #[must_use]
+    #[inline]
+    pub fn incoming_cpu(mut self, cpu: Option<usize>) -> Self {
+        self.incoming_cpu = cpu;
         self
     }
 }

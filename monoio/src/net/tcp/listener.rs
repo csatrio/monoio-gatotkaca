@@ -19,6 +19,42 @@ use crate::{
     net::{AcceptFlags, ListenerOpts},
 };
 
+/// Create, configure, bind and listen a TCP socket with `opts` (no runtime needed: usable on any
+/// thread).
+pub(crate) fn bind_std(addr: SocketAddr, opts: &ListenerOpts) -> io::Result<std::net::TcpListener> {
+    let domain = if addr.is_ipv6() {
+        socket2::Domain::IPV6
+    } else {
+        socket2::Domain::IPV4
+    };
+    let sys_listener =
+        socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+
+    let addr = socket2::SockAddr::from(addr);
+    if opts.reuse_port {
+        sys_listener.set_reuse_port(true)?;
+    }
+    if opts.reuse_addr {
+        sys_listener.set_reuse_address(true)?;
+    }
+    if let Some(send_buf_size) = opts.send_buf_size {
+        sys_listener.set_send_buffer_size(send_buf_size)?;
+    }
+    if let Some(recv_buf_size) = opts.recv_buf_size {
+        sys_listener.set_recv_buffer_size(recv_buf_size)?;
+    }
+    if opts.tcp_fast_open {
+        super::tfo::set_tcp_fastopen(&sys_listener, opts.backlog)?;
+    }
+    if let Some(cpu) = opts.incoming_cpu {
+        sys_listener.set_cpu_affinity(cpu)?;
+    }
+    sys_listener.bind(&addr)?;
+    sys_listener.listen(opts.backlog)?;
+
+    Ok(sys_listener.into())
+}
+
 /// A TCP listening socket.
 ///
 /// # Writing an accept loop
@@ -188,33 +224,7 @@ impl TcpListener {
             .next()
             .ok_or_else(|| io::Error::other("empty address"))?;
 
-        let domain = if addr.is_ipv6() {
-            socket2::Domain::IPV6
-        } else {
-            socket2::Domain::IPV4
-        };
-        let sys_listener =
-            socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
-
-        let addr = socket2::SockAddr::from(addr);
-        if opts.reuse_port {
-            sys_listener.set_reuse_port(true)?;
-        }
-        if opts.reuse_addr {
-            sys_listener.set_reuse_address(true)?;
-        }
-        if let Some(send_buf_size) = opts.send_buf_size {
-            sys_listener.set_send_buffer_size(send_buf_size)?;
-        }
-        if let Some(recv_buf_size) = opts.recv_buf_size {
-            sys_listener.set_recv_buffer_size(recv_buf_size)?;
-        }
-        if opts.tcp_fast_open {
-            super::tfo::set_tcp_fastopen(&sys_listener, opts.backlog)?;
-        }
-        sys_listener.bind(&addr)?;
-        sys_listener.listen(opts.backlog)?;
-
+        let sys_listener = bind_std(addr, opts)?;
         let fd = sys_listener.into_raw_fd();
 
         Ok(Self::from_shared_fd(SharedFd::new(fd)?))
