@@ -23,8 +23,26 @@ thread_local! {
         coop_budget: None,
         lifo_slot: false,
         small_io_max: 0,
+        park_hooks: ParkHooks::NONE,
         #[cfg(feature = "metrics")]
         stats: Default::default(),
+    };
+}
+
+/// A hook run on a runtime thread, see `RuntimeBuilder::on_thread_park`.
+pub(crate) type Hook = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+/// `RuntimeBuilder::{on_thread_park, on_thread_unpark}`.
+#[derive(Clone, Default)]
+pub(crate) struct ParkHooks {
+    pub(crate) on_park: Option<Hook>,
+    pub(crate) on_unpark: Option<Hook>,
+}
+
+impl ParkHooks {
+    pub(crate) const NONE: Self = Self {
+        on_park: None,
+        on_unpark: None,
     };
 }
 
@@ -61,6 +79,9 @@ pub(crate) struct Context {
     /// `RuntimeBuilder::small_io_priority` (0: off).
     pub(crate) small_io_max: u32,
 
+    /// `RuntimeBuilder::{on_thread_park, on_thread_unpark}`.
+    pub(crate) park_hooks: ParkHooks,
+
     /// Scheduler counters, see [`crate::RuntimeStats`].
     #[cfg(feature = "metrics")]
     pub(crate) stats: crate::runtime_stats::StatsCell,
@@ -81,6 +102,7 @@ impl Context {
             coop_budget: None,
             lifo_slot: false,
             small_io_max: 0,
+            park_hooks: ParkHooks::NONE,
             #[cfg(feature = "metrics")]
             stats: Default::default(),
         }
@@ -98,6 +120,7 @@ impl Context {
             coop_budget: None,
             lifo_slot: false,
             small_io_max: 0,
+            park_hooks: ParkHooks::NONE,
             #[cfg(feature = "metrics")]
             stats: Default::default(),
         }
@@ -357,6 +380,10 @@ impl<D> Runtime<D> {
                     #[cfg(feature = "metrics")]
                     let park_start = std::time::Instant::now();
 
+                    if let Some(f) = &self.context.park_hooks.on_park {
+                        f();
+                    }
+
                     // Wait and Process CQ(the error is ignored for not debug mode)
                     #[cfg(not(all(debug_assertions, feature = "debug")))]
                     let _ = self.driver.park();
@@ -364,6 +391,10 @@ impl<D> Runtime<D> {
                     #[cfg(all(debug_assertions, feature = "debug"))]
                     if let Err(e) = self.driver.park() {
                         trace!("park error: {:?}", e);
+                    }
+
+                    if let Some(f) = &self.context.park_hooks.on_unpark {
+                        f();
                     }
 
                     metric!(

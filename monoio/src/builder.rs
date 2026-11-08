@@ -42,11 +42,14 @@ pub struct RuntimeBuilder<D> {
     // SQPOLL settings, applied at `build()`, see `sqpoll`
     sqpoll: sqpoll_check::SqpollSettings,
 
+    // `on_thread_park` / `on_thread_unpark`
+    park_hooks: crate::runtime::ParkHooks,
+
     // blocking handle
     #[cfg(feature = "sync")]
     blocking_handle: crate::blocking::BlockingHandle,
-    // driver mark
-    _mark: PhantomData<D>,
+    // driver mark (a type marker only: the builder holds no driver, so it is `Send`)
+    _mark: PhantomData<fn() -> D>,
 }
 
 scoped_thread_local!(pub(crate) static BUILD_THREAD_ID: usize);
@@ -88,6 +91,7 @@ impl<T> RuntimeBuilder<T> {
             iowq_max_workers: None,
             fixed_files: [0, 0],
             sqpoll: sqpoll_check::SqpollSettings::default(),
+            park_hooks: Default::default(),
 
             #[cfg(feature = "sync")]
             blocking_handle: crate::blocking::BlockingStrategy::ExecuteLocal.into(),
@@ -149,6 +153,7 @@ impl Buildable for IoUringDriver {
             context.coop_budget = this.coop_budget;
             context.lifo_slot = this.lifo_slot;
             context.small_io_max = this.small_io_max;
+            context.park_hooks = this.park_hooks;
             Ok(Runtime::new(context, driver))
         })
     }
@@ -513,6 +518,7 @@ where
             iowq_max_workers: this.iowq_max_workers,
             fixed_files: this.fixed_files,
             sqpoll: this.sqpoll,
+            park_hooks: this.park_hooks,
             #[cfg(feature = "sync")]
             blocking_handle: this.blocking_handle,
             _mark: PhantomData,
@@ -548,6 +554,7 @@ impl<D: time_wrap::TimeWrapable> RuntimeBuilder<D> {
             iowq_max_workers,
             fixed_files,
             sqpoll,
+            park_hooks,
             #[cfg(feature = "sync")]
             blocking_handle,
             ..
@@ -563,6 +570,7 @@ impl<D: time_wrap::TimeWrapable> RuntimeBuilder<D> {
             iowq_max_workers,
             fixed_files,
             sqpoll,
+            park_hooks,
             #[cfg(feature = "sync")]
             blocking_handle,
             _mark: PhantomData,
@@ -571,6 +579,29 @@ impl<D: time_wrap::TimeWrapable> RuntimeBuilder<D> {
 }
 
 impl<D> RuntimeBuilder<D> {
+    /// Run `f` on the runtime's thread right before it parks (waits in `io_uring_enter` for
+    /// completions), inside the runtime context. Like tokio's `on_thread_park`: keep it short,
+    /// it runs on every park.
+    #[must_use]
+    pub fn on_thread_park<F>(mut self, f: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.park_hooks.on_park = Some(std::sync::Arc::new(f));
+        self
+    }
+
+    /// Run `f` on the runtime's thread right after a park returns, inside the runtime context,
+    /// before the woken tasks run. See [`on_thread_park`](Self::on_thread_park).
+    #[must_use]
+    pub fn on_thread_unpark<F>(mut self, f: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.park_hooks.on_unpark = Some(std::sync::Arc::new(f));
+        self
+    }
+
     /// Attach thread pool, this will overwrite blocking strategy.
     /// All `spawn_blocking` will be executed on given thread pool.
     #[cfg(feature = "sync")]
