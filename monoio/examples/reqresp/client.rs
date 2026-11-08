@@ -101,12 +101,24 @@ struct State {
     slots: Vec<Slot>,
 }
 
+/// How long a connection may keep failing before the run gives up.
+const CONNECT_PATIENCE: Duration = Duration::from_secs(10);
+
+/// Connects, retrying a failure for up to [`CONNECT_PATIENCE`] (a connect can fail for a
+/// moment, e.g. while thousands of connections take ephemeral ports). Then the process exits
+/// with the error: retrying forever would leave the server waiting for this connection, and
+/// the run hung.
 async fn connect(addr: SocketAddr) -> TcpStream {
+    let start = Instant::now();
     loop {
         match TcpStream::connect(addr).await {
             Ok(s) => {
                 let _ = s.set_nodelay(true);
                 break s;
+            }
+            Err(e) if start.elapsed() >= CONNECT_PATIENCE => {
+                eprintln!("reqresp: connect to {addr} failed for {CONNECT_PATIENCE:?}: {e}");
+                std::process::exit(1);
             }
             Err(_) => monoio::task::yield_now().await,
         }

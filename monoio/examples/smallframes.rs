@@ -314,9 +314,16 @@ fn client(
         let frame = Bytes::from(vec![b'x'; size]);
         let mut tasks = Vec::new();
         for _ in 0..conns {
+            // Retry a failing connect for a while (it can fail for a moment while thousands of
+            // connections take ephemeral ports), then exit: retrying forever hangs the run.
+            let start = Instant::now();
             let s = loop {
                 match TcpStream::connect(addr).await {
                     Ok(s) => break s,
+                    Err(e) if start.elapsed() >= Duration::from_secs(10) => {
+                        eprintln!("smallframes: connect to {addr} failed for 10 s: {e}");
+                        std::process::exit(1);
+                    }
                     Err(_) => monoio::task::yield_now().await,
                 }
             };

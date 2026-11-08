@@ -316,7 +316,15 @@ fn run_client(o: &Opts, addr: SocketAddr, cpus: Option<Vec<usize>>) -> (Vec<u32>
     };
     while ready.load(Ordering::Acquire) < conns {
         if client.is_finished() {
-            break;
+            // A worker failed (a connect, most likely) and stopped the others: numbers over
+            // fewer connections would mislead, so report why and exit.
+            for (i, r) in client.join().into_iter().enumerate() {
+                if let Err(e) = r {
+                    eprintln!("client worker {i}: {e}");
+                }
+            }
+            eprintln!("multi_thread_bench: the client could not open all {conns} connections");
+            std::process::exit(1);
         }
         thread::sleep(Duration::from_millis(1));
     }
