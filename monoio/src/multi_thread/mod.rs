@@ -40,9 +40,13 @@
 //! - **Listeners.** Bind inside the factory (`TcpListener::bind` sets `SO_REUSEPORT`), or let
 //!   [`listen`](MultiThreadBuilder::listen) bind one socket per worker in `build`, in worker
 //!   order, so a busy port fails `build` and no ring takes all early connections:
-//!   [`WorkerInfo::listener`]. [`steer_by_cpu`](MultiThreadBuilder::steer_by_cpu) (with
-//!   [`pin_threads`](MultiThreadBuilder::pin_threads)) sets `SO_INCOMING_CPU`, so the kernel
-//!   prefers the ring on the CPU that took the connection's packets.
+//!   [`WorkerInfo::listener`].
+//! - **Steering** (automatic): with [`pin_threads`](MultiThreadBuilder::pin_threads), `build`
+//!   sets `SO_INCOMING_CPU` on the `listen` sockets when the host spreads receive processing
+//!   over the ring CPUs (RPS or RSS), so the kernel gives each connection to the ring on the CPU
+//!   that processes its packets; otherwise the kernel hashes connections over the rings.
+//!   [`Handle::steering`] says which, and why; [`steer_by_cpu`](MultiThreadBuilder::steer_by_cpu)
+//!   forces it either way.
 //! - **Thread hooks.** `on_thread_start` / `on_thread_stop` run on every ring thread with its
 //!   runtime current (so they can use `uring::*`, [`monoio::spawn`](crate::spawn),
 //!   [`Handle::current`]); `on_thread_park` / `on_thread_unpark` run around every park.
@@ -84,6 +88,8 @@ use std::{
 
 #[cfg(feature = "sync")]
 mod remote;
+#[cfg(feature = "utils")]
+mod steer;
 #[cfg(feature = "sync")]
 pub use remote::RemoteJoinHandle;
 
@@ -176,8 +182,9 @@ pub struct MultiThreadBuilder<D> {
     park_hooks: ParkHooks,
     #[cfg(feature = "utils")]
     cpus: Option<Vec<usize>>,
+    /// `None`: automatic (see `steer_by_cpu`).
     #[cfg(feature = "utils")]
-    steer_by_cpu: bool,
+    steer_by_cpu: Option<bool>,
     share_io_wq: bool,
     shutdown_grace: Duration,
     stop_on_panic: bool,
@@ -215,7 +222,7 @@ impl<D> MultiThreadBuilder<D> {
             #[cfg(feature = "utils")]
             cpus: None,
             #[cfg(feature = "utils")]
-            steer_by_cpu: false,
+            steer_by_cpu: None,
             share_io_wq: false,
             shutdown_grace: Duration::ZERO,
             stop_on_panic: true,
@@ -334,21 +341,31 @@ impl<D> MultiThreadBuilder<D> {
         self
     }
 
-    /// Set `SO_INCOMING_CPU` on each worker's [`listen`](Self::listen) socket to the CPU the
-    /// worker is pinned to, so the kernel prefers, for a new connection, the ring on the CPU
-    /// that processed its packets (Linux 6.1+ inside a reuseport group). Needs
-    /// [`pin_threads`](Self::pin_threads) (`build` fails with `InvalidInput` without it) and a
-    /// NIC whose receive queues (RSS/RPS) spread flows over those CPUs. Without that spread
-    /// (a single-queue NIC, RPS off) every connection's packets are processed on the CPU of the
-    /// NIC's interrupt, so steering puts every connection on the ring pinned there (measured:
-    /// all 64 connections on one of 4 rings, -57% throughput). Over loopback every connection
-    /// arrives on the client's CPU, so local tests put them all on one ring. With RPS over the
-    /// ring CPUs it measured 4% less server CPU than hashing, no throughput change (RFS gives
-    /// the same). Default off: the kernel hashes connections over the group.
+    /// Force `SO_INCOMING_CPU` steering on (`true`) or off (`false`) instead of the automatic
+    /// choice.
+    ///
+    /// Steering sets `SO_INCOMING_CPU` on each worker's [`listen`](Self::listen) socket to the
+    /// CPU the worker is pinned to, so for a new connection the kernel prefers the ring on the
+    /// CPU that processed its packets (Linux 6.1+ inside a reuseport group). It needs
+    /// [`pin_threads`](Self::pin_threads) (`true` without it fails `build` with
+    /// `InvalidInput`).
+    ///
+    /// **Default: automatic.** With pinned rings, `build` steers if every interface the
+    /// `listen` addresses receive on spreads receive processing over the ring CPUs: RPS (each
+    /// receive queue's `rps_cpus` covers them) or RSS (the NIC's queue interrupts land on all
+    /// of them). A wildcard address checks every physical interface that is up; loopback and
+    /// virtual interfaces never qualify. Otherwise it hashes. [`Handle::steering`] tells which,
+    /// and why.
+    ///
+    /// Why not always: without that spread (a single-queue NIC with RPS off) every packet is
+    /// processed on the NIC's interrupt CPU, and steering puts every connection on the ring
+    /// pinned there (measured: all 64 connections on one of 4 rings, -57% throughput). Over
+    /// loopback every connection arrives on the client's CPU. With RPS over the ring CPUs it
+    /// measured 4% less server CPU than hashing at equal throughput.
     #[cfg(feature = "utils")]
     #[must_use]
     pub fn steer_by_cpu(mut self, steer: bool) -> Self {
-        self.steer_by_cpu = steer;
+        self.steer_by_cpu = Some(steer);
         self
     }
 
@@ -454,8 +471,44 @@ impl<D> MultiThreadBuilder<D> {
         )
     }
 
+    /// Whether to steer, and why (see `steer_by_cpu`).
+    fn decide_steering(&self) -> io::Result<Steering> {
+        #[cfg(feature = "utils")]
+        {
+            let cpus = self.cpus.as_deref();
+            match (self.steer_by_cpu, cpus) {
+                (Some(true), None) => Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "multi_thread: steer_by_cpu needs pin_threads",
+                )),
+                (Some(true), Some(_)) => Ok(Steering::On),
+                (Some(false), _) => Ok(Steering::Off("turned off with steer_by_cpu(false)".into())),
+                (None, None) => Ok(Steering::Off("rings are not pinned (pin_threads)".into())),
+                (None, Some(cpus)) => {
+                    let n = self.workers();
+                    let ring_cpus: Vec<usize> = (0..n).map(|i| cpus[i % cpus.len()]).collect();
+                    let addrs: Vec<SocketAddr> = self
+                        .listen
+                        .iter()
+                        .filter_map(|r| r.as_ref().ok().map(|(a, _)| *a))
+                        .collect();
+                    Ok(match steer::host_spreads_rx(&addrs, &ring_cpus) {
+                        Ok(()) => Steering::On,
+                        Err(why) => Steering::Off(why),
+                    })
+                }
+            }
+        }
+        #[cfg(not(feature = "utils"))]
+        {
+            Ok(Steering::Off(
+                "needs the `utils` feature (pin_threads)".into(),
+            ))
+        }
+    }
+
     /// One socket per worker for each `listen` address.
-    fn bind_listeners(&self, n: usize) -> io::Result<Vec<Vec<std::net::TcpListener>>> {
+    fn bind_listeners(&self, n: usize, steer: bool) -> io::Result<Vec<Vec<std::net::TcpListener>>> {
         let mut per: Vec<Vec<std::net::TcpListener>> = (0..n).map(|_| Vec::new()).collect();
         for spec in &self.listen {
             let (mut addr, mut opts) = match spec {
@@ -464,8 +517,7 @@ impl<D> MultiThreadBuilder<D> {
             };
             opts.reuse_port = true;
             for (i, sockets) in per.iter_mut().enumerate() {
-                #[cfg(feature = "utils")]
-                if self.steer_by_cpu {
+                if steer {
                     opts.incoming_cpu = self.cpu_of(i);
                 }
                 let l = crate::net::tcp::bind_std(addr, &opts).map_err(|e| {
@@ -497,14 +549,10 @@ where
     /// workers are stopped and the first error is returned.
     pub fn build(self) -> io::Result<MultiThreadRuntime<D>> {
         let n = self.workers();
-        #[cfg(feature = "utils")]
-        if self.steer_by_cpu && self.cpus.is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "multi_thread: steer_by_cpu needs pin_threads",
-            ));
-        }
-        let mut listeners = self.bind_listeners(n)?.into_iter();
+        let steering = self.decide_steering()?;
+        let mut listeners = self
+            .bind_listeners(n, steering == Steering::On)?
+            .into_iter();
         #[cfg(feature = "sync")]
         let pool = match &self.blocking {
             Blocking::Shared(Some(pool)) => Some(pool.clone()),
@@ -608,6 +656,7 @@ where
                 shutdown: AtomicBool::new(false),
                 stop_on_panic: self.stop_on_panic,
                 grace: self.shutdown_grace,
+                steering,
                 #[cfg(feature = "sync")]
                 remote,
                 #[cfg(feature = "sync")]
@@ -1175,6 +1224,35 @@ impl<F: Future> Future for CatchUnwind<F> {
     }
 }
 
+// ===== steering =====
+
+/// Whether connections are steered to the ring on their packets' CPU (`SO_INCOMING_CPU`), from
+/// [`Handle::steering`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Steering {
+    /// `SO_INCOMING_CPU` is set on the `listen` sockets.
+    On,
+    /// The kernel hashes connections over the rings; the reason.
+    Off(String),
+}
+
+impl Steering {
+    /// Whether this is [`On`](Self::On).
+    pub fn is_on(&self) -> bool {
+        matches!(self, Self::On)
+    }
+}
+
+impl fmt::Display for Steering {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::On => f.write_str("on (SO_INCOMING_CPU)"),
+            Self::Off(why) => write!(f, "off: {why}"),
+        }
+    }
+}
+
 // ===== errors =====
 
 /// Why a worker returned no result from [`MultiThreadRuntime::block_on`].
@@ -1483,6 +1561,7 @@ struct Shared {
     shutdown: AtomicBool,
     stop_on_panic: bool,
     grace: Duration,
+    steering: Steering,
     #[cfg(feature = "sync")]
     remote: bool,
     /// Round-robin cursor of [`Handle::spawn`].
@@ -1614,6 +1693,13 @@ impl Handle {
         if !self.shared.shutdown.swap(true, Ordering::AcqRel) {
             self.shared.wake_all();
         }
+    }
+
+    /// Whether `build` set `SO_INCOMING_CPU` on the [`listen`](MultiThreadBuilder::listen)
+    /// sockets, and if not, why (see [`MultiThreadBuilder::steer_by_cpu`]). For sockets bound
+    /// in the factory, use it to decide on `ListenerOpts::incoming_cpu(info.cpu)`.
+    pub fn steering(&self) -> &Steering {
+        &self.shared.steering
     }
 
     /// Whether [`shutdown`](Self::shutdown) was called.

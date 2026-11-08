@@ -3,7 +3,7 @@
 //!
 //! cargo run --release -p adaptif-gatotkaca-monoio --features sync --example multi_thread_bench -- \
 //!     [--workers 1,2,4,6] [--client-threads 4] [--conns 64] [--size 64] [--secs 3] \
-//!     [--pin] [--steer] [--remote]
+//!     [--pin] [--steer | --no-steer] [--remote]
 //!
 //! - `echo` (one round per `--workers` entry): a server runtime of W workers binds one
 //!   SO_REUSEPORT socket per worker with `listen("127.0.0.1:0")`, and each worker accepts and
@@ -13,10 +13,11 @@
 //!   round-trip p50/p99 and how the kernel spread the connections over the server workers.
 //!   Both runtimes end with `Handle::shutdown()`.
 //! - `--pin`: server workers on the first W CPUs of the affinity mask, client workers on the
-//!   CPUs after them (unpinned when there are not enough). `--steer` (needs `--pin`): the server
-//!   sets SO_INCOMING_CPU on each worker's socket (`steer_by_cpu`).
+//!   CPUs after them (unpinned when there are not enough). With `--pin` steering is automatic
+//!   (`SO_INCOMING_CPU` only if the host spreads receive processing; never over loopback);
+//!   `--steer` forces it on, `--no-steer` off (`steer_by_cpu`).
 //! - Over a real network, run the two halves on two machines:
-//!   `--serve 0.0.0.0:7000 --for 20 --workers 4 [--pin] [--steer]` serves for `--for` seconds
+//!   `--serve 0.0.0.0:7000 --for 20 --workers 4 [--pin] [--steer | --no-steer]` serves for `--for` seconds
 //!   with the first `--workers` entry, then prints per server worker: connections, how many of
 //!   them had their packets processed on the worker's own CPU (`SO_INCOMING_CPU` of the accepted
 //!   socket), and echoed frames. `--connect host:7000 [--client-threads] [--conns] [--size]
@@ -56,6 +57,7 @@ struct Opts {
     secs: f64,
     pin: bool,
     steer: bool,
+    no_steer: bool,
     remote: bool,
     serve: Option<String>,
     serve_for: f64,
@@ -71,6 +73,7 @@ fn parse() -> Opts {
         secs: 3.0,
         pin: false,
         steer: false,
+        no_steer: false,
         remote: false,
         serve: None,
         serve_for: 20.0,
@@ -95,6 +98,7 @@ fn parse() -> Opts {
             "--secs" => o.secs = val().parse().unwrap(),
             "--pin" => o.pin = true,
             "--steer" => o.steer = true,
+            "--no-steer" => o.no_steer = true,
             "--remote" => o.remote = true,
             "--serve" => o.serve = Some(val()),
             "--for" => o.serve_for = val().parse().unwrap(),
@@ -213,6 +217,8 @@ fn echo_round(o: &Opts, w: usize, cpus: &[usize]) {
         sb = sb.pin_threads(cpus[..w].iter().copied());
         if o.steer {
             sb = sb.steer_by_cpu(true);
+        } else if o.no_steer {
+            sb = sb.steer_by_cpu(false);
         }
     }
     let (addr_tx, addr_rx) = mpsc::channel();
@@ -346,6 +352,8 @@ fn serve(o: &Opts, addr: &str, cpus: &[usize]) {
         sb = sb.pin_threads(cpus[..w].iter().copied());
         if o.steer {
             sb = sb.steer_by_cpu(true);
+        } else if o.no_steer {
+            sb = sb.steer_by_cpu(false);
         }
     }
     let server = sb
@@ -380,14 +388,10 @@ fn serve(o: &Opts, addr: &str, cpus: &[usize]) {
         })
         .expect("server runtime");
     println!(
-        "serving {addr} with {w} workers{}{} for {} s",
+        "serving {addr} with {w} workers{} for {} s; steering {}",
         if o.pin { ", pinned" } else { ", unpinned" },
-        if o.steer {
-            ", SO_INCOMING_CPU steering"
-        } else {
-            ""
-        },
-        o.serve_for
+        o.serve_for,
+        server.handle().steering()
     );
     thread::sleep(Duration::from_secs_f64(o.serve_for));
     server.handle().shutdown();

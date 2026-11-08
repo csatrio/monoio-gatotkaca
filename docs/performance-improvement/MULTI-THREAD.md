@@ -42,7 +42,7 @@ let results = rt.block_on(|w: WorkerInfo| async move {
 | **Workers** | `build()` builds worker 0 on the calling thread and workers `1..n` on background threads (`monoio-worker-{i}`), each from a copy of the builder. `build()` returns once every runtime is built. If one fails (a runtime, pinning, a listener), the others are stopped and the first error is returned. `launch(f)` puts worker 0 on a background thread too. |
 | **`block_on(factory)`** | Runs `factory(WorkerInfo)` on every worker and returns once all of them have returned, with one result per worker. A worker whose future has returned keeps driving its ring (its spawned tasks, messages from other rings) until the last one is done. Tasks run only inside `block_on`, as on a single runtime. Can be called again. |
 | **Listeners** | Bind inside the factory (`TcpListener::bind` sets `SO_REUSEPORT` and `SO_REUSEADDR`), or use `listen(addr, opts)`. `listen` binds one socket per worker in `build()`, in worker order, with `SO_REUSEPORT` forced on; port 0 picks one port for all of them. A busy port makes `build()` fail. The sockets stay bound across `block_on` calls, and `WorkerInfo::listener(k)` hands out a new descriptor of the same socket. |
-| **Steering** | `steer_by_cpu(true)` together with `pin_threads(cpus)` sets `SO_INCOMING_CPU` on each `listen` socket. For a new connection, the kernel then prefers the listener on the CPU that processed the connection's packets (inside a reuseport group since Linux 6.1). `ListenerOpts::incoming_cpu(Some(cpu))` does the same for a socket you bind yourself. |
+| **Steering** | Automatic by default, and only with pinned rings (`pin_threads`). `build()` sets `SO_INCOMING_CPU` on each `listen` socket if every interface the addresses receive on spreads receive processing over the ring CPUs: RPS masks covering them, or NIC queue interrupts on all of them (RSS). Then for a new connection the kernel prefers the listener on the CPU that processed its packets (inside a reuseport group since Linux 6.1). Otherwise the kernel hashes. `Handle::steering()` gives the decision and the reason; `steer_by_cpu(bool)` forces it. `ListenerOpts::incoming_cpu(Some(cpu))` sets it on a socket you bind yourself. |
 | **Control channel** | Each worker has a small `event_channel`. Shutdown, a stop after a panic, and "all workers done" travel on it as wakeups; the state itself is in atomics. With remote spawn on, it also carries closures. The control loop handles at most 61 messages before it lets other tasks run (tokio's `event_interval`). |
 | **Shutdown** | `Handle::shutdown()` works from any thread and is final. On every worker `stopping()` resolves. After `shutdown_grace` (default 0), the worker's future is dropped and its result is `WorkerError::Stopped`. The grace timer is a kernel `IORING_OP_TIMEOUT`, so it needs no `enable_timer`. Dropping the runtime ends the threads, and tasks still spawned are dropped with their runtime. `shutdown_timeout(d)` bounds the wait. |
 | **Panics** | A panic in a worker's future or in the factory comes back as `WorkerError::Panicked`. A panic in a plain `monoio::spawn` task unwinds that worker's `block_on`: it is caught, and the worker is not used again (`WorkerError::Gone` from then on). With `stop_on_panic` (default on), the other workers' futures are dropped (`Stopped`). |
@@ -60,7 +60,7 @@ rings would never be woken.
 |---|---|---|
 | `worker_threads` | `available_parallelism()` | One ring per CPU the process may use. |
 | `pin_threads` | off | Pinning helps a thread-per-core server but hurts next to other busy processes. Opt in with a CPU list. |
-| `steer_by_cpu` | off | It needs pinning and a NIC that spreads flows over those CPUs (RSS/RPS). Without that, plain hashing spreads connections better. |
+| `steer_by_cpu` | automatic | It steers only when rings are pinned and the host spreads receive work over their CPUs (RPS/RSS), where it measured 4% less server CPU. A single-queue NIC without RPS would put every connection on the interrupt CPU's ring (−57%), so steering stays off there. |
 | `share_io_wq` | off | Each ring keeps its own kernel async workers. Share them when many rings send little work to them. |
 | `shutdown_grace` | 0 | `shutdown()` stops at once unless the server asks for time to drain. |
 | `stop_on_panic` | on | When a ring dies, the kernel resets the connections waiting in its listener's accept queue (unless `net.ipv4.tcp_migrate_req=1`, which moves them to another listener in the group). A clean exit that a supervisor restarts beats a server running with a ring missing. |
@@ -162,7 +162,7 @@ Every run gave 172.1–172.4k msg/s, so the comparison is server CPU.
 - **Steering does what it says.** All connections are on the ring of their packet CPU, against about 1 in 4 with
   hashing.
 - **Without RPS/RSS, steering hurts.** A single-queue NIC processes every packet on its interrupt CPU, so steering
-  sends every connection to the ring there: −57%. That is why `steer_by_cpu` is off by default.
+  sends every connection to the ring there: −57%. That is why steering is only automatic: `build()` turns it on only when the host spreads receive work over the ring CPUs.
 - **With RPS on these NICs, the gain is small.** About 4% less server CPU at the same throughput, and nothing
   measurable once the rings are saturated. RFS (the kernel moves packet processing to the reading thread's CPU) gets
   the same saving with no change to the application.
@@ -192,6 +192,23 @@ Effect on the laptop server (64 connections, client unchanged; throughput stays 
 
 RPS costs about 9% more CPU in total (the hand-off from the interrupt CPU) and removes the one-CPU bottleneck of a
 single-queue NIC.
+
+### Automatic steering on the laptop
+
+Checked with the persistent tuning in place (RPS `ff` on the wired NIC, Wi-Fi untuned), 4 rings pinned on CPUs 0,2,4,6:
+
+| `listen` address | `Handle::steering()` |
+|---|---|
+| `0.0.0.0` | off: wlp2s0 (Wi-Fi, 1 queue, RPS off, interrupt on CPU 7) does not spread receive processing |
+| `192.168.0.20` (wired) | on |
+| `127.0.0.1` | off: loopback |
+| any, rings not pinned | off: rings are not pinned |
+
+With `192.168.0.20` and 64 connections from the desktop: 171,345 msg/s, p50 373 / p99 445 µs.
+- **Partial steering:** 36 of 64 connections ran on their packet CPU. RPS `ff` also processes packets on CPUs 1,3,5,7,
+  which have no ring, and the kernel hashes those connections.
+- **Full steering:** the RPS mask should equal the ring CPUs. With the default of one ring per CPU, that is all
+  CPUs.
 
 ## Bugs the tests found
 

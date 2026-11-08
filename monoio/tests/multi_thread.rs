@@ -369,6 +369,67 @@ fn steer_by_cpu_needs_pinning() {
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
 }
 
+/// Unpinned (the default), steering is off and says why.
+#[test]
+fn steering_is_off_without_pinning() {
+    let rt = RuntimeBuilder::<IoUringDriver>::new()
+        .multi_thread()
+        .worker_threads(2)
+        .listen("127.0.0.1:0", ListenerOpts::new())
+        .build()
+        .unwrap();
+    let s = rt.handle().steering().clone();
+    assert!(!s.is_on(), "{s}");
+    #[cfg(feature = "utils")]
+    assert!(s.to_string().contains("not pinned"), "{s}");
+}
+
+/// Pinned, the automatic choice looks at the interfaces: loopback never qualifies (every
+/// connection's packets are processed on the client's CPU), so these sockets are not steered.
+#[cfg(feature = "utils")]
+#[test]
+fn automatic_steering_skips_loopback() {
+    use std::os::fd::AsRawFd;
+    let Some(cpus) = two_cpus() else { return };
+    let launched = RuntimeBuilder::<IoUringDriver>::new()
+        .multi_thread()
+        .worker_threads(2)
+        .pin_threads(cpus)
+        .listen("127.0.0.1:0", ListenerOpts::new())
+        .launch(|w| async move {
+            let l = w.listener(0).unwrap();
+            let mut v: uring::libc::c_int = 0;
+            let mut len = std::mem::size_of::<uring::libc::c_int>() as uring::libc::socklen_t;
+            // SAFETY: getsockopt into an int we own.
+            unsafe {
+                uring::libc::getsockopt(
+                    l.as_raw_fd(),
+                    uring::libc::SOL_SOCKET,
+                    uring::libc::SO_INCOMING_CPU,
+                    &mut v as *mut _ as *mut uring::libc::c_void,
+                    &mut len,
+                )
+            };
+            v
+        });
+    let launched = match launched {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("skip: could not pin 2 workers: {e}");
+            return;
+        }
+    };
+    let s = launched.handle().steering().clone();
+    assert!(s.to_string().contains("loopback"), "{s}");
+    for r in launched.join() {
+        assert_eq!(
+            r.unwrap(),
+            -1,
+            "SO_INCOMING_CPU set although steering is off"
+        );
+    }
+}
+
 #[cfg(feature = "utils")]
 #[test]
 fn steer_by_cpu_sets_incoming_cpu() {

@@ -63,7 +63,7 @@ Try it with `nc 127.0.0.1 50002`. More runnable programs live in [examples/](exa
 
 ## Using it
 - **Runtime options.** Build one with `RuntimeBuilder` or configure `#[monoio::main(...)]` with `entries`, `timer_enabled` and `worker_threads`. The timer is off by default, and `monoio::time` panics unless you enable it.
-- **Multiple cores.** Run one runtime per thread. `worker_threads = n` in the macro does this for you. For one pinned runtime per CPU use `monoio::utils::ThreadPerCore`, or create the threads yourself and call `monoio::utils::bind_to_cpu_set`.
+- **Multiple cores.** One runtime (one io_uring ring) per thread, all running the same server code: see [Multi-ring servers](#multi-ring-servers) below. `worker_threads = n` in the macro uses it, and `monoio::utils::ThreadPerCore` is the pinned, one-per-CPU variant.
 - **Talking between tasks.** Within a thread use [local-sync](https://crates.io/crates/local-sync). Between runtime threads use `monoio::uring::msg_ring` (`IORING_OP_MSG_RING`); from any thread into a runtime thread, `monoio::uring::event_channel()`. Neither needs the `sync` feature; with it, any async channel or atomics work too.
 - **Timeouts and cancellation.** Dropping a future does not reliably cancel the kernel operation. Use the `Cancelable*` IO traits with `Canceller`/`CancelHandle`, then await the future to get your buffer back. A cancelled op may still have completed, so check for `ECANCELED` (os error 125). `TcpStream::read_with_deadline`/`write_with_deadline` attach a kernel link timeout without the timer; with the timer, `monoio::time::Deadline` is one re-armable timer per connection for request deadlines.
 - **Servers.** Accept with `listener.accept_batch_into(..)` (a multishot accept kept in the listener), not one `accept()` per loop round. For request/response loops see "Recommended configuration for request/response servers" in [AGENTS.md](AGENTS.md): `defer_taskrun`, `drain_taskrun(2)`, replies through `send_eager`.
@@ -71,6 +71,57 @@ Try it with `nc 127.0.0.1 50002`. More runnable programs live in [examples/](exa
 - **Provided buffers and shared worker pool.** `monoio::uring::BufRing` registers a kernel-selected buffer pool (`IOSQE_BUFFER_SELECT`, Linux 5.19+): `stream.recv_multi(&ring)` receives into it, or submit a `Recv`/`RecvMulti` with the ring's group yourself and call `ring.take(cqe)` for the data. `RuntimeBuilder::attach_wq(fd)` shares the io-wq of another runtime (`IORING_SETUP_ATTACH_WQ`). Both work with the timer enabled.
 - **Registered (fixed) buffers.** `monoio::uring::FixedBufPool::new(count, size)` registers a pool (Linux 5.13+); `pool.get()` gives a `FixedBuf` for `File::read_fixed_at`/`write_fixed_at` and `TcpStream::recv_fixed`/`send_fixed`. Fixed files: `RuntimeBuilder::with_fixed_files(n)` and `stream.register_fixed()`, or `listener.accept_direct()`/`accept_batch_direct_into(..)` for sockets with no fd at all.
 - **Tokio types.** `AsyncRead`/`AsyncWrite` from Tokio are not supported. Use the `*Rent` traits.
+
+## Multi-ring servers
+`RuntimeBuilder::multi_thread()` starts one runtime per thread, each with its own io_uring ring, and runs the same factory on every one. Every ring binds a listener on the same port with `SO_REUSEPORT`, and the kernel hands each new connection to one of them. Tasks never move between rings.
+
+```rust,no_run
+use monoio::{net::ListenerOpts, IoUringDriver, RuntimeBuilder};
+
+fn main() -> std::io::Result<()> {
+    let mut rt = RuntimeBuilder::<IoUringDriver>::new()
+        .enable_timer()
+        .multi_thread()
+        .worker_threads(4)                           // default: one per CPU
+        .pin_threads([0, 1, 2, 3])                   // optional; needed for connection steering
+        .listen("0.0.0.0:8080", ListenerOpts::new()) // one SO_REUSEPORT socket per ring
+        .on_thread_start(|| { /* per-ring setup */ })
+        .build()?;
+    println!("steering: {}", rt.handle().steering());
+    rt.block_on(|w| async move {
+        let listener = w.listener(0).unwrap();
+        loop {
+            let (_conn, _) = listener.accept().await.unwrap();
+            monoio::spawn(async move { /* serve the connection on this ring */ });
+        }
+    });
+    Ok(())
+}
+```
+
+- **Shutdown.** `Handle::shutdown()` from any thread makes `monoio::multi_thread::stopping()` resolve on every ring; after `shutdown_grace` the factory's future is dropped.
+- **Panics.** A panic on one ring stops the others by default (`stop_on_panic`).
+- **Blocking work.** With the `sync` feature all rings share one blocking pool.
+- **Remote spawn.** `remote_spawn(true)` enables `Handle::spawn_on(i, ..)`.
+
+### Connection steering
+By default the kernel spreads connections over the rings by hashing their addresses. Steering does better: it gives each connection to the ring running on the CPU that processes its packets (`SO_INCOMING_CPU`), so that ring finds them warm in cache.
+
+- **When it turns on.** Steering is automatic. With pinned rings, `build()` turns it on only if every network interface the `listen` addresses receive on spreads its receive processing over the ring CPUs:
+  - by RPS: the receive queues' `rps_cpus` masks cover them;
+  - or by RSS: the NIC's queue interrupts land on all of them.
+
+  Loopback and virtual interfaces never qualify. `Handle::steering()` tells you whether it is on and, if not, why. `steer_by_cpu(true/false)` forces it either way.
+- **Why it isn't unconditional.** A single-queue NIC without RPS processes every packet on its interrupt CPU. Steering there sends every connection to one ring: in our measurement, all 64 connections went to one of 4 rings, and throughput fell 57%. With RPS over the ring CPUs, every connection ran on its packet CPU and the server used about 4% less CPU at the same throughput.
+- **Host setup** for a single-queue NIC (root; the sysfs settings need a udev rule to survive a reboot):
+  ```sh
+  echo ff    > /sys/class/net/eth0/queues/rx-0/rps_cpus      # mask = the ring CPUs (here 0-7)
+  echo 32768 > /sys/class/net/eth0/queues/rx-0/rps_flow_cnt  # RFS
+  sysctl -w net.core.rps_sock_flow_entries=32768             # RFS
+  sysctl -w net.ipv4.tcp_migrate_req=1                       # a closing ring's queued connections move to another ring
+  ```
+  RFS alone, without steering, gave the same CPU saving in our test.
+- **Details.** Measurements are in [docs/performance-improvement/MULTI-THREAD.md](docs/performance-improvement/MULTI-THREAD.md), and the API is in [AGENTS.md](AGENTS.md).
 
 ## Cargo features
 Defaults: `async-cancel`, `bytes`, `macros`, `utils`. Optional: `sync`, `signal`, `signal-termination`, `zero-copy`, `splice`, `mkdirat`, `unlinkat`, `renameat`, `symlinkat`, `metrics` (driver and scheduler counters; off for production builds), `debug`, `unstable`, and TLS: `tls-rustls` (with `tls-rustls-ring` or `tls-rustls-aws-lc-rs` for the crypto provider), `tls-native`, `tls-native-alpn`, `tls-native-vendored` (`monoio::tls`, see the `tls-*` examples). See [AGENTS.md](AGENTS.md) for what each one does and its kernel requirement.
