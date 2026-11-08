@@ -118,6 +118,11 @@ required-features = ["utils"]
 name = "smallframes"
 required-features = ["bytes", "utils"]
 
+# multi-threaded runtime: SO_REUSEPORT echo over 1..N workers, remote spawn round trip
+[[example]]
+name = "multi_thread_bench"
+required-features = ["sync", "utils", "macros"]
+
 # spawn_blocking pool: submit cost, round trip, throughput, fairness (new pool vs threadpool)
 [[example]]
 name = "blocking_bench"
