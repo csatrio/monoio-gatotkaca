@@ -338,9 +338,13 @@ impl<D> MultiThreadBuilder<D> {
     /// worker is pinned to, so the kernel prefers, for a new connection, the ring on the CPU
     /// that processed its packets (Linux 6.1+ inside a reuseport group). Needs
     /// [`pin_threads`](Self::pin_threads) (`build` fails with `InvalidInput` without it) and a
-    /// NIC whose receive queues (RSS/RPS) spread flows over those CPUs. Over loopback every
-    /// connection arrives on the client's CPU, so local tests put them all on one ring.
-    /// Default off: the kernel hashes connections over the group.
+    /// NIC whose receive queues (RSS/RPS) spread flows over those CPUs. Without that spread
+    /// (a single-queue NIC, RPS off) every connection's packets are processed on the CPU of the
+    /// NIC's interrupt, so steering puts every connection on the ring pinned there (measured:
+    /// all 64 connections on one of 4 rings, -57% throughput). Over loopback every connection
+    /// arrives on the client's CPU, so local tests put them all on one ring. With RPS over the
+    /// ring CPUs it measured 4% less server CPU than hashing, no throughput change (RFS gives
+    /// the same). Default off: the kernel hashes connections over the group.
     #[cfg(feature = "utils")]
     #[must_use]
     pub fn steer_by_cpu(mut self, steer: bool) -> Self {

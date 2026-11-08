@@ -15,12 +15,20 @@
 //! - `--pin`: server workers on the first W CPUs of the affinity mask, client workers on the
 //!   CPUs after them (unpinned when there are not enough). `--steer` (needs `--pin`): the server
 //!   sets SO_INCOMING_CPU on each worker's socket (`steer_by_cpu`).
+//! - Over a real network, run the two halves on two machines:
+//!   `--serve 0.0.0.0:7000 --for 20 --workers 4 [--pin] [--steer]` serves for `--for` seconds
+//!   with the first `--workers` entry, then prints per server worker: connections, how many of
+//!   them had their packets processed on the worker's own CPU (`SO_INCOMING_CPU` of the accepted
+//!   socket), and echoed frames. `--connect host:7000 [--client-threads] [--conns] [--size]
+//!   [--secs]` runs only the client and prints messages/s and round-trip p50/p99.
 //! - `--remote`: `Handle::spawn_on` round trip (`remote_spawn(true)`): worker 0 spawns an empty
 //!   task onto worker 1 and awaits it, back to back (p50/p99), next to `spawn_on` itself and a
 //!   plain `monoio::spawn` + await.
 
 use std::{
     cell::Cell,
+    net::{SocketAddr, ToSocketAddrs},
+    os::fd::{AsRawFd, RawFd},
     pin::pin,
     rc::Rc,
     sync::{
@@ -49,6 +57,9 @@ struct Opts {
     pin: bool,
     steer: bool,
     remote: bool,
+    serve: Option<String>,
+    serve_for: f64,
+    connect: Option<String>,
 }
 
 fn parse() -> Opts {
@@ -61,6 +72,9 @@ fn parse() -> Opts {
         pin: false,
         steer: false,
         remote: false,
+        serve: None,
+        serve_for: 20.0,
+        connect: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -82,6 +96,9 @@ fn parse() -> Opts {
             "--pin" => o.pin = true,
             "--steer" => o.steer = true,
             "--remote" => o.remote = true,
+            "--serve" => o.serve = Some(val()),
+            "--for" => o.serve_for = val().parse().unwrap(),
+            "--connect" => o.connect = Some(val()),
             other => panic!("unknown flag {other}"),
         }
     }
@@ -109,8 +126,25 @@ fn pct(sorted: &[u32], p: f64) -> f64 {
     sorted[((sorted.len() as f64 * p) as usize).min(sorted.len() - 1)] as f64 / 1000.0
 }
 
-/// Echo every byte back until EOF or an error.
-async fn echo(mut c: TcpStream, size: usize) {
+/// The CPU that last processed this socket's incoming packets (`SO_INCOMING_CPU`).
+fn incoming_cpu(fd: RawFd) -> Option<usize> {
+    let mut v: libc::c_int = -1;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: getsockopt into a c_int we own.
+    let r = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_INCOMING_CPU,
+            &mut v as *mut libc::c_int as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    (r == 0 && v >= 0).then_some(v as usize)
+}
+
+/// Echo every byte back until EOF or an error; counts reads in `frames`.
+async fn echo(mut c: TcpStream, size: usize, frames: Rc<Cell<u64>>) {
     let _ = c.set_nodelay(true);
     let mut buf = vec![0u8; size.max(4096)];
     loop {
@@ -119,6 +153,7 @@ async fn echo(mut c: TcpStream, size: usize) {
             Ok(0) | Err(_) => return,
             Ok(n) => n,
         };
+        frames.set(frames.get() + 1);
         let (r, s) = c.write_all(b.slice(..n)).await;
         buf = s.into_inner();
         if r.is_err() {
@@ -197,7 +232,7 @@ fn echo_round(o: &Opts, w: usize, cpus: &[usize]) {
                         r = l.accept() => match r {
                             Ok((c, _)) => {
                                 accepted += 1;
-                                monoio::spawn(echo(c, size));
+                                monoio::spawn(echo(c, size, Rc::new(Cell::new(0))));
                             }
                             Err(e) => {
                                 eprintln!("accept on server worker {}: {e}", info.index);
@@ -212,6 +247,28 @@ fn echo_round(o: &Opts, w: usize, cpus: &[usize]) {
         .expect("server runtime");
     let addr = addr_rx.recv().expect("server address");
 
+    let client_cpus = pinned.then(|| cpus[w..w + o.client_threads].to_vec());
+    let (lat, elapsed) = run_client(o, addr, client_cpus);
+    server.handle().shutdown();
+    let per: Vec<String> = server
+        .join()
+        .into_iter()
+        .map(|r| r.map_or_else(|e| format!("{e}"), |n| n.to_string()))
+        .collect();
+
+    println!(
+        "  server workers {w}: {:>9.0} msg/s  rtt p50 {:>7.1} µs  p99 {:>7.1} µs  connections per worker [{}]",
+        lat.len() as f64 / elapsed.as_secs_f64(),
+        pct(&lat, 0.50),
+        pct(&lat, 0.99),
+        per.join(", ")
+    );
+}
+
+/// `--conns` ping-pong connections to `addr` over `--client-threads` workers for `--secs`:
+/// sorted round trips (ns) and the measured time.
+fn run_client(o: &Opts, addr: SocketAddr, cpus: Option<Vec<usize>>) -> (Vec<u32>, Duration) {
+    let size = o.size;
     // Client: `--conns` connections over `--client-threads` workers.
     let ct = o.client_threads;
     let conns = o.conns;
@@ -223,8 +280,8 @@ fn echo_round(o: &Opts, w: usize, cpus: &[usize]) {
         .worker_threads(ct)
         .thread_name("client")
         .shutdown_grace(Duration::from_secs(5));
-    if pinned {
-        cb = cb.pin_threads(cpus[w..w + ct].iter().copied());
+    if let Some(cpus) = cpus {
+        cb = cb.pin_threads(cpus);
     }
     let client = {
         let (go, ready) = (go.clone(), ready.clone());
@@ -269,21 +326,85 @@ fn echo_round(o: &Opts, w: usize, cpus: &[usize]) {
             Err(e) => eprintln!("client worker {i}: {e}"),
         }
     }
-    server.handle().shutdown();
-    let per: Vec<String> = server
-        .join()
-        .into_iter()
-        .map(|r| r.map_or_else(|e| format!("{e}"), |n| n.to_string()))
-        .collect();
-
     lat.sort_unstable();
+    (lat, elapsed)
+}
+
+/// `--serve`: only the server, for `--for` seconds, with per-worker counts.
+fn serve(o: &Opts, addr: &str, cpus: &[usize]) {
+    let w = o.workers[0].max(1);
+    let size = o.size;
+    let mut sb = RuntimeBuilder::<IoUringDriver>::new()
+        .enable_timer()
+        .multi_thread()
+        .worker_threads(w)
+        .thread_name("server")
+        .listen(addr, ListenerOpts::new())
+        .shutdown_grace(Duration::from_secs(1));
+    if o.pin {
+        assert!(cpus.len() >= w, "--pin: {} CPUs < {w} workers", cpus.len());
+        sb = sb.pin_threads(cpus[..w].iter().copied());
+        if o.steer {
+            sb = sb.steer_by_cpu(true);
+        }
+    }
+    let server = sb
+        .launch(move |info| async move {
+            let l = info.listener(0).expect("listener");
+            let frames = Rc::new(Cell::new(0u64));
+            let (mut accepted, mut local) = (0usize, 0usize);
+            let mut cpus_seen = std::collections::BTreeMap::<usize, usize>::new();
+            let mut stop = pin!(multi_thread::stopping());
+            loop {
+                monoio::select! {
+                    _ = &mut stop => break,
+                    r = l.accept() => match r {
+                        Ok((c, _)) => {
+                            accepted += 1;
+                            if let Some(cpu) = incoming_cpu(c.as_raw_fd()) {
+                                *cpus_seen.entry(cpu).or_default() += 1;
+                                if Some(cpu) == info.cpu {
+                                    local += 1;
+                                }
+                            }
+                            monoio::spawn(echo(c, size, frames.clone()));
+                        }
+                        Err(e) => {
+                            eprintln!("accept on server worker {}: {e}", info.index);
+                            break;
+                        }
+                    }
+                }
+            }
+            (info.cpu, accepted, local, frames.get(), cpus_seen)
+        })
+        .expect("server runtime");
     println!(
-        "  server workers {w}: {:>9.0} msg/s  rtt p50 {:>7.1} µs  p99 {:>7.1} µs  connections per worker [{}]",
-        lat.len() as f64 / elapsed.as_secs_f64(),
-        pct(&lat, 0.50),
-        pct(&lat, 0.99),
-        per.join(", ")
+        "serving {addr} with {w} workers{}{} for {} s",
+        if o.pin { ", pinned" } else { ", unpinned" },
+        if o.steer {
+            ", SO_INCOMING_CPU steering"
+        } else {
+            ""
+        },
+        o.serve_for
     );
+    thread::sleep(Duration::from_secs_f64(o.serve_for));
+    server.handle().shutdown();
+    let mut total = 0u64;
+    for (i, r) in server.join().into_iter().enumerate() {
+        match r {
+            Ok((cpu, accepted, local, frames, seen)) => {
+                total += frames;
+                println!(
+                    "  worker {i} (cpu {}): {accepted:>3} connections, {local:>3} with packets on its own cpu, {frames:>9} frames; packet cpus {seen:?}",
+                    cpu.map_or("-".to_string(), |c| c.to_string())
+                );
+            }
+            Err(e) => println!("  worker {i}: {e}"),
+        }
+    }
+    println!("  total frames {total}");
 }
 
 fn remote_round() {
@@ -338,6 +459,28 @@ fn remote_round() {
 fn main() {
     let o = parse();
     let cpus = affinity();
+    if let Some(addr) = o.serve.clone() {
+        serve(&o, &addr, &cpus);
+        return;
+    }
+    if let Some(addr) = o.connect.clone() {
+        let addr = addr
+            .to_socket_addrs()
+            .expect("--connect address")
+            .next()
+            .expect("--connect address");
+        let (lat, elapsed) = run_client(&o, addr, None);
+        println!(
+            "client to {addr}: {} conns over {} workers, {} B frames: {:>9.0} msg/s  rtt p50 {:>7.1} µs  p99 {:>7.1} µs",
+            o.conns,
+            o.client_threads,
+            o.size,
+            lat.len() as f64 / elapsed.as_secs_f64(),
+            pct(&lat, 0.50),
+            pct(&lat, 0.99)
+        );
+        return;
+    }
     println!(
         "echo: {} conns over {} client workers, {} B frames, {} s per round{}{}",
         o.conns,

@@ -119,6 +119,56 @@ it, back to back, 20,000 times.
 
 A remote spawn costs two cross-thread wakes, the spawn and the completion, about 9–11 µs.
 
+## Over a real NIC: hashing, steering, RPS, RFS
+
+Run with `multi_thread_bench --serve` on the server and `--connect` on the client.
+
+**Setup**
+- **Server:** a laptop with a Ryzen 5 7520U (4 cores / 8 threads; CPUs 2k and 2k+1 share a core). Its NIC is a Realtek
+  r8169 at 1 Gbit/s with one receive queue, and the NIC's interrupt is on CPU 3.
+- **Client:** the Ryzen 5 4600G desktop, same NIC model, over a LAN switch (ping 0.2–0.7 ms). It runs 8 rings doing
+  closed-loop 64 B ping-pong for 10 s.
+- **Server rings:** 4, pinned one per core (CPUs 0, 2, 4, 6) unless noted.
+- **"Local":** a connection whose accepted socket's `SO_INCOMING_CPU` (the CPU that processed its packets) is its
+  ring's CPU.
+- **Restored:** RPS/RFS were set with sysfs for the runs and set back afterwards on both machines.
+
+**64 connections**
+
+| Run | msg/s | RTT p50 / p99 (µs) | Connections per ring | Local | Notes |
+|---|---|---|---|---|---|
+| A: unpinned, RPS off | 170,925 | 339 / 846 | 19/17/18/10 | – | All packets processed on CPU 3. |
+| B: pinned, RPS off | 170,085 | 374 / 472 | 14/17/15/18 | 0 | CPU 3 is 86% busy with packet processing (softirq); the rings 41–55%. |
+| C: pinned on 0,3,4,6 + `steer_by_cpu`, RPS off | **73,129** | 847 / 1,210 | **0/64/0/0** | 64 | Steering without spread puts every connection on the ring on the interrupt CPU. |
+| D: pinned, RPS on CPUs 0,2,4,6 | 171,778 | 370 / 475 | 17/14/19/14 | 19 | The CPU 3 load falls to 42%; packets hash over the ring CPUs. |
+| E: pinned + `steer_by_cpu`, RPS on | 171,754 | 370 / 483 | 14/18/14/18 | **64** | Every connection is on the ring of its packet CPU. |
+
+**256 connections, RPS on CPUs 0,2,4,6**
+
+Every run gave 172.1–172.4k msg/s, so the comparison is server CPU.
+
+| Run | Local | Server CPU, all cores (softirq) |
+|---|---|---|
+| Hashing (3 runs) | 60–64 / 256 | 321–326% (131–137%) |
+| `steer_by_cpu` (3 runs) | 256 / 256 | **310–311%** (116–130%) |
+| RFS, `rps_sock_flow_entries` = `rps_flow_cnt` = 32768 (2 runs) | (learned after accept) | 310–313% (119–128%) |
+| RFS + `steer_by_cpu` | 256 / 256 | 313% |
+| 2 rings (CPUs 0, 2, both 100% busy), RPS on both; hashing vs steering | 125 / 256 vs 256 / 256 | 167,665 vs 167,930 msg/s, 243% vs 241% |
+
+**Findings**
+- **The limit is the network path.** About 172k packets/s each way: 256 B frames gave 141k msg/s, about 390 Mbit/s.
+  Neither machine's CPUs were saturated, and RPS on the client (which moved its own CPU 11 from 90% to 83% busy) did
+  not change it.
+- **Steering does what it says.** All connections are on the ring of their packet CPU, against about 1 in 4 with
+  hashing.
+- **Without RPS/RSS, steering hurts.** A single-queue NIC processes every packet on its interrupt CPU, so steering
+  sends every connection to the ring there: −57%. That is why `steer_by_cpu` is off by default.
+- **With RPS on these NICs, the gain is small.** About 4% less server CPU at the same throughput, and nothing
+  measurable once the rings are saturated. RFS (the kernel moves packet processing to the reading thread's CPU) gets
+  the same saving with no change to the application.
+- **Not measured.** A multi-queue NIC (RSS: one hard interrupt per CPU, no RPS hand-off from the interrupt CPU) is
+  where steering should matter more.
+
 ## Bugs the tests found
 
 1. **A panic in a plain `monoio::spawn` task hung the other workers** (with `sync`).
