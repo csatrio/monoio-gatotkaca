@@ -149,5 +149,9 @@ required-features = ["bytes", "utils"]
 name = "task_bench"
 
 [[example]]
+name = "compat_bench"
+required-features = ["sync"]
+
+[[example]]
 name = "lfq_bench"
 required-features = ["utils"]
