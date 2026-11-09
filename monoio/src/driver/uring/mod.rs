@@ -489,6 +489,17 @@ fn register_ring_fd(fd: RawFd) -> io::Result<i32> {
     Ok(up.offset as i32)
 }
 
+/// How long the driver's drop lets the ops marked to finish (staged file writes, see
+/// `Op::finish_on_shutdown`) run before it cancels them like the others.
+const SHUTDOWN_FINISH_WAIT: Duration = Duration::from_secs(10);
+
+/// How long the driver's drop then waits for the last CQEs of the cancelled ops. An op still in
+/// flight after that keeps its data for good (leaked): the kernel may still use it.
+const SHUTDOWN_CANCEL_WAIT: Duration = Duration::from_secs(2);
+
+/// The longest single wait for CQEs during the shutdown (a round of drops runs between two).
+const SHUTDOWN_POLL: Duration = Duration::from_millis(10);
+
 /// Driver with uring.
 pub struct IoUringDriver {
     inner: Rc<UnsafeCell<UringInner>>,
@@ -1737,6 +1748,15 @@ impl UringInner {
         }
     }
 
+    /// Let the op at `index` finish when the driver shuts down, see
+    /// `MaybeFdLifecycle::set_finish_on_shutdown`.
+    pub(crate) fn finish_on_shutdown(this: &Rc<UnsafeCell<UringInner>>, index: usize) {
+        let inner = unsafe { &mut *this.get() };
+        if let Some(mut slot) = inner.ops.slab.get(index) {
+            slot.set_finish_on_shutdown();
+        }
+    }
+
     /// Two-step zero-copy send: the result of the first CQE, see `Ref::poll_zc_first`.
     pub(crate) fn poll_zc_first(
         this: &Rc<UnsafeCell<UringInner>>,
@@ -1905,6 +1925,215 @@ impl UringInner {
     }
 }
 
+/// Driver shutdown: drain the ring before its op table and the op data go.
+///
+/// The kernel owns an in-flight op's buffers (and fds) until the op's last CQE. Before this,
+/// dropping the driver closed the ring without waiting ("the kernel cleans up"), and the slab
+/// was freed with it, so a late write could land in freed memory. And it often did not happen
+/// at all: a task parked on an op is owned by the waker in the op's slot, its future holds the
+/// op, and the op holds the driver's `Rc` (as does a `BufRing` kept in a dropped op's data), so
+/// the `Rc` never reached zero and the ring, its tasks, buffers and fds leaked.
+///
+/// [`IoUringDriver::drop`] now drains (`shutdown`), and [`UringInner::drop`] checks once more
+/// (`final_drain`). Invariants:
+/// - the data of an op the kernel may still use ([`MaybeFdLifecycle::kernel_owned`]) is never
+///   freed: it is dropped after the op's last CQE, or leaked if that never comes in time;
+/// - nothing is woken: there is no runtime to schedule a woken task on. Wakers are taken out of
+///   the slots ([`MaybeFdLifecycle::take_waker`]), the bells and the remote queue, and dropped;
+///   that drops the parked tasks, their futures and ops, which breaks the cycles above;
+/// - no `&mut UringInner` is alive while wakers or op data are dropped: those drops call back
+///   into the driver (`drop_op`, cancels, readiness release);
+/// - ops marked to finish (staged file writes) are not cancelled while they run, and their tasks
+///   are kept (an op dropped with its task would be cancelled by `drop_op`); every other op is
+///   cancelled at once;
+/// - it ends: [`SHUTDOWN_FINISH_WAIT`] for the marked ops, then [`SHUTDOWN_CANCEL_WAIT`].
+impl UringInner {
+    /// In-flight ops: all of them, and those marked to finish.
+    fn in_flight(&mut self) -> (usize, usize) {
+        let (mut all, mut finish) = (0, 0);
+        self.ops.slab.for_each_mut(|_, slot| {
+            if slot.kernel_owned() {
+                all += 1;
+                if slot.finish_on_shutdown() {
+                    finish += 1;
+                }
+            }
+        });
+        (all, finish)
+    }
+
+    /// The eventfd read (or futex wait) of the remote wakeups is in flight: it writes into this
+    /// struct.
+    fn waker_op_in_flight(&self) -> bool {
+        #[cfg(feature = "sync")]
+        return self.eventfd_installed;
+        #[cfg(not(feature = "sync"))]
+        false
+    }
+
+    /// Take every waker the driver holds, without waking: those of in-flight ops marked to
+    /// finish go to `finish` (the caller keeps them until the ops are done), all others to
+    /// `rest`.
+    fn take_wakers(
+        &mut self,
+        finish: &mut Vec<std::task::Waker>,
+        rest: &mut Vec<std::task::Waker>,
+    ) {
+        self.ops.slab.for_each_mut(|_, slot| {
+            let keep = slot.kernel_owned() && slot.finish_on_shutdown();
+            if let Some(waker) = slot.take_waker() {
+                if keep {
+                    finish.push(waker);
+                } else {
+                    rest.push(waker);
+                }
+            }
+        });
+        self.doorbells.take_wakers(rest);
+        #[cfg(feature = "sync")]
+        while let Some(waker) = self.waker_rx.try_recv() {
+            rest.push(waker);
+        }
+    }
+
+    /// Push an `AsyncCancel` for each in-flight op that has none from the shutdown yet (with
+    /// `all`, those marked to finish too), and for the eventfd read or futex wait.
+    fn cancel_in_flight(&mut self, all: bool) {
+        let mut targets = Vec::new();
+        self.ops.slab.for_each_mut(|index, slot| {
+            if slot.kernel_owned() && (all || !slot.finish_on_shutdown()) && slot.mark_cancelled() {
+                targets.push(index);
+            }
+        });
+        for index in targets {
+            self.push_cancel(index);
+        }
+        #[cfg(feature = "sync")]
+        if self.waker_op_in_flight() && self.reserve_sqe().is_ok() {
+            let cancel = opcode::AsyncCancel::new(EVENTFD_USERDATA)
+                .build()
+                .user_data(u64::MAX);
+            // SAFETY: a cancel points at no memory. Can't fail: `reserve_sqe` made room.
+            let _ = unsafe { self.uring.submission().push(&cancel) };
+        }
+    }
+
+    /// Submit, wait up to `max` for a CQE, and reap (nothing is woken: the wakers were taken).
+    fn wait_cqes(&mut self, max: Duration) {
+        let _ = self.submit();
+        if self.uring.completion().is_empty() {
+            if self.ext_arg {
+                let ts = timespec(max);
+                // `ETIME` on timeout, `EINTR` on a signal: both just end this wait.
+                let _ = self.enter(1, Some(&ts));
+            } else {
+                // No timeout argument for the enter (Linux < 5.11): sleep, then look.
+                std::thread::sleep(max.min(Duration::from_millis(1)));
+                let _ = self.enter(0, None);
+            }
+        }
+        self.reap();
+    }
+
+    /// Drain the ring, see the impl docs. Called by [`IoUringDriver::drop`], which holds an `Rc`
+    /// of the driver, so the drops below cannot free it.
+    fn shutdown(this: &Rc<UnsafeCell<UringInner>>) {
+        let start = std::time::Instant::now();
+        // Wakers of in-flight ops marked to finish: kept (with their tasks) until those finish.
+        let mut held = Vec::new();
+        let mut wakers = Vec::new();
+        // Set once the marked ops are done (or their time is up): from then on all is cancelled.
+        let mut cancel_all_since = None;
+        loop {
+            let (all, finish) = {
+                // SAFETY: no other reference to the driver state is alive here (it is not
+                // borrowed across the drops below).
+                let inner = unsafe { &mut *this.get() };
+                inner.take_wakers(&mut held, &mut wakers);
+                let (all, finish) = inner.in_flight();
+                (all + inner.waker_op_in_flight() as usize, finish)
+            };
+            if cancel_all_since.is_none()
+                && (finish == 0 || start.elapsed() >= SHUTDOWN_FINISH_WAIT)
+            {
+                cancel_all_since = Some(std::time::Instant::now());
+                // The marked ops are done: their tasks may go. If they are not, dropping the
+                // tasks cancels them (`drop_op`), as the cancel below would.
+                wakers.append(&mut held);
+            }
+            // Drop the parked tasks (and with them their futures, ops and handles) and the data
+            // of the ops that completed. These drops call back into the driver.
+            let dropped = !wakers.is_empty();
+            wakers.clear();
+            let deferred = {
+                // SAFETY: as above.
+                !unsafe { &*this.get() }.deferred.is_empty()
+            };
+            drop_deferred(this);
+            if all == 0 && !dropped && !deferred {
+                break;
+            }
+            // SAFETY: as above.
+            let inner = unsafe { &mut *this.get() };
+            inner.cancel_in_flight(cancel_all_since.is_some());
+            if let Some(since) = cancel_all_since {
+                if since.elapsed() >= SHUTDOWN_CANCEL_WAIT {
+                    trace!(
+                        "MONOIO DEBUG[IoUringDriver]: {} ops still in flight at shutdown, leaked",
+                        all
+                    );
+                    break;
+                }
+            }
+            if all > 0 {
+                inner.wait_cqes(SHUTDOWN_POLL);
+            }
+        }
+        // What the loop left: wakers taken in its last round (none if it ended normally).
+        drop(held);
+    }
+
+    /// Before the ring closes ([`UringInner::drop`]): ops still in flight are those the
+    /// shutdown left at its deadline, or ops dropped after it (an op future that outlived its
+    /// runtime). Cancel them, wait a little, and leak the data of those still in flight: closing
+    /// the ring does not wait for them.
+    ///
+    /// No `Rc` of the driver is left, so the drops here cannot reach it.
+    fn final_drain(&mut self) {
+        let mut wakers = Vec::new();
+        self.take_wakers(&mut Vec::new(), &mut wakers);
+        let start = std::time::Instant::now();
+        loop {
+            let (all, _) = self.in_flight();
+            if all == 0 && !self.waker_op_in_flight() {
+                break;
+            }
+            if start.elapsed() >= SHUTDOWN_CANCEL_WAIT {
+                let mut leak = Vec::new();
+                self.ops.slab.for_each_mut(|index, slot| {
+                    if slot.kernel_owned() {
+                        leak.push(index);
+                    }
+                });
+                trace!(
+                    "MONOIO DEBUG[UringInner]: {} ops still in flight at ring close, leaked",
+                    leak.len()
+                );
+                for index in leak {
+                    if let Some(slot) = self.ops.slab.get(index) {
+                        std::mem::forget(slot.remove());
+                    }
+                }
+                break;
+            }
+            self.cancel_in_flight(true);
+            self.wait_cqes(SHUTDOWN_POLL);
+        }
+        drop(std::mem::take(&mut self.deferred));
+        drop(wakers);
+    }
+}
+
 impl AsRawFd for IoUringDriver {
     fn as_raw_fd(&self) -> RawFd {
         unsafe { (*self.inner.get()).uring.as_raw_fd() }
@@ -1921,6 +2150,11 @@ impl Drop for IoUringDriver {
             crate::driver::thread::unregister_waker_sender(self.thread_id);
         }
         super::ring::unregister(self.thread_id);
+
+        // Then drain the ring. From here no other thread can post a waker to it, and code that
+        // looks the ring up (`ring::run_on`) finds it gone, as it will be: a readiness poll or a
+        // fixed slot released that way is left in the tables, and the drain cancels the poll.
+        UringInner::shutdown(&self.inner);
     }
 }
 
@@ -1929,7 +2163,8 @@ impl Drop for UringInner {
         // Wakers on other threads post into the ring by its fd: stop them before it closes.
         #[cfg(feature = "sync")]
         self.shared_waker.close_ring();
-        // no need to wait for completion, as the kernel will clean up the ring asynchronically.
+        // Nothing the kernel may still use is freed with the slab below (see `final_drain`).
+        self.final_drain();
         let _ = self.uring.submitter().submit();
         if self.cfg.ring_index >= 0 {
             let up = RsrcUpdate {

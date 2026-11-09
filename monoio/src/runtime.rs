@@ -229,8 +229,13 @@ const LIFO_MAX_STREAK: u32 = 3;
 
 /// Monoio runtime
 pub struct Runtime<D> {
-    pub(crate) context: Context,
+    // Dropped first (fields drop in declaration order): the IO driver drains its ring (see
+    // `driver::uring`, "Driver shutdown"), taking every waker out of its op table and dropping
+    // the tasks parked on IO, before `context` drops the tasks still queued. Those then find no
+    // waker left that a CQE reaped by their drops could wake (with no runtime to schedule on),
+    // and their ops are cancelled by the ring's final drain.
     pub(crate) driver: D,
+    pub(crate) context: Context,
 }
 
 impl<D> Runtime<D> {
