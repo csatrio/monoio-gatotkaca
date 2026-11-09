@@ -26,6 +26,15 @@ pub use symlink::symlink;
 mod open_options;
 pub use open_options::OpenOptions;
 
+mod copy;
+pub use copy::{copy, hard_link};
+
+mod dir;
+pub use dir::{create_dir_all, remove_dir_all};
+
+mod path;
+pub use path::{canonicalize, read_link, try_exists};
+
 mod metadata;
 pub use metadata::{metadata, symlink_metadata, Metadata};
 
@@ -64,6 +73,24 @@ pub async fn read<P: AsRef<Path>>(path: P) -> io::Result<Vec<u8>> {
         .await;
     res?;
     Ok(buf.into_inner())
+}
+
+/// Read the entire contents of a file into a string.
+///
+/// Reads the file with [`read`] and checks the bytes are UTF-8 in place (no copy).
+///
+/// # Errors
+///
+/// The errors of [`read`], and [`io::ErrorKind::InvalidData`] if the contents are not valid
+/// UTF-8 (as [`std::fs::read_to_string`]).
+pub async fn read_to_string<P: AsRef<Path>>(path: P) -> io::Result<String> {
+    let bytes = read(path).await?;
+    String::from_utf8(bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )
+    })
 }
 
 /// Write a buffer as the entire contents of a file.
