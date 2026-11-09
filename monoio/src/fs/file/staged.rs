@@ -20,11 +20,14 @@
 //! - a `Completion` is completed exactly once: by its task, by the task's drop guard, or, when
 //!   the op's runtime is gone while the op was in flight, by a dead-ring probe the waiter sends
 //!   (`Completion::poll_take`), so no waiter hangs;
-//! - limits until the engine drains a ring before dropping it (E19, task E-PLUS): a runtime
-//!   dropped with a staged op in flight cancels or leaks the op (its task, buffer and fd clone
-//!   are not released), so a staged write may not reach the file: `poll_flush` before the
-//!   runtime ends (tokio finishes such writes). A rent `read`/`write` future dropped mid-flight
-//!   keeps moving the cursor without the state knowing (as any dropped cursor op).
+//! - a runtime dropped with a staged op in flight: a write is marked to finish
+//!   (`Op::finish_on_shutdown`), so the driver's drain lets it reach the file (up to its
+//!   shutdown deadline) before it drops the task; a read is cancelled. Either way the task's
+//!   drop guard then completes the `Completion` with the dead-runtime error, so a waiter sees
+//!   an error even for a write that landed, and the rest of a short write is not retried.
+//!   `poll_flush` before the runtime ends to learn the result. A rent `read`/`write` future
+//!   dropped mid-flight keeps moving the cursor without the state knowing (as any dropped
+//!   cursor op).
 //! - locks are taken `File::inner` first, then the completion's slot; none is held across an
 //!   await or while waking.
 
@@ -560,6 +563,8 @@ fn start_write(fd: &SharedFd, mut buf: StagingBuf) -> (State, io::Result<()>) {
             return (State::Idle(Some(buf)), Err(e));
         }
     };
+    // A dropped runtime lets the write finish rather than cancel it (tokio finishes it too).
+    op.finish_on_shutdown();
     let c = Completion::new(ring::current_ring(), Kind::Write);
     let guard = CompleteOnDrop::new(c.clone(), Kind::Write, None);
     let fd = fd.clone();
@@ -579,7 +584,10 @@ fn start_write(fd: &SharedFd, mut buf: StagingBuf) -> (State, io::Result<()>) {
                 break (Ok(()), v);
             }
             match Op::write(fd.clone(), v.slice(written..len)) {
-                Ok(next) => op = next,
+                Ok(next) => {
+                    next.finish_on_shutdown();
+                    op = next;
+                }
                 Err((e, slice)) => break (Err(e), slice.into_inner()),
             }
         };

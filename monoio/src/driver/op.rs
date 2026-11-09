@@ -236,6 +236,17 @@ where
     }
 }
 
+impl<T: OpAble> Op<T> {
+    /// Let this op run to its end when its runtime is dropped, instead of being cancelled with
+    /// the others (for a while: see `driver::uring`, "Driver shutdown"). For writes that must
+    /// reach the file even if nobody waits for them any more (staged `File` writes).
+    pub(crate) fn finish_on_shutdown(&self) {
+        if self.index != usize::MAX {
+            crate::driver::uring::UringInner::finish_on_shutdown(&self.driver.0, self.index);
+        }
+    }
+}
+
 impl<T: OpAble> Drop for Op<T> {
     #[inline]
     fn drop(&mut self) {
