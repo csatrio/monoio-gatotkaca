@@ -605,6 +605,8 @@ thread_local! {
     static RINGS: RefCell<Vec<LocalRing>> = const { RefCell::new(Vec::new()) };
     /// Rotating start of `place` for threads that are not workers.
     static NEXT: Cell<usize> = const { Cell::new(0) };
+    /// Live `ContextGuard`s on this thread.
+    static DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 
 fn track(task: AbortHandle) {
@@ -621,14 +623,21 @@ fn track(task: AbortHandle) {
 /// Sets this thread's compat context; restores the previous one on drop.
 struct ContextGuard {
     prev: Option<(Handle, Role)>,
+    /// `DEPTH` after this guard was set: guards must be dropped in reverse order (tokio).
+    depth: usize,
     _not_send: PhantomData<*const ()>,
 }
 
 impl ContextGuard {
     fn set(handle: Handle, role: Role) -> ContextGuard {
         let prev = CONTEXT.with(|c| c.borrow_mut().replace((handle, role)));
+        let depth = DEPTH.with(|d| {
+            d.set(d.get() + 1);
+            d.get()
+        });
         ContextGuard {
             prev,
+            depth,
             _not_send: PhantomData,
         }
     }
@@ -638,6 +647,19 @@ impl Drop for ContextGuard {
     fn drop(&mut self) {
         let prev = self.prev.take();
         let _ = CONTEXT.try_with(|c| *c.borrow_mut() = prev);
+        let in_order = DEPTH
+            .try_with(|d| {
+                let ok = d.get() == self.depth;
+                d.set(self.depth - 1);
+                ok
+            })
+            .unwrap_or(true);
+        if !in_order && !thread::panicking() {
+            panic!(
+                "`EnterGuard` values dropped out of order. Guards returned by \
+                 `Handle::enter()` must be dropped in the reverse order as they were acquired."
+            );
+        }
     }
 }
 
@@ -972,6 +994,10 @@ impl Handle {
         F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
     {
+        if self.inner.closed.load(Ordering::Acquire) {
+            // Cancelled; the closure is dropped here, with no lock held.
+            return cancelled(async move { f() });
+        }
         let h = self.clone();
         let f = move || {
             let _g = h.enter();

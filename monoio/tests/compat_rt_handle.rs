@@ -8,13 +8,6 @@
 //! - drop_tasks_with_reference_cycle: `tokio::sync::mpsc::channel(1)` →
 //!   `futures::channel::mpsc::channel(1)`, `tokio::sync::Barrier` → a small async barrier.
 //!
-//! Ignored (engine divergences from tokio, see the E-LAUNCH report):
-//! - interleave_enter_different_rt, interleave_enter_same_rt: an `EnterGuard` dropped out of
-//!   order does not panic; the guard restores the context it saw at `enter`, so the thread can
-//!   be left with a runtime current after all its guards are gone.
-//! - spawn_blocking_after_shutdown_drops_outside_lock: `Handle::spawn_blocking` after the
-//!   runtime was dropped runs the closure (`Ok`) instead of returning a cancelled `JoinError`.
-//!
 //! Skipped:
 //! - runtime_id_is_same, runtime_ids_different: the compat `Handle` has no `id()`
 //!   (`tokio::runtime::Id` is not provided).
@@ -115,7 +108,6 @@ rt_test! {
 
     #[test]
     #[should_panic]
-    #[ignore = "E-LAUNCH bug: EnterGuard dropped out of order does not panic"]
     fn interleave_enter_different_rt() {
         let rt1 = rt();
         let rt2 = rt();
@@ -129,7 +121,6 @@ rt_test! {
 
     #[test]
     #[should_panic]
-    #[ignore = "E-LAUNCH bug: EnterGuard dropped out of order does not panic"]
     fn interleave_enter_same_rt() {
         let rt1 = rt();
 
@@ -194,7 +185,6 @@ rt_test! {
     }
 
     #[test]
-    #[ignore = "E-LAUNCH bug: spawn_blocking after shutdown runs the closure instead of cancelling"]
     fn spawn_blocking_after_shutdown_drops_outside_lock() {
         struct OnDrop<F: FnOnce()>(Option<F>);
 
