@@ -938,3 +938,42 @@ fn nowait_strace_proof() {
     assert!(!eagain.is_empty(), "no EAGAIN miss in the trace:\n{text}");
     assert!(!hits.is_empty(), "no preadv2 hit in the trace:\n{text}");
 }
+
+/// `read_at_owned` overwrites the buffer from its start and leaves `len == n`, also when the
+/// buffer held more bytes before (no stale tail after a short read).
+#[monoio::test(timer_enabled = true)]
+async fn read_at_owned_len_is_bytes_read() {
+    let t = tempfile_with(b"abc");
+    let file = open_rw(t.path()).await;
+    let mut buf = BytesMut::with_capacity(64);
+    buf.extend_from_slice(&[b'x'; 10]);
+    let (res, buf) = file.read_at_owned(buf, 0).await;
+    assert_eq!(res.unwrap(), 3);
+    assert_eq!(&buf[..], b"abc");
+    let (res, buf) = file.read_at_owned(buf, 3).await;
+    assert_eq!(res.unwrap(), 0);
+    assert!(buf.is_empty());
+}
+
+/// The generic `write_all_at` also waits for an orphaned owned write before it starts.
+#[monoio::test(timer_enabled = true)]
+async fn generic_write_all_at_waits_for_orphan() {
+    let t = tempfile_with(b"");
+    let file = open_rw(t.path()).await;
+    let dropped = cancel_write(&file, vec![1; 1 << 20], 0, true).await;
+    let (res, _) = timeout(T5, file.write_all_at(vec![2u8; 4096], 0))
+        .await
+        .expect("write_all_at hung on the orphan");
+    res.unwrap();
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "did not wait for the orphan"
+    );
+    let got = std::fs::read(t.path()).unwrap();
+    assert_eq!(got.len(), 1 << 20);
+    assert!(
+        got[..4096].iter().all(|&b| b == 2),
+        "orphan overwrote the later write"
+    );
+    assert!(got[4096..].iter().all(|&b| b == 1));
+}
