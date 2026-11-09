@@ -15,10 +15,10 @@ use std::{
 use super::{
     fixed_files::{FileTable, FixedSlot},
     op::{close::Close, Op},
-    readiness::{Direction, ScheduledIo},
+    readiness::{Direction, FdSource, Readiness, ScheduledIo},
     ring,
 };
-use crate::io::Ready;
+use crate::io::{Interest, Ready};
 
 /// How an SQE names a file: by fd, or by slot of the ring's fixed file table
 /// (`IOSQE_FIXED_FILE`, see `driver/fixed_files.rs`).
@@ -260,7 +260,9 @@ impl SharedFd {
         if !self.can_send_now() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        self.send_now(buf, 0)
+        let seen = self.inner.io.ready_now(Interest::WRITABLE);
+        let res = self.send_now(buf, 0);
+        self.clear_on_would_block(res, seen)
     }
 
     /// One non-blocking `sendmsg(2)` of the `iov_len` iovecs at `iov` (`MSG_DONTWAIT |
@@ -300,8 +302,23 @@ impl SharedFd {
         if !self.can_send_now() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
+        let seen = self.inner.io.ready_now(Interest::WRITABLE);
         // SAFETY: `IoSlice` is ABI-compatible with `iovec` on Unix, and borrows its memory.
-        unsafe { self.send_vectored_now(bufs.as_ptr().cast(), bufs.len()) }
+        let res = unsafe { self.send_vectored_now(bufs.as_ptr().cast(), bufs.len()) };
+        self.clear_on_would_block(res, seen)
+    }
+
+    /// After a direct syscall: on `WouldBlock` clear the readiness seen before it (tokio's
+    /// `try_io`), so a readiness wait after a `try_*` really waits. The call is made even when
+    /// nothing was cached (the eager send/receive paths never poll readiness).
+    #[inline]
+    fn clear_on_would_block<R>(&self, res: io::Result<R>, seen: Ready) -> io::Result<R> {
+        if let Err(e) = &res {
+            if e.kind() == io::ErrorKind::WouldBlock {
+                self.inner.io.clear(seen);
+            }
+        }
+        res
     }
 
     /// `TcpStream::try_recv` / `UnixStream::try_recv`: one non-blocking `recv(2)` on the calling
@@ -321,6 +338,14 @@ impl SharedFd {
         if !self.can_recv_now() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
+        let seen = self.inner.io.ready_now(Interest::READABLE);
+        let res = self.recv_uninit_now(buf);
+        self.clear_on_would_block(res, seen)
+    }
+
+    /// One non-blocking `recv(2)` into `buf`, without the checks.
+    #[inline]
+    fn recv_uninit_now(&self, buf: &mut [MaybeUninit<u8>]) -> io::Result<usize> {
         loop {
             // SAFETY: `buf` is valid for writes of `buf.len()` bytes; the kernel never reads
             // it, so uninitialized memory is fine.
@@ -358,10 +383,38 @@ impl SharedFd {
             .poll_ready(self.fd_ref(), Direction::Write, cx)
     }
 
-    /// Clear readiness bits after a `WouldBlock` (closed bits are sticky).
+    /// Clear readiness bits after a `WouldBlock` (closed bits are sticky; skipped if an event
+    /// arrived after `ready` was observed).
     #[inline]
     pub(crate) fn clear_readiness(&self, ready: Ready) {
         self.inner.io.clear(ready);
+    }
+
+    /// Wait until a bit of `interest` is set (tokio's `ready`); every waiter is woken.
+    #[inline]
+    pub(crate) fn ready(&self, interest: Interest) -> Readiness<'_, SharedFd> {
+        self.inner.io.readiness(self, interest)
+    }
+
+    /// tokio's `try_io`: `WouldBlock` without calling `f` if `interest` is not cached as
+    /// ready; on `f`'s `WouldBlock`, clear what was seen.
+    #[inline]
+    pub(crate) fn try_io<R>(
+        &self,
+        interest: Interest,
+        f: impl FnOnce() -> io::Result<R>,
+    ) -> io::Result<R> {
+        self.inner.io.try_io(interest, f)
+    }
+
+    /// tokio's `async_io`: wait for `interest`, call `f`, retry on `WouldBlock`.
+    #[inline]
+    pub(crate) async fn async_io<R>(
+        &self,
+        interest: Interest,
+        f: impl FnMut() -> io::Result<R>,
+    ) -> io::Result<R> {
+        self.inner.io.async_io(self, interest, f).await
     }
 
     /// The `set_eager_send` switch of the stream.
@@ -721,5 +774,12 @@ mod tests {
         );
         // Nothing to close.
         std::mem::forget(fd);
+    }
+}
+
+impl FdSource for SharedFd {
+    #[inline]
+    fn fd_ref(&self) -> FdRef {
+        SharedFd::fd_ref(self)
     }
 }

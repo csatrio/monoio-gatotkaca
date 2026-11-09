@@ -14,7 +14,8 @@ pub mod stream;
 
 pub mod as_fd;
 pub mod futures;
-mod ready;
+mod interest;
+pub(crate) mod ready;
 #[cfg(feature = "splice")]
 pub mod splice;
 
@@ -26,6 +27,7 @@ pub use async_rent_cancelable::{CancelableAsyncReadRent, CancelableAsyncWriteRen
 pub use async_rent_cancelable_ext::{CancelableAsyncReadRentExt, CancelableAsyncWriteRentExt};
 pub use async_write_rent::{AsyncWriteRent, AsyncWriteRentAt};
 pub use async_write_rent_ext::AsyncWriteRentExt;
+pub use interest::Interest;
 pub use ready::Ready;
 
 mod util;
