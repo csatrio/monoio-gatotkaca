@@ -54,7 +54,7 @@ impl File {
         // it to (tokio's `into_std` is infallible too).
         let _ = self.settle().await;
         self.into_std_now()
-            .unwrap_or_else(|e| panic!("File::into_std: {e}"))
+            .unwrap_or_else(|(e, _)| panic!("File::into_std: {e}"))
     }
 
     /// Converts into a [`std::fs::File`] if no staged op is in flight; otherwise gives the file
@@ -63,25 +63,35 @@ impl File {
         if self.is_busy() || self.discard_staged_shared().is_err() {
             return Err(self);
         }
-        let fd = self.fd.clone();
-        match self.into_std_now() {
-            Ok(std) => Ok(std),
-            // Only reached when `dup` failed: `self` is gone, rebuild the handle on the fd.
-            Err(_) => Err(File::from_shared_fd(fd)),
-        }
+        self.into_std_now().map_err(|(_, file)| file)
     }
 
-    /// Takes the fd out (the only handle), else `dup`s it. Idle file only.
-    fn into_std_now(self) -> io::Result<StdFile> {
+    /// Takes the fd out (the only handle), else `dup`s it. Idle file only. On failure the file
+    /// comes back unchanged.
+    fn into_std_now(self) -> Result<StdFile, (io::Error, File)> {
         if self.fd.is_direct() {
-            return Err(crate::driver::shared_fd::direct_only_error());
+            return Err((crate::driver::shared_fd::direct_only_error(), self));
         }
-        let File { fd, .. } = self;
+        let File {
+            fd,
+            inner,
+            max_buf_size,
+        } = self;
         match fd.try_unwrap() {
             // SAFETY: `try_unwrap` handed over the only handle's fd without closing it; we own
             // it from here on.
             Ok(raw) => Ok(unsafe { StdFile::from_raw_fd(raw) }),
-            Err(fd) => File::from_shared_fd(fd).dup_std(),
+            Err(fd) => {
+                let file = File {
+                    fd,
+                    inner,
+                    max_buf_size,
+                };
+                match file.dup_std() {
+                    Ok(std) => Ok(std),
+                    Err(e) => Err((e, file)),
+                }
+            }
         }
     }
 

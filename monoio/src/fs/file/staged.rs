@@ -17,8 +17,14 @@
 //!   first waits for it, so the kernel file position changes in call order;
 //! - logical position = kernel file position - unread staged bytes; every call other than a
 //!   read first gives the unread bytes back with `lseek(SEEK_CUR, -n)`;
-//! - a `Completion` is always completed, also when its task is dropped (runtime shutdown), so
-//!   no waiter hangs;
+//! - a `Completion` is completed exactly once: by its task, by the task's drop guard, or, when
+//!   the op's runtime is gone while the op was in flight, by a dead-ring probe the waiter sends
+//!   (`Completion::poll_take`), so no waiter hangs;
+//! - limits until the engine drains a ring before dropping it (E19, task E-PLUS): a runtime
+//!   dropped with a staged op in flight cancels or leaks the op (its task, buffer and fd clone
+//!   are not released), so a staged write may not reach the file: `poll_flush` before the
+//!   runtime ends (tokio finishes such writes). A rent `read`/`write` future dropped mid-flight
+//!   keeps moving the cursor without the state knowing (as any dropped cursor op).
 //! - locks are taken `File::inner` first, then the completion's slot; none is held across an
 //!   await or while waking.
 
@@ -27,7 +33,7 @@ use std::{
     future::poll_fn,
     io::{self, IoSlice, SeekFrom},
     mem::{self, MaybeUninit},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
     task::{Context, Poll, Waker},
 };
 
@@ -36,6 +42,7 @@ use crate::{
     buf::{IoBuf, IoBufMut},
     driver::{
         op::Op,
+        ring::{self, RingId, NO_RING},
         shared_fd::{direct_only_error, SharedFd},
     },
 };
@@ -111,11 +118,9 @@ impl StagingBuf {
         max - rem
     }
 
-    /// Drops the unread bytes; returns the cursor correction (`-unread`).
-    fn discard_read(&mut self) -> i64 {
-        let ret = -(self.len() as i64);
-        self.clear();
-        ret
+    /// The cursor correction that gives the unread bytes back (`-unread`).
+    fn unread_offset(&self) -> i64 {
+        -(self.len() as i64)
     }
 }
 
@@ -149,24 +154,33 @@ impl Kind {
 /// Where a staged op posts its result; `Send + Sync`, shared by the op's task and the file.
 pub(crate) struct Completion {
     slot: Mutex<Slot>,
+    /// The ring whose task runs the op (`NO_RING`: not a ring task).
+    ring: RingId,
+    kind: Kind,
 }
 
 #[derive(Default)]
 struct Slot {
     done: Option<(Operation, StagingBuf)>,
+    /// Set by the first `complete`; later ones are ignored.
+    completed: bool,
+    /// A dead-ring probe is on its way to `ring` (see `poll_take`).
+    probing: bool,
     waiters: Vec<Waker>,
 }
 
 impl Completion {
-    fn new() -> Arc<Self> {
+    fn new(ring: RingId, kind: Kind) -> Arc<Self> {
         Arc::new(Completion {
             slot: Mutex::new(Slot::default()),
+            ring,
+            kind,
         })
     }
 
     fn done(op: Operation, buf: StagingBuf) -> Arc<Self> {
-        let c = Self::new();
-        c.lock().done = Some((op, buf));
+        let c = Self::new(NO_RING, Kind::Other);
+        c.complete(op, buf);
         c
     }
 
@@ -174,9 +188,14 @@ impl Completion {
         self.slot.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Posts the result and wakes every waiter; only the first call counts.
     fn complete(&self, op: Operation, buf: StagingBuf) {
         let waiters = {
             let mut slot = self.lock();
+            if slot.completed {
+                return;
+            }
+            slot.completed = true;
             slot.done = Some((op, buf));
             mem::take(&mut slot.waiters)
         };
@@ -186,15 +205,57 @@ impl Completion {
     }
 
     /// Takes the result, or registers `cx`'s waker (every distinct waker is woken).
-    fn poll_take(&self, cx: &mut Context<'_>) -> Poll<(Operation, StagingBuf)> {
-        let mut slot = self.lock();
-        if let Some(done) = slot.done.take() {
-            return Poll::Ready(done);
-        }
-        if !slot.waiters.iter().any(|w| w.will_wake(cx.waker())) {
-            slot.waiters.push(cx.waker().clone());
+    ///
+    /// Polled away from the op's ring (the file moved threads, or another runtime on this
+    /// thread), it also checks that the ring still exists: until the engine drains a ring
+    /// before dropping it (E19), a runtime dropped with the op in flight leaks the op's task, so
+    /// nothing would ever complete this. The probe completes it with the "dropped" error if the
+    /// ring is gone (now, or by the time the probe arrives).
+    fn poll_take(self: &Arc<Self>, cx: &mut Context<'_>) -> Poll<(Operation, StagingBuf)> {
+        let probe = {
+            let mut slot = self.lock();
+            if let Some(done) = slot.done.take() {
+                return Poll::Ready(done);
+            }
+            if !slot.waiters.iter().any(|w| w.will_wake(cx.waker())) {
+                slot.waiters.push(cx.waker().clone());
+            }
+            let probe = !slot.completed
+                && !slot.probing
+                && self.ring != NO_RING
+                && self.ring != ring::current_ring();
+            slot.probing |= probe;
+            probe
+        };
+        if probe {
+            let mut probe = DeadRingProbe(Some(Arc::downgrade(self)));
+            ring::run_on(self.ring, move |live| {
+                if live.is_some() {
+                    // The ring exists and owns the op's task: disarm.
+                    if let Some(c) = probe.0.take().and_then(|c| c.upgrade()) {
+                        c.lock().probing = false;
+                    }
+                }
+            });
+            // The completion may already be there (the probe ran here and found the ring gone).
+            let mut slot = self.lock();
+            if let Some(done) = slot.done.take() {
+                return Poll::Ready(done);
+            }
         }
         Poll::Pending
+    }
+}
+
+/// Completes a `Completion` with the "dropped" error unless disarmed: dropped armed when the
+/// ring is gone (`run_on` ran it with `None`, or dropped it unrun).
+struct DeadRingProbe(Option<Weak<Completion>>);
+
+impl Drop for DeadRingProbe {
+    fn drop(&mut self) {
+        if let Some(c) = self.0.take().and_then(|c| c.upgrade()) {
+            c.complete(c.kind.dropped(), StagingBuf::default());
+        }
     }
 }
 
@@ -303,8 +364,10 @@ impl Inner {
         if buf.is_empty() {
             return Ok(());
         }
-        let n = buf.discard_read();
-        lseek(fd, SeekFrom::Current(n)).map(drop)
+        // Drop the bytes only once the cursor is back, so a failed lseek loses nothing.
+        lseek(fd, SeekFrom::Current(buf.unread_offset()))?;
+        buf.clear();
+        Ok(())
     }
 }
 
@@ -342,7 +405,7 @@ fn start_read(fd: &SharedFd, mut buf: StagingBuf, want: usize) -> (State, io::Re
             return (State::Idle(Some(buf)), Err(e));
         }
     };
-    let c = Completion::new();
+    let c = Completion::new(ring::current_ring(), Kind::Read);
     let guard = CompleteOnDrop::new(c.clone(), Kind::Read, None);
     let fd = fd.clone();
     crate::spawn(async move {
@@ -388,7 +451,7 @@ fn start_write(fd: &SharedFd, mut buf: StagingBuf) -> (State, io::Result<()>) {
             return (State::Idle(Some(buf)), Err(e));
         }
     };
-    let c = Completion::new();
+    let c = Completion::new(ring::current_ring(), Kind::Write);
     let guard = CompleteOnDrop::new(c.clone(), Kind::Write, None);
     let fd = fd.clone();
     crate::spawn(async move {
@@ -533,14 +596,8 @@ impl File {
                 Some(_) => {}
             }
         }
+        inner.discard_staged(fd)?;
         let mut buf = inner.take_buf();
-        if !buf.is_empty() {
-            let n = buf.discard_read();
-            if let Err(e) = lseek(fd, SeekFrom::Current(n)) {
-                inner.state = State::Idle(Some(buf));
-                return Poll::Ready(Err(e));
-            }
-        }
         let n = fill(&mut buf, max_buf_size);
         if n == 0 {
             inner.state = State::Idle(Some(buf));
@@ -578,20 +635,25 @@ impl File {
             ));
         }
         let mut buf = inner.take_buf();
-        let mut extra = None;
-        if !buf.is_empty() {
-            let n = buf.discard_read();
-            if let SeekFrom::Current(off) = &mut pos {
-                match off.checked_add(n) {
-                    Some(o) => *off = o,
-                    None => extra = Some(SeekFrom::Current(n)),
+        // The unread bytes are dropped only once the cursor moved, so a failed seek loses
+        // nothing.
+        let n = buf.unread_offset();
+        let res = match &mut pos {
+            SeekFrom::Current(off) if n != 0 => match off.checked_add(n) {
+                Some(o) => {
+                    *off = o;
+                    lseek(&fd, pos)
                 }
-            }
-        }
-        let res = match extra {
-            Some(extra) => lseek(&fd, extra).and_then(|_| lseek(&fd, pos)),
-            None => lseek(&fd, pos),
+                None => lseek(&fd, SeekFrom::Current(n)).and_then(|_| {
+                    buf.clear();
+                    lseek(&fd, pos)
+                }),
+            },
+            _ => lseek(&fd, pos),
         };
+        if res.is_ok() {
+            buf.clear();
+        }
         inner.state = State::Busy(Completion::done(Operation::Seek(res), buf));
         Ok(())
     }
@@ -621,26 +683,26 @@ impl File {
     /// Truncates or extends the file to `size` bytes (`ftruncate(2)`, on the blocking pool with
     /// the `sync` feature). Waits for a staged op in flight first; the cursor is not moved.
     pub async fn set_len(&self, size: u64) -> io::Result<()> {
-        let (guard, n) = poll_fn(|cx| {
+        let size = i64::try_from(size).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let guard = poll_fn(|cx| {
             let mut inner = self.lock_inner();
             std::task::ready!(inner.poll_complete_inflight(cx));
-            let mut buf = inner.take_buf();
-            let n = buf.discard_read();
-            let c = Completion::new();
+            // Unread staged bytes go back to the cursor here (lseek does no IO), so the
+            // cursor is right whatever happens to the closure.
+            if let Err(e) = inner.discard_staged(&self.fd) {
+                return Poll::Ready(Err(e));
+            }
+            let buf = inner.take_buf();
+            let c = Completion::new(NO_RING, Kind::Other);
             inner.state = State::Busy(c.clone());
             // The guard gives the buffer back to the state (and frees the state) when the
             // closure ends or is dropped unrun.
-            Poll::Ready((CompleteOnDrop::new(c, Kind::Other, Some(buf)), n))
+            Poll::Ready(Ok(CompleteOnDrop::new(c, Kind::Other, Some(buf))))
         })
-        .await;
+        .await?;
         let fd = self.fd.clone();
-        let size = i64::try_from(size).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput));
         crate::fs::asyncify(move || {
             let _guard = guard;
-            let size = size?;
-            if n != 0 {
-                lseek(&fd, SeekFrom::Current(n))?;
-            }
             if fd.is_direct() {
                 return Err(direct_only_error());
             }
