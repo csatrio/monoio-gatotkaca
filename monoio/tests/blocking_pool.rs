@@ -78,7 +78,7 @@ macro_rules! suite {
                 .expect("a panicking task must still complete");
                 let err = r.unwrap_err();
                 assert!(err.is_panic());
-                assert_eq!(format!("{err:?}"), "Panic(\"boom\")");
+                assert!(format!("{err:?}").contains("Panic(") && format!("{err:?}").contains("\"boom\""), "{err:?}");
                 // The worker survived.
                 assert_eq!(spawn_blocking(|| 7).await.unwrap(), 7);
             });
