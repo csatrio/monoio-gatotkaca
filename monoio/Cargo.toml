@@ -148,6 +148,11 @@ required-features = ["bytes", "utils"]
 [[example]]
 name = "task_bench"
 
+# file read throughput on warm data: borrowed poll_read vs owned read_bytes_at
+[[example]]
+name = "fs_read_bench"
+required-features = ["bytes"]
+
 [[example]]
 name = "compat_bench"
 required-features = ["sync"]
