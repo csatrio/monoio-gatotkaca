@@ -146,5 +146,8 @@ path = "examples/reqresp/main.rs"
 required-features = ["bytes", "utils"]
 
 [[example]]
+name = "task_bench"
+
+[[example]]
 name = "lfq_bench"
 required-features = ["utils"]
