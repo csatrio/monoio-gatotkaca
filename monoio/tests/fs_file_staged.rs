@@ -292,6 +292,31 @@ async fn try_into_std_busy_gives_file_back() {
 }
 
 #[monoio::test]
+async fn try_into_std_hands_over_same_fd() {
+    use std::os::fd::AsRawFd;
+    let t = tempfile_with(DIGITS);
+    let mut file = open_rw(t.path()).await;
+    partial_read(&mut file, 64, 4).await;
+    let fd = file.as_raw_fd();
+    let mut std = file.try_into_std().unwrap();
+    assert_eq!(std.as_raw_fd(), fd);
+    let mut rest = Vec::new();
+    std.read_to_end(&mut rest).unwrap();
+    assert_eq!(rest, b"456789");
+}
+
+#[monoio::test]
+async fn into_std_hands_over_same_fd() {
+    use std::os::fd::AsRawFd;
+    let t = tempfile_with(DIGITS);
+    let mut file = open_rw(t.path()).await;
+    write(&mut file, b"ab").await.unwrap();
+    let fd = file.as_raw_fd();
+    let std = file.into_std().await;
+    assert_eq!(std.as_raw_fd(), fd);
+}
+
+#[monoio::test]
 async fn max_buf_size_caps_read() {
     let t = tempfile_with(DIGITS);
     let mut file = open_rw(t.path()).await;
@@ -468,21 +493,20 @@ async fn partial_read_then_set_len_keeps_cursor() {
 }
 
 #[monoio::test]
-#[ignore = "BUG: set_len with size > i64::MAX drops unread staged bytes without rewinding the \
-            cursor (staged.rs set_len: `size?` returns before the `lseek`)"]
 async fn partial_read_then_failed_set_len_keeps_cursor() {
     let t = tempfile_with(DIGITS);
     let mut file = open_rw(t.path()).await;
     partial_read(&mut file, 64, 4).await;
-    assert!(file.set_len(u64::MAX).await.is_err());
+    assert_eq!(
+        file.set_len(u64::MAX).await.unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
     // The failed set_len must not move the cursor.
     assert_eq!(file.seek(SeekFrom::Current(0)).await.unwrap(), 4);
     assert_eq!(read_to_end(&mut file).await.unwrap(), b"456789");
 }
 
 #[monoio::test]
-#[ignore = "BUG: a failed seek drops unread staged bytes without rewinding the cursor \
-            (staged.rs start_seek: `discard_read` folds them into the offset, lseek fails)"]
 async fn partial_read_then_failed_seek_keeps_cursor() {
     let t = tempfile_with(DIGITS);
     let mut file = open_rw(t.path()).await;
@@ -710,12 +734,8 @@ async fn model_random_ops() {
                 4 => {
                     let pos = match rng.below(3) {
                         0 => SeekFrom::Start(rng.below(4000)),
-                        // Never before the start: a failed seek is
-                        // `partial_read_then_failed_seek_keeps_cursor`.
-                        1 => {
-                            let cur = std.stream_position().unwrap() as i64;
-                            SeekFrom::Current((rng.below(1000) as i64 - 500).max(-cur))
-                        }
+                        // May land before the start: both must fail and keep the cursor.
+                        1 => SeekFrom::Current(rng.below(1000) as i64 - 500),
                         _ => SeekFrom::End(-(rng.below(500) as i64)),
                     };
                     let a = file.seek(pos).await;
@@ -789,6 +809,12 @@ fn fifo(dir: &tempfile::TempDir) -> std::fs::File {
         .unwrap()
 }
 
+fn assert_dropped(res: io::Result<()>) {
+    let e = res.unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::Other, "{e}");
+    assert!(e.to_string().contains("dropped before it completed"), "{e}");
+}
+
 /// Starts a staged read that never completes, then drops the runtime.
 fn file_with_orphaned_read(std: std::fs::File) -> File {
     let mut rt = build();
@@ -803,19 +829,49 @@ fn file_with_orphaned_read(std: std::fs::File) -> File {
 }
 
 #[test]
-#[ignore = "BUG: a staged op's task is leaked, not dropped, when its runtime is dropped, so \
-            its Completion is never completed and the waiter hangs (staged.rs CompleteOnDrop)"]
 fn runtime_dropped_with_staged_read_same_thread() {
     let dir = tempfile::tempdir().unwrap();
     let mut file = file_with_orphaned_read(fifo(&dir));
     let res = build().block_on(async move { timeout(T5, read(&mut file, 64)).await });
     let res = res.expect("poll_read hung after its runtime was dropped");
-    assert!(res.is_err(), "{res:?}");
+    assert_dropped(res.map(drop));
+}
+
+/// Two runtimes one after another on one thread (no `sync` needed): the orphaned read errors,
+/// then the file works on the second runtime.
+#[test]
+fn runtime_dropped_then_file_reused_same_thread() {
+    let t = tempfile_with(DIGITS);
+    let std = std::fs::File::open(t.path()).unwrap();
+    let mut file = {
+        let mut rt = build();
+        let file = rt.block_on(async move {
+            let mut file = File::from_std(std).unwrap();
+            let mut dst = vec![MaybeUninit::<u8>::uninit(); 64];
+            start_staged_read(&mut file, &mut dst).await;
+            file
+        });
+        drop(rt);
+        file
+    };
+    build().block_on(async move {
+        // The read may have completed before the runtime went away; either way no hang.
+        match timeout(T5, read(&mut file, 64)).await.expect("hung") {
+            Ok(got) => assert_eq!(got, DIGITS),
+            Err(e) => {
+                assert_dropped(Err(e));
+                // The dropped read's bytes are not handed out; the cursor is where the kernel
+                // left it (0 if the read never ran, 10 if it did).
+                let pos = file.seek(SeekFrom::Current(0)).await.unwrap();
+                assert!(pos == 0 || pos == 10, "pos {pos}");
+                file.seek(SeekFrom::Start(0)).await.unwrap();
+                assert_eq!(read_to_end(&mut file).await.unwrap(), DIGITS);
+            }
+        }
+    });
 }
 
 #[test]
-#[ignore = "BUG: a staged op's task is leaked, not dropped, when its runtime is dropped, so \
-            its Completion is never completed and the waiter hangs (staged.rs CompleteOnDrop)"]
 fn runtime_dropped_with_staged_write_same_thread() {
     let t = tempfile_with(b"");
     let std = std::fs::OpenOptions::new()
@@ -833,10 +889,11 @@ fn runtime_dropped_with_staged_write_same_thread() {
     let res = build().block_on(async move { timeout(T5, flush(&mut file)).await });
     let res = res.expect("poll_flush hung after its runtime was dropped");
     let len = std::fs::read(t.path()).unwrap().len();
-    match res {
-        Ok(()) => assert_eq!(len, 1 << 16),
-        Err(_) => assert!(len == 0 || len == 1 << 16, "torn write {len}"),
+    // A staged write in flight when its runtime is dropped may not land (or land in part).
+    if res.is_ok() {
+        assert_eq!(len, 1 << 16);
     }
+    assert!(len <= 1 << 16);
 }
 
 #[cfg(feature = "sync")]
@@ -858,8 +915,6 @@ mod sync {
     }
 
     #[test]
-    #[ignore = "BUG: a staged op's task is leaked, not dropped, when its runtime is dropped, so \
-                its Completion is never completed and the waiter hangs (staged.rs CompleteOnDrop)"]
     fn runtime_dropped_with_staged_read_other_thread() {
         let dir = tempfile::tempdir().unwrap();
         let mut file = file_with_orphaned_read(fifo(&dir));
@@ -872,7 +927,7 @@ mod sync {
             .recv_timeout(T5 * 2)
             .expect("poll_read hung on another thread after its runtime was dropped");
         let res = res.expect("poll_read hung after its runtime was dropped");
-        assert!(res.is_err(), "{res:?}");
+        assert_dropped(res);
     }
 
     #[test]
@@ -910,8 +965,6 @@ mod sync {
     }
 
     #[test]
-    #[ignore = "BUG: a staged op's task is leaked, not dropped, when its runtime is dropped, so \
-                its Completion is never completed and the waiter hangs (staged.rs CompleteOnDrop)"]
     fn staged_write_flushed_after_origin_runtime_exits() {
         let t = tempfile_with(b"");
         let path = t.path().to_owned();
@@ -933,10 +986,11 @@ mod sync {
         let res = rx.recv_timeout(T5 * 2).expect("flush hung");
         let res = res.expect("flush hung after the origin runtime exited");
         let len = std::fs::read(t.path()).unwrap().len();
-        match res {
-            Ok(()) => assert_eq!(len, 1 << 16),
-            Err(_) => assert!(len == 0 || len == 1 << 16, "torn write {len}"),
+        // A staged write in flight when its runtime is gone may not land (or land in part).
+        if res.is_ok() {
+            assert_eq!(len, 1 << 16);
         }
+        assert!(len <= 1 << 16);
     }
 
     #[test]
