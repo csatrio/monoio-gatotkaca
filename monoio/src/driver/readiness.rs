@@ -234,12 +234,19 @@ impl Wake for Waiters {
     fn wake_by_ref(self: &Arc<Self>) {
         // Taken under the lock, woken outside it: a waker may poll readiness again (on this
         // thread, a local wake only queues the task; still, no lock is held across it).
-        let (dedicated, list) = self.take_all();
+        let (dedicated, mut list) = self.take_all();
         if let Some(w) = dedicated {
             w.wake();
         }
-        for (_, w) in list {
+        for (_, w) in list.drain(..) {
             w.wake();
+        }
+        // Give the (now empty) allocation back, so the next wait does not allocate again.
+        if list.capacity() != 0 {
+            let mut w = self.inner.lock();
+            if w.list.capacity() == 0 {
+                w.list = list;
+            }
         }
     }
 }
@@ -573,8 +580,24 @@ impl<S: FdSource + ?Sized> Future for Readiness<'_, S> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<Ready>> {
         let this = self.get_mut();
-        let fd = this.fd.fd_ref();
+        let dirs = [
+            (Direction::Read, this.interest.read_mask()),
+            (Direction::Write, this.interest.write_mask()),
+        ];
+        // Already set in any direction: done, without registering or arming anything.
+        let cur = this.io.cached();
         let mut out = Ready::EMPTY;
+        for (dir, mask) in dirs {
+            if !mask.is_empty() {
+                let r = ScheduledIo::observed(cur, dir, mask, &Waiter::List(&mut 0));
+                out = if out.is_empty() { r } else { out | r };
+            }
+        }
+        if !out.is_empty() {
+            this.unregister();
+            return Poll::Ready(Ok(out));
+        }
+        let fd = this.fd.fd_ref();
         for (dir, mask) in [
             (Direction::Read, this.interest.read_mask()),
             (Direction::Write, this.interest.write_mask()),
@@ -589,11 +612,12 @@ impl<S: FdSource + ?Sized> Future for Readiness<'_, S> {
                 // The first result's tick: the older one, so a clear may be skipped (a
                 // spurious wakeup) but never erases a newer event.
                 Poll::Ready(Ok(r)) => out = if out.is_empty() { r } else { out | r },
-                Poll::Ready(Err(e)) => {
+                // An error of one direction does not hide the other's readiness.
+                Poll::Ready(Err(e)) if out.is_empty() => {
                     this.unregister();
                     return Poll::Ready(Err(e));
                 }
-                Poll::Pending => {}
+                Poll::Ready(Err(_)) | Poll::Pending => {}
             }
         }
         if out.is_empty() {
