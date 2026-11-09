@@ -36,6 +36,17 @@ Mixed web load, 64 KiB streams × 4096 connections next to 8 KiB json and proxy 
 
 In short: upstream monoio was already the faster runtime for bulk transfers and remains so (+42% payload per CPU-second); the rounds removed the cases where it lost, so that small requests next to bulk work, few and many replication connections, and their tail latencies are now at or ahead of tokio from one configuration, and a request/response frame costs about a quarter fewer user-space instructions than in 0.8.0. By the harness's 8% rule most of the replication wins are ties; the losses (−7% to −32%, and the 80× small-request tail) are gone. All of it on loopback and one machine; a real NIC, cold caches and connection churn are still unmeasured ([TODO.md](TODO.md)).
 
+## 0.11.0 (unreleased)
+Breaking: the engine gets tokio's task model for the `tokio` shim (salvo-zc fork/01 E6/E7).
+
+**Changed behaviour**
+- Awaiting a `JoinHandle<T>` yields `Result<T, task::JoinError>`. A panic in a spawned task is caught (it no longer unwinds out of `block_on`) and comes back as `JoinError::is_panic()`; `block_on` still resumes a panic of its own future.
+- `spawn_blocking` returns `JoinHandle<R>` (it was `JoinHandle<Result<R, JoinError>>`; the awaited type is unchanged). `blocking::JoinError` is `task::JoinError`, an opaque struct (`is_cancelled`, `is_panic`, `into_panic`, `try_into_panic`, `id`) instead of the `Canceled`/`Panic` enum.
+
+**New**
+- `JoinHandle::{abort, abort_handle, id}`, `task::AbortHandle`: abort from any thread; the task's future is dropped at its next poll on its owner thread (an in-flight io_uring op is cancelled by its normal drop path), and the handle resolves to `JoinError::is_cancelled()`. A task that completed first keeps its output.
+- `task::{Id, id, try_id}` (ids taken per thread in blocks of 65,536, no shared atomic per spawn), `task::JoinSet` (joins in completion order, polling only woken entries), `task::LocalSet`, `task::spawn_local`, `task::block_in_place` (runs inline), `task::compat` (the set the `tokio` shim re-exports).
+
 ## 0.10.0 (2026-11-09)
 A multi-ring runtime (`RuntimeBuilder::multi_thread()`: one io_uring ring per thread, connections balanced by the kernel with `SO_REUSEPORT`), a shared `spawn_blocking` pool, and defaults chosen from what the running kernel supports. `adaptif-gatotkaca-monoio-macros` 0.3.0 goes with it (its `worker_threads` expansion needs `monoio::multi_thread`). Commits `0.9.1..0.10.0`.
 

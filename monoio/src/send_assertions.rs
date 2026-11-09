@@ -42,6 +42,10 @@ const _: () = {
 
     // Tasks.
     send_sync::<task::JoinHandle<()>>();
+    send_sync::<task::AbortHandle>();
+    send_sync::<task::JoinError>();
+    send_sync::<task::JoinSet<()>>();
+    send_sync::<task::Id>();
 };
 
 /// Without `sync` the IO types are `!Send`: this trait has two impls for `T: Send`, so naming
