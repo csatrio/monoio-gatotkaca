@@ -25,6 +25,7 @@ use crate::{
     buf::{IoBuf, IoVecBuf},
     driver::{
         fixed_buf::{on_current_ring, FixedIoBuf},
+        msghdr_pool::PooledMsgHdr,
         uring::UringInner,
     },
     BufResult,
@@ -101,14 +102,16 @@ pub(crate) struct SendMsgZc<T> {
     fd: TxFd,
     /// The in-flight buffers; `msg` points at their iovecs.
     pub(crate) buf_vec: T,
-    /// Boxed so the kernel sees a stable address after the op moves.
-    msg: Box<libc::msghdr>,
+    /// From the thread's free list: on the heap, so the kernel sees a stable address after
+    /// the op moves, and owned by the op data, which the driver drops only after the last CQE
+    /// (or at once if the SQE was never pushed). The kernel reads it until then.
+    msg: PooledMsgHdr,
 }
 
 impl<T: IoVecBuf> Op<SendMsgZc<T>> {
     pub(crate) fn send_msg_zc(fd: SharedFd, buf_vec: T) -> SubmitResult<Self, T> {
-        // SAFETY: an all-zero msghdr is valid (no name, no control). `uring_op` sets the iovecs.
-        let msg: Box<libc::msghdr> = Box::new(unsafe { std::mem::zeroed() });
+        // A zeroed msghdr (no name, no control); `uring_op` sets the iovecs.
+        let msg = PooledMsgHdr::take();
         Op::submit_or_return(SendMsgZc {
             fd: TxFd::new(fd),
             buf_vec,
@@ -131,9 +134,10 @@ impl<T: IoVecBuf> OpAble for SendMsgZc<T> {
     const KIND: OpKind = OpKind::ZeroCopy;
 
     fn uring_op(&mut self) -> io_uring::squeue::Entry {
-        self.msg.msg_iov = self.buf_vec.read_iovec_ptr() as *mut _;
-        self.msg.msg_iovlen = self.buf_vec.read_iovec_len() as _;
-        let msg = &*self.msg as *const libc::msghdr;
+        let hdr = self.msg.get_mut();
+        hdr.msg_iov = self.buf_vec.read_iovec_ptr() as *mut _;
+        hdr.msg_iovlen = self.buf_vec.read_iovec_len() as _;
+        let msg = self.msg.as_ptr();
         sqe_fd!(self.fd, |fd| opcode::SendMsgZc::new(fd, msg)
             .flags(NOSIGNAL as u32)
             .build())
