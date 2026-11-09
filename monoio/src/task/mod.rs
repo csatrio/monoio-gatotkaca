@@ -12,6 +12,7 @@ mod core;
 use self::core::{Cell, Header};
 
 mod harness;
+pub(crate) use self::harness::drop_wakes_of;
 use self::harness::Harness;
 
 mod join;

@@ -207,6 +207,12 @@ where
         trace!("MONOIO DEBUG[Harness]:: wake_by_val");
         let owner_id = self.header().owner_id();
         if is_remote_task(owner_id) {
+            // The owner's driver is draining (it is being dropped): nobody will run the task,
+            // drop the reference instead (see `drop_wakes_of`).
+            if wakes_dropped(owner_id) {
+                self.drop_reference();
+                return;
+            }
             if self.header().state.transition_to_notified_without_submit() {
                 self.drop_reference();
                 return;
@@ -261,6 +267,9 @@ where
         trace!("MONOIO DEBUG[Harness]:: wake_by_ref");
         let owner_id = self.header().owner_id();
         if is_remote_task(owner_id) {
+            if wakes_dropped(owner_id) {
+                return;
+            }
             if self.header().state.transition_to_notified_without_submit() {
                 return;
             }
@@ -352,6 +361,40 @@ where
         // safe.
         unsafe { Task::from_raw(self.cell.cast()) }
     }
+}
+
+thread_local! {
+    /// The runtime whose tasks' wakes are dropped on this thread (0: none), see
+    /// [`drop_wakes_of`].
+    static WAKES_DROPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Run `f` with every wake of a task of runtime `owner` on this thread dropping its waker
+/// instead of scheduling the task. For the shutdown drain of `owner`'s driver: it wakes the
+/// wakers it took out of its tables, so that wakers that forward to tasks (a readiness poll's
+/// waiter list, ...) let go of the task wakers they hold; there is no runtime to run the tasks,
+/// and a waker kept there would keep its task (and the task what it owns) alive forever.
+///
+/// Such wakes come without a current runtime, so they take the remote path of
+/// [`Harness::wake_by_val`]/[`Harness::wake_by_ref`], where this is checked: the local fast
+/// path pays nothing. Wakes of other runtimes' tasks behave as usual.
+pub(crate) fn drop_wakes_of<R>(owner: usize, f: impl FnOnce() -> R) -> R {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = WAKES_DROPPED.try_with(|w| w.set(self.0));
+        }
+    }
+    let _restore = Restore(WAKES_DROPPED.with(|w| w.replace(owner)));
+    f()
+}
+
+#[inline]
+fn wakes_dropped(owner_id: usize) -> bool {
+    owner_id != 0
+        && WAKES_DROPPED
+            .try_with(|w| w.get() == owner_id)
+            .unwrap_or(false)
 }
 
 fn is_remote_task(owner_id: usize) -> bool {

@@ -2037,7 +2037,7 @@ impl UringInner {
 
     /// Drain the ring, see the impl docs. Called by [`IoUringDriver::drop`], which holds an `Rc`
     /// of the driver, so the drops below cannot free it.
-    fn shutdown(this: &Rc<UnsafeCell<UringInner>>) {
+    fn shutdown(this: &Rc<UnsafeCell<UringInner>>, runtime: usize) {
         let start = std::time::Instant::now();
         // Wakers of in-flight ops marked to finish: kept (with their tasks) until those finish.
         let mut held = Vec::new();
@@ -2064,7 +2064,14 @@ impl UringInner {
             // Drop the parked tasks (and with them their futures, ops and handles) and the data
             // of the ops that completed. These drops call back into the driver.
             let dropped = !wakers.is_empty();
-            wakers.clear();
+            // Woken with this runtime's wakes dropped: a task waker just goes, and a waker
+            // that forwards (a readiness poll's waiter list) lets go of the task wakers it
+            // holds, which a plain drop of it would not.
+            crate::task::drop_wakes_of(runtime, || {
+                for waker in wakers.drain(..) {
+                    waker.wake();
+                }
+            });
             let deferred = {
                 // SAFETY: as above.
                 !unsafe { &*this.get() }.deferred.is_empty()
@@ -2154,7 +2161,7 @@ impl Drop for IoUringDriver {
         // Then drain the ring. From here no other thread can post a waker to it, and code that
         // looks the ring up (`ring::run_on`) finds it gone, as it will be: a readiness poll or a
         // fixed slot released that way is left in the tables, and the drain cancels the poll.
-        UringInner::shutdown(&self.inner);
+        UringInner::shutdown(&self.inner, self.thread_id);
     }
 }
 
