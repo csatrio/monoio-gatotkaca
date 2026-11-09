@@ -5,7 +5,7 @@ use crate::{
     scheduler::{LocalScheduler, TaskQueue},
     task::{
         new_task,
-        waker_fn::{dummy_waker, set_poll, should_poll},
+        waker_fn::{dummy_waker, poll_pending, set_poll, should_poll},
         JoinHandle,
     },
     time::driver::Handle as TimeHandle,
@@ -391,8 +391,11 @@ impl<D> Runtime<D> {
                             s.polls_per_round[crate::runtime_stats::poll_bucket(polled)] += 1;
                         }));
 
-                        // Check main future
-                        while should_poll() {
+                        // Check the main future, at most once per round: one that keeps waking
+                        // itself (without `sync` it is not a task) takes the cold path below,
+                        // which reaps completions and fires due timers, instead of being polled
+                        // in a loop that starves them.
+                        if should_poll() {
                             if let Some(n) = coop {
                                 crate::task::coop::set(n);
                             }
@@ -402,7 +405,7 @@ impl<D> Runtime<D> {
                             }
                         }
 
-                        if self.context.tasks.is_empty() {
+                        if self.context.tasks.is_empty() && !poll_pending() {
                             // No task to execute, we should wait for io blockingly
                             // Hot path
                             break;

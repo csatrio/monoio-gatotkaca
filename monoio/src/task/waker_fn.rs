@@ -41,6 +41,12 @@ pub(crate) fn should_poll() -> bool {
     SHOULD_POLL.replace(false)
 }
 
+/// Whether the main future was woken since its last poll, without clearing the flag.
+#[inline]
+pub(crate) fn poll_pending() -> bool {
+    SHOULD_POLL.get()
+}
+
 #[inline]
 pub(crate) fn set_poll() {
     SHOULD_POLL.set(true);
