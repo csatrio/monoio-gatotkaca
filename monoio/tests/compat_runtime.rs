@@ -221,8 +221,10 @@ fn current_thread_drop_cancels_tasks() {
             std::future::pending::<()>().await;
         });
         monoio::task::yield_now().await;
-        h
+        // Returned unawaited on purpose: the runtime's drop must cancel it.
+        Some(h)
     });
+    let h = h.unwrap();
     let queued = {
         let d = DropCount(dropped.clone());
         rt.spawn(async move {
