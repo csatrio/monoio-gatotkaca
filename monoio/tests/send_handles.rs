@@ -199,6 +199,68 @@ fn readiness_moves_between_runtimes() {
     assert_eq!(p.read_to_end(&mut rest).unwrap(), 0);
 }
 
+/// `readable()` armed on runtime A (pending, then dropped by a timeout), the stream moved to
+/// runtime B: B's `readable()` arms its own `POLL_ADD` on B's ring (A's is released on A),
+/// and the peer's write wakes B.
+#[cfg(feature = "metrics")]
+#[test]
+fn ready_rearms_on_polling_ring() {
+    use monoio::io_uring::opcode;
+
+    let (addr, rx) = accept_on_runtime_a();
+    let mut p = peer(addr);
+    let (to_b, from_a) = mpsc::channel::<TcpStream>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+
+    let a = thread::spawn(move || {
+        build().block_on(async move {
+            let s = rx.recv_timeout(T5).unwrap();
+            monoio::reset_driver_stats();
+            let r = timeout(Duration::from_millis(50), s.readable()).await;
+            assert!(r.is_err(), "no data yet, must time out");
+            assert_eq!(
+                monoio::driver_stats().ops_by_opcode[opcode::PollAdd::CODE as usize],
+                1,
+                "armed on A"
+            );
+            to_b.send(s).unwrap();
+            // Stay alive to run the release of A's poll, posted by B.
+            while matches!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                sleep(Duration::from_millis(5)).await;
+            }
+        });
+    });
+    let b = thread::spawn(move || {
+        let s = from_a.recv_timeout(T5).unwrap();
+        build().block_on(async move {
+            monoio::reset_driver_stats();
+            let wait = async { timeout(T5, s.readable()).await.unwrap().unwrap() };
+            let sig = async {
+                sleep(Duration::from_millis(30)).await;
+                assert_eq!(
+                    monoio::driver_stats().ops_by_opcode[opcode::PollAdd::CODE as usize],
+                    1,
+                    "re-armed on B"
+                );
+                go_tx.send(()).unwrap();
+            };
+            monoio::join!(wait, sig);
+            let mut buf = [0u8; 8];
+            assert_eq!(s.try_recv(&mut buf).unwrap(), 2);
+            assert_eq!(&buf[..2], b"hi");
+            drop(s);
+        });
+        done_tx.send(()).unwrap();
+    });
+    go_rx.recv_timeout(T5).unwrap();
+    p.write_all(b"hi").unwrap();
+    b.join().unwrap();
+    a.join().unwrap();
+    let mut rest = Vec::new();
+    assert_eq!(p.read_to_end(&mut rest).unwrap(), 0, "peer must see EOF");
+}
+
 fn fd_valid(fd: i32) -> bool {
     unsafe { libc::fcntl(fd, libc::F_GETFD) != -1 }
 }

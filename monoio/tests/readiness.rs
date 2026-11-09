@@ -1,22 +1,25 @@
 //! Readiness mode (M1): `poll_read_ready` / `poll_write_ready` / `clear_readiness` fed by a
 //! multishot `IORING_OP_POLL_ADD`, and `try_recv_uninit`, on `TcpStream`, `UnixStream`, their
-//! owned halves and `UdpSocket`.
+//! owned halves and `UdpSocket`; and the tokio-shaped `ready(Interest)` / `readable()` /
+//! `writable()` (a waiter list) / `try_io` on top of the same cache.
 //!
 //! The pattern under test is tokio's: poll readiness, make the syscall on the caller's own
 //! memory, clear readiness on `WouldBlock`. No ring op ever holds the caller's buffer.
 
 use std::{
+    cell::Cell,
     future::{poll_fn, Future},
     io,
     mem::MaybeUninit,
     os::fd::{AsRawFd, RawFd},
     pin::Pin,
+    rc::Rc,
     task::{Context, Poll, Waker},
     time::Duration,
 };
 
 use monoio::{
-    io::{AsyncReadRent, AsyncWriteRent, AsyncWriteRentExt, Ready, Splitable},
+    io::{AsyncReadRent, AsyncWriteRent, AsyncWriteRentExt, Interest, Ready, Splitable},
     net::{
         tcp::{TcpOwnedReadHalf, TcpOwnedWriteHalf},
         udp::UdpSocket,
@@ -502,4 +505,369 @@ async fn one_poll_add_for_many_waits() {
     }
     let s = monoio::driver_stats();
     assert_eq!(s.ops_by_opcode[opcode::PollAdd::CODE as usize], 1);
+}
+
+// ---- ready(Interest) / readable() / writable() / try_io: the waiter-list API ----
+
+/// `fut` is still pending after `ms` milliseconds (it is dropped then: cancel safe).
+async fn stays_pending<F: Future>(fut: F, ms: u64)
+where
+    F::Output: std::fmt::Debug,
+{
+    if let Ok(out) = timeout(Duration::from_millis(ms), fut).await {
+        panic!("must still wait, got {out:?}");
+    }
+}
+
+/// A `WouldBlock` clear is tick-guarded: an event folded between the observation and the
+/// clear survives a stale `clear_readiness`. Also the plain path: clear, wait, event.
+#[monoio::test(timer_enabled = true)]
+async fn would_block_clear_repoll_ordering() {
+    let (a, mut b) = tcp_pair().await;
+    let mut buf = [MaybeUninit::uninit(); 16];
+
+    // Plain path: WouldBlock -> clear -> Pending -> peer writes -> Ready.
+    let r0 = match poll_once(&mut Box::pin(poll_fn(|cx| a.poll_read_ready(cx)))) {
+        Poll::Ready(r) => r.unwrap(),
+        Poll::Pending => panic!("starts readable"),
+    };
+    assert!(would_block(&a.try_recv_uninit(&mut buf)));
+    a.clear_readiness(r0);
+    let mut wait = Box::pin(poll_fn(|cx| a.poll_read_ready(cx)));
+    assert!(poll_once(&mut wait).is_pending());
+    let (res, _) = b.write_all(b"1").await;
+    res.unwrap();
+    let old = timeout(Duration::from_secs(5), wait)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(old.is_readable());
+
+    // Drain until WouldBlock (which clears the bits seen, at `old`'s tick).
+    assert_eq!(a.try_recv_uninit(&mut buf).unwrap(), 1);
+    assert!(would_block(&a.try_recv_uninit(&mut buf)));
+    // New data; another poll folds its event (new tick) before the stale clear runs.
+    let (res, _) = b.write_all(b"2").await;
+    res.unwrap();
+    let new = timeout(Duration::from_secs(5), poll_fn(|cx| a.poll_read_ready(cx)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(new.is_readable());
+    a.clear_readiness(old);
+    // The newer bit survived: Ready at once (no new CQE would come to wake a waiter).
+    match poll_once(&mut Box::pin(poll_fn(|cx| a.poll_read_ready(cx)))) {
+        Poll::Ready(Ok(r)) => assert!(r.is_readable(), "{r:?}"),
+        other => panic!("stale clear erased a newer event: {other:?}"),
+    }
+    assert_eq!(a.try_recv_uninit(&mut buf).unwrap(), 1);
+    // SAFETY: one byte was received.
+    assert_eq!(unsafe { buf[0].assume_init() }, b'2');
+}
+
+/// A multishot poll the kernel ends (no `F_MORE`: `cancel_all` ends it with `ECANCELED`) is
+/// re-armed by the next wait, which submits a second `POLL_ADD` and still sees the data.
+#[cfg(feature = "metrics")]
+#[monoio::test(timer_enabled = true)]
+async fn multishot_end_rearms() {
+    use monoio::io_uring::opcode;
+
+    let (a, mut b) = tcp_pair().await;
+    monoio::reset_driver_stats();
+    stays_pending(a.readable(), 30).await;
+    assert_eq!(
+        monoio::driver_stats().ops_by_opcode[opcode::PollAdd::CODE as usize],
+        1
+    );
+    a.cancel_all().unwrap();
+    sleep(Duration::from_millis(20)).await;
+    // Folds the final `ECANCELED` CQE (not reported) and arms a new poll.
+    let mut wait = Box::pin(a.readable());
+    assert!(poll_once(&mut wait).is_pending());
+    assert_eq!(
+        monoio::driver_stats().ops_by_opcode[opcode::PollAdd::CODE as usize],
+        2
+    );
+    let (res, _) = b.write_all(b"x").await;
+    res.unwrap();
+    timeout(Duration::from_secs(5), wait)
+        .await
+        .expect("re-armed poll must see the data")
+        .unwrap();
+    let mut buf = [0u8; 4];
+    assert_eq!(a.try_recv(&mut buf).unwrap(), 1);
+}
+
+/// `ready()` losing a `select!` many times leaves nothing behind: a later event still wakes a
+/// fresh `readable()`, and the losers' entries do not keep it from waiting again.
+#[monoio::test(timer_enabled = true)]
+async fn ready_cancel_safe_in_select() {
+    let (a, mut b) = tcp_pair().await;
+    for _ in 0..100 {
+        monoio::select! {
+            r = a.ready(Interest::READABLE) => panic!("no data yet: {r:?}"),
+            _ = sleep(Duration::from_millis(1)) => {}
+        }
+    }
+    let (res, _) = b.write_all(b"z").await;
+    res.unwrap();
+    timeout(Duration::from_secs(5), a.readable())
+        .await
+        .expect("event lost")
+        .unwrap();
+    let mut buf = [0u8; 4];
+    assert_eq!(a.try_recv(&mut buf).unwrap(), 1);
+    assert!(would_block(&a.try_recv(&mut buf)));
+    // Cleared: waits again, then wakes again.
+    for _ in 0..10 {
+        monoio::select! {
+            r = a.ready(Interest::READABLE) => panic!("no data yet: {r:?}"),
+            _ = sleep(Duration::from_millis(1)) => {}
+        }
+    }
+    let (res, _) = b.write_all(b"y").await;
+    res.unwrap();
+    timeout(Duration::from_secs(5), a.readable())
+        .await
+        .expect("event lost")
+        .unwrap();
+}
+
+/// Two tasks waiting on `readable()` of one stream are both woken by one write: a waiter
+/// list, not a single last-poller-wins slot.
+#[monoio::test(timer_enabled = true)]
+async fn two_waiters_both_woken() {
+    let (a, mut b) = tcp_pair().await;
+    let a = Rc::new(a);
+    let woken = Rc::new(Cell::new(0u32));
+    for _ in 0..2 {
+        let (a, woken) = (a.clone(), woken.clone());
+        monoio::spawn(async move {
+            timeout(Duration::from_secs(5), a.readable())
+                .await
+                .unwrap()
+                .unwrap();
+            woken.set(woken.get() + 1);
+        });
+    }
+    // Both are registered (and waiting: a fresh socket has no data).
+    sleep(Duration::from_millis(30)).await;
+    assert_eq!(woken.get(), 0);
+    let (res, _) = b.write_all(b"!").await;
+    res.unwrap();
+    timeout(Duration::from_secs(5), async {
+        while woken.get() < 2 {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("only {} of 2 waiters woken", woken.get()));
+}
+
+/// On a fresh socket `readable()` waits for the kernel, while `poll_read_ready` takes the
+/// optimistic initial bit; `writable()` resolves (the armed poll reports `POLLOUT`).
+#[monoio::test(timer_enabled = true)]
+async fn ready_on_fresh_socket_waits() {
+    let (a, _b) = tcp_pair().await;
+    stays_pending(a.readable(), 50).await;
+    match poll_once(&mut Box::pin(poll_fn(|cx| a.poll_read_ready(cx)))) {
+        Poll::Ready(Ok(r)) => assert!(r.is_readable(), "{r:?}"),
+        other => panic!("assumed bit: {other:?}"),
+    }
+    stays_pending(a.ready(Interest::READABLE), 20).await;
+    timeout(Duration::from_secs(5), a.writable())
+        .await
+        .unwrap()
+        .unwrap();
+    let r = timeout(Duration::from_secs(5), a.ready(Interest::WRITABLE))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(r.is_writable() && !r.is_readable(), "{r:?}");
+}
+
+/// `try_io`: on the closure's `WouldBlock` the readiness is cleared (the next `readable()`
+/// waits); with nothing cached it returns `WouldBlock` without calling the closure.
+#[monoio::test(timer_enabled = true)]
+async fn try_io_clears_on_would_block() {
+    let (a, mut b) = tcp_pair().await;
+    let called = Cell::new(0u32);
+    let res: io::Result<()> = a.try_io(Interest::READABLE, || {
+        called.set(called.get() + 1);
+        Err(io::ErrorKind::WouldBlock.into())
+    });
+    assert!(would_block(&res));
+    assert_eq!(
+        called.get(),
+        1,
+        "the optimistic bit lets the first attempt through"
+    );
+    let res: io::Result<()> = a.try_io(Interest::READABLE, || {
+        called.set(called.get() + 1);
+        Ok(())
+    });
+    assert!(would_block(&res));
+    assert_eq!(called.get(), 1, "nothing cached: closure not called");
+    stays_pending(a.readable(), 30).await;
+
+    let (res, _) = b.write_all(b"io").await;
+    res.unwrap();
+    timeout(Duration::from_secs(5), a.readable())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut buf = [0u8; 8];
+    let n = a
+        .try_io(Interest::READABLE, || {
+            // SAFETY: `buf` is valid for `buf.len()` bytes.
+            let n = unsafe {
+                libc::recv(
+                    a.as_raw_fd(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if n < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(n as usize)
+            }
+        })
+        .unwrap();
+    assert_eq!(&buf[..n], b"io");
+    // `async_io` loops through the WouldBlock: waits for the next write.
+    let read = a.async_io(Interest::READABLE, || a.try_recv(&mut buf));
+    let write = async {
+        sleep(Duration::from_millis(20)).await;
+        let (res, _) = b.write_all(b"ok").await;
+        res.unwrap();
+    };
+    let (n, ()) = monoio::join!(timeout(Duration::from_secs(5), read), write);
+    assert_eq!(n.unwrap().unwrap(), 2);
+}
+
+/// Steady state: many readable()/try_recv/WouldBlock rounds cost one `POLL_ADD` for the read
+/// direction; mixing in writable() adds at most the write direction's one.
+#[cfg(feature = "metrics")]
+#[monoio::test(timer_enabled = true)]
+async fn steady_state_one_poll_add() {
+    use monoio::io_uring::opcode;
+
+    let (a, mut b) = tcp_pair().await;
+    monoio::reset_driver_stats();
+    let mut buf = [0u8; 16];
+    for i in 0..200u32 {
+        let mut wait = Box::pin(a.readable());
+        assert!(poll_once(&mut wait).is_pending(), "round {i}");
+        let (res, _) = b.write_all(vec![i as u8]).await;
+        res.unwrap();
+        timeout(Duration::from_secs(5), wait)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.try_recv(&mut buf).unwrap(), 1);
+        assert!(would_block(&a.try_recv(&mut buf)));
+    }
+    let poll_adds = || monoio::driver_stats().ops_by_opcode[opcode::PollAdd::CODE as usize];
+    assert_eq!(poll_adds(), 1);
+    for i in 0..50u8 {
+        timeout(Duration::from_secs(5), a.writable())
+            .await
+            .unwrap()
+            .unwrap();
+        let (res, _) = b.write_all(vec![i]).await;
+        res.unwrap();
+        timeout(Duration::from_secs(5), a.readable())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.try_recv(&mut buf).unwrap(), 1);
+        assert!(would_block(&a.try_recv(&mut buf)));
+    }
+    assert!(poll_adds() <= 2, "{}", poll_adds());
+}
+
+/// `UnixStream` (and its owned halves): the ready()/readable()/writable() basic path.
+#[monoio::test(timer_enabled = true)]
+async fn unix_ready_basic() {
+    let (a, mut b) = UnixStream::pair().unwrap();
+    stays_pending(a.ready(Interest::READABLE), 30).await;
+    let (res, _) = b.write_all(b"u").await;
+    res.unwrap();
+    let r = timeout(
+        Duration::from_secs(5),
+        a.ready(Interest::READABLE | Interest::WRITABLE),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(r.is_readable(), "{r:?}");
+    let mut buf = [0u8; 4];
+    assert_eq!(a.try_recv(&mut buf).unwrap(), 1);
+    assert!(would_block(&a.try_recv(&mut buf)));
+
+    let (r, w) = a.into_split();
+    stays_pending(r.readable(), 30).await;
+    timeout(Duration::from_secs(5), w.writable())
+        .await
+        .unwrap()
+        .unwrap();
+    let (res, _) = b.write_all(b"v").await;
+    res.unwrap();
+    let ready = timeout(Duration::from_secs(5), r.ready(Interest::READABLE))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ready.is_readable());
+    assert_eq!(
+        r.try_io(Interest::READABLE, || r.try_recv(&mut buf))
+            .unwrap(),
+        1
+    );
+}
+
+/// `UdpSocket`: readable() waits, a datagram wakes it, `try_io` with a raw `recv` reads it and
+/// clears on the following `WouldBlock`.
+#[monoio::test(timer_enabled = true)]
+async fn udp_ready_basic() {
+    let a = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let b = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let a_addr = a.local_addr().unwrap();
+    let mut buf = [0u8; 64];
+    let recv = |buf: &mut [u8]| {
+        // SAFETY: `buf` is valid for `buf.len()` bytes.
+        let n = unsafe {
+            libc::recv(
+                a.as_raw_fd(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        if n < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(n as usize)
+        }
+    };
+
+    stays_pending(a.readable(), 30).await;
+    let (res, _) = b.send_to(b"dgram".to_vec(), a_addr).await;
+    res.unwrap();
+    let r = timeout(Duration::from_secs(5), a.ready(Interest::READABLE))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(r.is_readable());
+    let n = a.try_io(Interest::READABLE, || recv(&mut buf)).unwrap();
+    assert_eq!(&buf[..n], b"dgram");
+    assert!(would_block(
+        &a.try_io(Interest::READABLE, || recv(&mut buf))
+    ));
+    stays_pending(a.readable(), 30).await;
+    timeout(Duration::from_secs(5), a.writable())
+        .await
+        .unwrap()
+        .unwrap();
 }
