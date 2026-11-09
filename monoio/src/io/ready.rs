@@ -39,6 +39,18 @@ impl Ready {
     /// The bits of the write direction: what `poll_write_ready` waits for.
     pub(crate) const WRITE_MASK: Ready = Ready(WRITABLE | WRITE_CLOSED | ERROR);
 
+    /// The bits, for an atomic cache (`driver/readiness.rs`).
+    #[inline]
+    pub(crate) const fn as_u8(self) -> u8 {
+        self.0
+    }
+
+    /// See [`as_u8`](Self::as_u8).
+    #[inline]
+    pub(crate) const fn from_u8(bits: u8) -> Ready {
+        Ready(bits & Ready::ALL.0)
+    }
+
     /// The readiness of a `poll(2)` event mask (as posted by `IORING_OP_POLL_ADD`).
     pub(crate) fn from_poll_mask(mask: u32) -> Ready {
         let mut bits = 0;

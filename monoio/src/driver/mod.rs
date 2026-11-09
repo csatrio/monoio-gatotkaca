@@ -16,6 +16,7 @@ mod msg_ring;
 pub(crate) mod msghdr_pool;
 pub mod raw;
 pub(crate) mod readiness;
+pub(crate) mod ring;
 pub(crate) mod uring;
 mod util;
 

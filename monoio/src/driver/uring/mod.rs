@@ -19,7 +19,7 @@ use super::{
     op::{CompletionMeta, Op, OpAble, OpKind},
     raw::Cqe,
     util::timespec,
-    Driver, Inner, CURRENT,
+    Driver, Inner,
 };
 use crate::utils::slab::Slab;
 
@@ -493,8 +493,7 @@ fn register_ring_fd(fd: RawFd) -> io::Result<i32> {
 pub struct IoUringDriver {
     inner: Rc<UnsafeCell<UringInner>>,
 
-    // Used for drop
-    #[cfg(feature = "sync")]
+    // The ring's id (its runtime's id): `driver::ring`, and the remote-waker queue on drop.
     thread_id: usize,
 }
 
@@ -590,7 +589,9 @@ impl IoUringDriver {
             doorbells: Default::default(),
         }));
 
-        Ok(IoUringDriver { inner })
+        let thread_id = crate::builder::BUILD_THREAD_ID.with(|id| *id);
+        super::ring::register(thread_id, &inner);
+        Ok(IoUringDriver { inner, thread_id })
     }
 
     #[cfg(feature = "sync")]
@@ -643,10 +644,16 @@ impl IoUringDriver {
         }));
 
         let thread_id = crate::builder::BUILD_THREAD_ID.with(|id| *id);
+        super::ring::register(thread_id, &inner);
         let driver = IoUringDriver { inner, thread_id };
 
         super::thread::register_waker_sender(thread_id, waker_queue);
         Ok(driver)
+    }
+
+    /// The ring's id (`driver::ring`).
+    pub(crate) fn ring_id(&self) -> super::ring::RingId {
+        self.thread_id
     }
 
     pub(super) fn handle(&self) -> Inner {
@@ -855,7 +862,7 @@ impl Driver for IoUringDriver {
     fn with<R>(&self, f: impl FnOnce() -> R) -> R {
         // TODO(ihciah): remove clone
         let inner = Inner(self.inner.clone());
-        CURRENT.set(&inner, f)
+        super::ring::enter(self.thread_id, &inner, f)
     }
 
     fn submit(&self) -> io::Result<()> {
@@ -1913,6 +1920,7 @@ impl Drop for IoUringDriver {
         {
             crate::driver::thread::unregister_waker_sender(self.thread_id);
         }
+        super::ring::unregister(self.thread_id);
     }
 }
 

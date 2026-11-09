@@ -642,7 +642,7 @@ where
             _mark: PhantomData,
         })?;
 
-        let timer_driver = TimeDriver::new(driver, Clock::new());
+        let timer_driver = TimeDriver::new(driver, Clock::new(), context.thread_id);
         context.time_handle = Some(timer_driver.handle.clone());
         Ok(Runtime {
             driver: timer_driver,

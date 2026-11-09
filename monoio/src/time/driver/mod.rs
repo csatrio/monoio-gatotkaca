@@ -16,16 +16,23 @@ mod wheel;
 
 pub(super) mod sleep;
 
+#[cfg(all(test, feature = "sync"))]
+mod thread_tests;
+
 use std::{
-    cell::{Cell, RefCell},
     fmt, io,
     ptr::NonNull,
-    rc::Rc,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        Arc, OnceLock,
+    },
+    task::Waker,
 };
 
 use crate::{
-    driver::Driver,
+    driver::{ring::RingId, Driver},
     time::{Clock, Duration, Instant},
+    utils::spin_lock::SpinLock,
 };
 
 /// Time implementation that drives [`Sleep`][sleep], [`Interval`][interval],
@@ -35,8 +42,9 @@ use crate::{
 /// notifying the [`Sleep`][sleep] instances once their deadlines are reached.
 ///
 /// It is expected that a single instance manages many individual
-/// [`Sleep`][sleep] instances. Like the runtime it belongs to, it lives on one
-/// thread.
+/// [`Sleep`][sleep] instances. Like the runtime it belongs to, it runs on one
+/// thread; with the `sync` feature, timers of other threads may unlink themselves
+/// from its wheel (see `entry.rs`, "Threads").
 ///
 /// After creating the `Driver` instance, the caller must repeatedly call `park`
 /// or `park_timeout`. The time driver will perform no work unless `park` or
@@ -115,44 +123,47 @@ pub(crate) fn wheel_ops() -> (u64, u64) {
     wheel::OPS.with(|ops| ops.get())
 }
 
+/// The start of tick 0, one for the process: every wheel counts ticks (milliseconds) from it,
+/// so a timer keeps its expiration when it moves to another runtime's wheel.
+fn epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(super::clock::now)
+}
+
+/// The tick a timer for the instant `t` expires at: `t` rounded up to the end of its
+/// millisecond.
+#[inline]
+pub(crate) fn deadline_to_tick(t: Instant) -> u64 {
+    instant_to_ticks(t).1
+}
+
+/// The tick of the instant `t`, rounded down and rounded up, with one subtraction. An instant
+/// before the epoch is tick 0; one that is more milliseconds away than a `u64` holds is the
+/// last tick.
+#[inline]
+fn instant_to_ticks(t: Instant) -> (u64, u64) {
+    let dur: Duration = t
+        .checked_duration_since(epoch())
+        .unwrap_or_else(|| Duration::from_secs(0));
+    let ms = dur
+        .as_secs()
+        .saturating_mul(1000)
+        .saturating_add(dur.subsec_millis() as u64);
+    // A started millisecond counts for the deadline tick.
+    let partial = dur.subsec_nanos() > dur.subsec_millis() * 1_000_000;
+
+    (ms, ms.saturating_add(partial as u64))
+}
+
 /// A structure which handles conversion from Instants to u64 timestamps.
 #[derive(Debug, Clone)]
 struct ClockTime {
     clock: super::clock::Clock,
-    start_time: Instant,
 }
 
 impl ClockTime {
     pub(self) fn new(clock: Clock) -> Self {
-        Self {
-            start_time: clock.now(),
-            clock,
-        }
-    }
-
-    /// The tick a timer for the instant `t` expires at: `t` rounded up to the end of its
-    /// millisecond.
-    #[inline]
-    pub(self) fn deadline_to_tick(&self, t: Instant) -> u64 {
-        self.instant_to_ticks(t).1
-    }
-
-    /// The tick of the instant `t`, rounded down and rounded up, with one subtraction. An
-    /// instant before the start is tick 0; one that is more milliseconds away than a `u64`
-    /// holds is the last tick.
-    #[inline]
-    pub(self) fn instant_to_ticks(&self, t: Instant) -> (u64, u64) {
-        let dur: Duration = t
-            .checked_duration_since(self.start_time)
-            .unwrap_or_else(|| Duration::from_secs(0));
-        let ms = dur
-            .as_secs()
-            .saturating_mul(1000)
-            .saturating_add(dur.subsec_millis() as u64);
-        // A started millisecond counts for the deadline tick.
-        let partial = dur.subsec_nanos() > dur.subsec_millis() * 1_000_000;
-
-        (ms, ms.saturating_add(partial as u64))
+        Self { clock }
     }
 
     pub(self) fn tick_to_duration(&self, t: u64) -> Duration {
@@ -160,14 +171,88 @@ impl ClockTime {
     }
 
     pub(self) fn now(&self) -> u64 {
-        self.instant_to_ticks(self.clock.now()).0
+        instant_to_ticks(self.clock.now()).0
+    }
+}
+
+/// The coarse clock behind [`Instant::recent`], one per thread: the latest clock value a timer
+/// driver or `recent()` read on this thread. Every timer-enabled runtime on the thread marks it
+/// stale once per park and once per cold-path submit, so a fresh value lags the real clock by
+/// less than one round of tasks. Only meaningful on a thread that runs a timer-enabled runtime
+/// (elsewhere `Instant::recent` is `Instant::now`).
+pub(crate) mod coarse {
+    use std::cell::Cell;
+
+    use crate::time::Instant;
+
+    struct Coarse {
+        /// `deadline_to_tick(now)`, at least 1; 0 marks `now` as stale.
+        tick: Cell<u64>,
+        /// The clock value; `Some` while `tick` is not 0.
+        now: Cell<Option<Instant>>,
+    }
+
+    thread_local! {
+        static COARSE: Coarse = const {
+            Coarse {
+                tick: Cell::new(0),
+                now: Cell::new(None),
+            }
+        };
+    }
+
+    /// Reads the clock and keeps the value as the coarse clock. Returns its tick rounded down
+    /// (as the wheel wants it).
+    fn read_into(c: &Coarse) -> u64 {
+        let now = super::super::clock::now();
+        let (tick, deadline_tick) = super::instant_to_ticks(now);
+        c.now.set(Some(now));
+        c.tick.set(deadline_tick.max(1));
+        tick
+    }
+
+    /// Reads the clock (see `read_into`).
+    pub(super) fn read_clock() -> u64 {
+        COARSE.with(read_into)
+    }
+
+    /// One store; the next `recent()` (or the driver, if a timer is pending) reads the clock.
+    #[inline]
+    pub(super) fn mark_stale() {
+        let _ = COARSE.try_with(|c| c.tick.set(0));
+    }
+
+    /// `deadline_to_tick(recent())`: the coarse clock as a tick, rounded up. At least 1.
+    #[inline]
+    pub(crate) fn recent_tick() -> u64 {
+        COARSE.with(|c| match c.tick.get() {
+            0 => {
+                read_into(c);
+                c.tick.get()
+            }
+            tick => tick,
+        })
+    }
+
+    /// The coarse clock, see [`Instant::recent`].
+    #[inline]
+    pub(crate) fn recent() -> Instant {
+        COARSE.with(|c| {
+            if c.tick.get() == 0 {
+                read_into(c);
+            }
+            c.now.get().expect("read above")
+        })
     }
 }
 
 /// Timer state shared between the `TimeDriver` and every `Handle` (one per timer entry).
 struct Inner {
-    /// Timing backend in use. Never changes, so it sits outside the `RefCell`.
+    /// Timing backend in use.
     time_source: ClockTime,
+
+    /// The ring (runtime id) whose thread runs this wheel.
+    ring: RingId,
 
     /// A tick that is not later than the expiration of any registered timer, or 0 without one.
     ///
@@ -175,19 +260,15 @@ struct Inner {
     /// leaves it alone, and it is exact again after each `process_at_time`. The driver reads the
     /// clock and looks at the wheel only when this tick is reached, so a park or a cold-path
     /// submit with nothing due costs one load (no timer) or one clock read (timers pending).
-    next_wake: Cell<u64>,
+    /// Written only under the wheel's lock; read by the driver without it (a timer another
+    /// thread registers earlier wakes the driver, see `Handle::wake_ring`).
+    next_wake: AtomicU64,
 
-    /// The coarse clock behind [`Instant::recent`]: the latest clock value the driver or
-    /// `recent()` read. Valid while `recent_tick` is not 0.
-    recent: Cell<Instant>,
+    /// Timer wheel. Locked for every change of its lists, see `entry.rs`, "Threads".
+    wheel: SpinLock<wheel::Wheel>,
 
-    /// `deadline_to_tick(recent)`, at least 1; 0 marks `recent` as stale. The driver stores 0
-    /// once per park and once per cold-path submit, so a fresh value was read after the latest
-    /// of them: it lags the real clock by less than one round of tasks.
-    recent_tick: Cell<u64>,
-
-    /// Timer wheel
-    wheel: RefCell<wheel::Wheel>,
+    /// The `TimeDriver` is gone: nothing advances this wheel any more.
+    gone: AtomicBool,
 }
 
 // ===== impl Driver =====
@@ -205,11 +286,11 @@ where
     /// thread and `time_source` to get the current time and convert to ticks.
     ///
     /// Specifying the source of time is useful when testing.
-    pub(crate) fn new(park: D, clock: Clock) -> TimeDriver<D> {
-        let inner = Inner::new(ClockTime::new(clock));
+    pub(crate) fn new(park: D, clock: Clock, ring: RingId) -> TimeDriver<D> {
+        let inner = Inner::new(ClockTime::new(clock), ring);
 
         TimeDriver {
-            handle: Handle::new(Rc::new(inner)),
+            handle: Handle::new(Arc::new(inner)),
             park,
         }
     }
@@ -217,7 +298,7 @@ where
     fn park_internal(&self, limit: Option<Duration>) -> io::Result<()> {
         let inner = self.handle.get();
 
-        let res = match inner.next_wake.get() {
+        let res = match inner.next_wake.load(Relaxed) {
             // No timer is registered: nothing to wake up for.
             0 => {
                 if let Some(duration) = limit {
@@ -249,7 +330,7 @@ where
         };
 
         // Time passed in the wait. Then fire the timers that are due (also after a failed wait).
-        inner.mark_recent_stale();
+        coarse::mark_stale();
         self.handle.process_if_due();
 
         res
@@ -260,89 +341,81 @@ impl Handle {
     /// Fire due timers, cheaply: no clock read without pending timers, no wheel poll before the
     /// earliest deadline (`next_wake` is never later than it).
     pub(self) fn process_if_due(&self) {
-        let inner = self.get();
-        let next = inner.next_wake.get();
+        let next = self.get().next_wake.load(Relaxed);
         if next == 0 {
             return;
         }
-        let now = inner.read_clock();
+        let now = coarse::read_clock();
         if now >= next {
             self.process_at_time(now);
         }
     }
 
-    /// `deadline_to_tick(recent())`: the coarse clock as a tick, rounded up. At least 1.
-    #[inline]
-    pub(crate) fn recent_tick(&self) -> u64 {
-        let inner = self.get();
-        match inner.recent_tick.get() {
-            0 => {
-                inner.read_clock();
-                inner.recent_tick.get()
-            }
-            tick => tick,
-        }
-    }
-
-    /// The coarse clock, see [`Instant::recent`].
-    #[inline]
-    pub(crate) fn recent(&self) -> Instant {
-        let inner = self.get();
-        if inner.recent_tick.get() == 0 {
-            inner.read_clock();
-        }
-        inner.recent.get()
-    }
-
     /// Advances the wheel to `now`, fires what is due and makes `next_wake` exact.
+    ///
+    /// One entry per lock: each is fired under the wheel's lock, and its waker is woken (or
+    /// dropped) after the lock is released, before the next entry is fired. A wake may run code
+    /// that creates, resets or drops timers, also ones that wait on the wheel's pending list in
+    /// this pass (a disarm then still keeps them from firing).
     #[cold]
-    pub(self) fn process_at_time(&self, mut now: u64) {
+    pub(self) fn process_at_time(&self, now: u64) {
         let inner = self.get();
-        {
-            let wheel = inner.wheel.borrow();
-            if now < wheel.elapsed() {
-                // Time went backwards! This normally shouldn't happen as the Rust language
-                // guarantees that an Instant is monotonic, but can happen when running
-                // Linux in a VM on a Windows host due to std incorrectly trusting the
-                // hardware clock to be monotonic (tokio issue 3619).
-                now = wheel.elapsed();
-            }
-        }
         loop {
-            // The wheel is not borrowed while a waker runs: a wake may run code that creates,
-            // resets or drops timers (also ones that wait on the wheel's pending list).
-            let entry = inner.wheel.borrow_mut().poll(now);
-            let Some(entry) = entry else {
-                break;
+            let fired = {
+                let mut wheel = inner.wheel.lock();
+                // Time went backwards! This normally shouldn't happen as the Rust language
+                // guarantees that an Instant is monotonic, but can happen when running Linux in
+                // a VM on a Windows host due to std incorrectly trusting the hardware clock to be
+                // monotonic (tokio issue 3619).
+                let now = now.max(wheel.elapsed());
+                match wheel.poll(now) {
+                    // SAFETY: popped from the pending list, under the lock.
+                    Some(entry) => unsafe { entry.fire() },
+                    None => {
+                        let next = wheel.poll_at();
+                        inner.next_wake.store(next.map_or(0, |t| t.max(1)), Relaxed);
+                        break;
+                    }
+                }
             };
-            let (waker, wake) = unsafe { entry.fire() };
-            if let Some(waker) = waker {
+            if let (Some(waker), wake) = fired {
                 if wake {
                     waker.wake();
                 }
                 // Else a disarmed `Deadline` left the wheel: its waker is dropped here.
             }
         }
-        let next = inner.wheel.borrow().poll_at();
-        inner.next_wake.set(next.map_or(0, |t| t.max(1)));
     }
 
     /// Unlinks a registered timer from the wheel. No waker is invoked.
     ///
-    /// SAFETY: `entry` must be registered with this driver (`TimerShared::is_registered`).
+    /// SAFETY: `entry` must be registered with this driver (`TimerShared::is_registered`), and
+    /// stay so until the lock is taken (its owner is local, or the caller checked under it).
     pub(self) unsafe fn remove(&self, entry: NonNull<TimerShared>) {
-        unsafe { self.get().wheel.borrow_mut().remove(entry) };
+        unsafe { self.get().wheel.lock().remove(entry) };
     }
 
-    /// Removes and re-adds an entry to the driver.
+    /// Removes and re-adds an entry to the wheel. `wheel`: this handle's wheel if the caller
+    /// holds its lock, else `None` (it is locked here).
+    ///
+    /// Returns the waker to wake once the lock is released (the tick has passed: the entry fired
+    /// at once), and whether this moved `next_wake` earlier.
     ///
     /// SAFETY: The timer must be either unregistered, or registered with this
     /// driver, and the caller must hold the exclusive reference to its `TimerEntry`.
-    pub(self) unsafe fn reregister(&self, new_tick: u64, entry: NonNull<TimerShared>) {
+    pub(self) unsafe fn reregister(
+        &self,
+        wheel: Option<&mut wheel::Wheel>,
+        new_tick: u64,
+        entry: NonNull<TimerShared>,
+    ) -> (Option<Waker>, bool) {
         let inner = self.get();
-        let waker = unsafe {
-            let mut wheel = inner.wheel.borrow_mut();
-
+        let mut guard = None;
+        let wheel = match wheel {
+            Some(wheel) => wheel,
+            None => &mut **guard.insert(inner.wheel.lock()),
+        };
+        unsafe {
             if entry.as_ref().is_registered() {
                 wheel.remove(entry);
             }
@@ -357,22 +430,28 @@ impl Handle {
                     // Keep `next_wake` no later than any registered timer, so
                     // `process_if_due` never skips a due one.
                     let tick = new_tick.max(1);
-                    let wake = inner.next_wake.get();
+                    let wake = inner.next_wake.load(Relaxed);
                     if wake == 0 || tick < wake {
-                        inner.next_wake.set(tick);
+                        inner.next_wake.store(tick, Relaxed);
+                        (None, true)
+                    } else {
+                        (None, false)
                     }
-                    None
                 }
-                Err((entry, super::error::InsertError::Elapsed)) => entry.fire().0,
+                // The timer fired as a result of the reregistration. The caller wakes the waker:
+                // this is needed because we might reset _after_ a poll, and otherwise the task
+                // won't be awoken to poll again.
+                Err((entry, super::error::InsertError::Elapsed)) => (entry.fire().0, false),
             }
-        };
-
-        // The timer was fired synchronously as a result of the reregistration.
-        // Wake the waker; this is needed because we might reset _after_ a poll,
-        // and otherwise the task won't be awoken to poll again.
-        if let Some(waker) = waker {
-            waker.wake();
         }
+    }
+}
+
+impl<D: 'static> Drop for TimeDriver<D> {
+    fn drop(&mut self) {
+        // Timers still registered here can only fire after they moved to another runtime's
+        // wheel (see `TimerEntry::localize`).
+        self.handle.get().gone.store(true, Relaxed);
     }
 }
 
@@ -387,7 +466,7 @@ where
     fn submit(&self) -> io::Result<()> {
         let res = self.park.submit();
         // A round of tasks ended: the coarse clock is read again by whoever needs it first.
-        self.handle.get().mark_recent_stale();
+        coarse::mark_stale();
         // The runtime takes this path instead of `park` when ready tasks remain after a round (for
         // example with `task_budget`), and under saturation it may never park. Fire due timers here
         // too, or they would wait until the ready queue empties.
@@ -421,30 +500,15 @@ impl<D: std::os::unix::io::AsRawFd> std::os::unix::io::AsRawFd for TimeDriver<D>
 // ===== impl Inner =====
 
 impl Inner {
-    pub(self) fn new(time_source: ClockTime) -> Self {
+    pub(self) fn new(time_source: ClockTime, ring: RingId) -> Self {
+        let elapsed = time_source.now();
         Inner {
-            recent: Cell::new(time_source.start_time),
-            recent_tick: Cell::new(0),
             time_source,
-            next_wake: Cell::new(0),
-            wheel: RefCell::new(wheel::Wheel::new()),
+            ring,
+            next_wake: AtomicU64::new(0),
+            wheel: SpinLock::new(wheel::Wheel::new(elapsed)),
+            gone: AtomicBool::new(false),
         }
-    }
-
-    /// Reads the clock and keeps the value as the coarse clock. Returns its tick (rounded
-    /// down, as the wheel wants it).
-    fn read_clock(&self) -> u64 {
-        let now = self.time_source.clock.now();
-        let (tick, deadline_tick) = self.time_source.instant_to_ticks(now);
-        self.recent.set(now);
-        self.recent_tick.set(deadline_tick.max(1));
-        tick
-    }
-
-    /// One store; the next `recent()` (or the driver, if a timer is pending) reads the clock.
-    #[inline]
-    fn mark_recent_stale(&self) {
-        self.recent_tick.set(0);
     }
 }
 

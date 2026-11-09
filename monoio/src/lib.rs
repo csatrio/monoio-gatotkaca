@@ -61,6 +61,7 @@ pub use monoio_macros::{main, test, test_all};
 pub use runtime::{spawn, Runtime};
 #[cfg(feature = "metrics")]
 mod runtime_stats;
+mod send_assertions;
 #[cfg(feature = "metrics")]
 pub use runtime_stats::{reset_runtime_stats, runtime_stats, RuntimeStats};
 

@@ -85,7 +85,7 @@ impl Instant {
     /// ```
     pub fn recent() -> Instant {
         crate::runtime::CURRENT.try_with(|ctx| match ctx.and_then(|ctx| ctx.time_handle.as_ref()) {
-            Some(handle) => handle.recent(),
+            Some(_) => crate::time::driver::coarse::recent(),
             None => Instant::now(),
         })
     }

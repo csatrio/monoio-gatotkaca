@@ -207,7 +207,7 @@ impl Sleep {
     /// and the tick is computed here, not on the first poll.
     pub(crate) fn new_coarse(duration: Duration) -> Sleep {
         let handle = Handle::current();
-        let recent = handle.recent();
+        let recent = crate::time::driver::coarse::recent();
         let deadline = recent
             .checked_add(duration)
             .unwrap_or_else(|| recent + Duration::from_secs(86400 * 365 * 30));
@@ -225,6 +225,12 @@ impl Sleep {
     /// Returns the instant at which the future will complete.
     pub fn deadline(&self) -> Instant {
         self.deadline
+    }
+
+    /// The ring of the wheel the timer is registered with (or was last).
+    #[cfg(all(test, feature = "sync"))]
+    pub(crate) fn wheel_ring(&self) -> crate::driver::ring::RingId {
+        self.entry.wheel_ring()
     }
 
     /// Returns `true` if `Sleep` has elapsed.

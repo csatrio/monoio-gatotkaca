@@ -159,6 +159,24 @@ impl Context {
     }
 }
 
+/// Hand `waker` to runtime `id` (its remote-waker queue), from any thread: a runtime thread
+/// uses its own cache of targets, any other thread the default context's. Dropped if that
+/// runtime is gone.
+#[cfg(feature = "sync")]
+pub(crate) fn wake_remote(id: usize, waker: std::task::Waker) {
+    let mut waker = Some(waker);
+    CURRENT.try_with(|maybe_ctx| match maybe_ctx {
+        Some(ctx) => ctx.remote_wake(id, waker.take().unwrap()),
+        None => {
+            let _ = DEFAULT_CTX.try_with(|default_ctx| {
+                CURRENT.set(default_ctx, || {
+                    CURRENT.with(|ctx| ctx.remote_wake(id, waker.take().unwrap()));
+                });
+            });
+        }
+    });
+}
+
 /// Where to send wakers of another runtime's tasks: this thread's own sender into its
 /// remote-waker queue.
 #[cfg(feature = "sync")]

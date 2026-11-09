@@ -1,16 +1,22 @@
+#[cfg(not(feature = "sync"))]
+use std::marker::PhantomData;
 use std::{
-    cell::{Cell, OnceCell, UnsafeCell},
     io,
     mem::MaybeUninit,
     ops::Deref,
     os::unix::io::{AsRawFd, FromRawFd, RawFd},
-    rc::Rc,
-    task::{Context, Poll},
+    sync::{
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+        Arc, Mutex, OnceLock,
+    },
+    task::{Context, Poll, Waker},
 };
 
 use super::{
     fixed_files::{FileTable, FixedSlot},
+    op::{close::Close, Op},
     readiness::{Direction, ScheduledIo},
+    ring,
 };
 use crate::io::Ready;
 
@@ -45,15 +51,23 @@ macro_rules! sqe_fd {
 }
 pub(crate) use sqe_fd;
 
-// Tracks in-flight operations on a file descriptor. Ensures all in-flight
-// operations complete before submitting the close.
+/// The shared state of an open file: one per file, shared by every handle (`TcpStream`, its
+/// halves, the data of each op in flight on it).
+///
+/// `Send + Sync` with the `sync` feature: a file may move to another runtime thread, and two
+/// threads may use it at once. What it keeps on a ring stays on that ring (the readiness polls,
+/// a fixed slot): it is held detached (ring id + plain data) and released on its ring, from
+/// whichever thread drops the last handle (see `driver::ring`). Without `sync` there is no way
+/// to reach another thread's ring, so the handles stay `!Send`.
 #[derive(Clone, Debug)]
 pub(crate) struct SharedFd {
-    inner: Rc<Inner>,
+    inner: Arc<Inner>,
+    #[cfg(not(feature = "sync"))]
+    _local: PhantomData<*const ()>,
 }
 
 // `repr(C)`: the fd, the two counters and the flag sit together at the start, right behind the
-// `Rc` counts that every op clone and drop already writes. Counting an op touches no other
+// `Arc` counts that every op clone and drop already writes. Counting an op touches no other
 // cache line.
 #[repr(C)]
 struct Inner {
@@ -62,21 +76,27 @@ struct Inner {
 
     // Ring ops in flight that send on / receive from this socket: the number of live
     // [`InFlight`] guards. Not zero: a direct `send(2)` / `recv(2)` could overtake them.
-    tx_in_flight: Cell<u32>,
-    rx_in_flight: Cell<u32>,
+    tx_in_flight: AtomicU32,
+    rx_in_flight: AtomicU32,
 
     // The per-stream switch of `set_eager_send`: `AsyncWriteRent::write` tries a direct send
     // first. Here (and not in the stream) so that split halves see it.
-    eager_send: Cell<bool>,
+    eager_send: AtomicBool,
 
-    // The fixed table slot, if registered. Set once; ops built after that use it.
-    fixed: OnceCell<FixedSlot>,
+    // The fd was closed or handed out (`close`, `try_unwrap`): the drop has nothing to close.
+    // Only touched with exclusive access.
+    released: bool,
 
-    // Waker to notify when the close operation completes.
-    state: UnsafeCell<State>,
+    // The fixed table slot, if registered. Set once; ops built after that use it (on the slot's
+    // ring; ops on other rings name the fd).
+    fixed: OnceLock<FixedSlot>,
+
+    // `close()` calls that gave up their handle while others were alive: told by the drop of
+    // the last one, once the close is pushed.
+    close_waiters: Mutex<Vec<Arc<CloseSignal>>>,
 
     // Cached readiness and the multishot polls behind `poll_read_ready` / `poll_write_ready`.
-    // Shut down (polls cancelled) before the fd is closed or handed out.
+    // Shut down (polls released) before the fd is closed or handed out.
     io: ScheduledIo,
 }
 
@@ -89,18 +109,33 @@ impl std::fmt::Debug for Inner {
     }
 }
 
-enum State {
-    /// Initial state
-    Init,
+/// Wakes a `close()` that waits for the last handle of its file to go.
+#[derive(Default)]
+struct CloseSignal(Mutex<(bool, Option<Waker>)>);
 
-    /// Waiting for all in-flight operation to complete.
-    Waiting(Option<std::task::Waker>),
+impl CloseSignal {
+    fn notify(&self) {
+        let waker = {
+            let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            state.0 = true;
+            state.1.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
 
-    /// The FD is closing
-    Closing(super::op::Op<super::op::close::Close>),
-
-    /// The FD is fully closed
-    Closed,
+    fn poll_wait(&self, cx: &mut Context<'_>) -> Poll<()> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.0 {
+            return Poll::Ready(());
+        }
+        match &mut state.1 {
+            Some(w) if w.will_wake(cx.waker()) => {}
+            w => *w = Some(cx.waker().clone()),
+        }
+        Poll::Pending
+    }
 }
 
 impl AsRawFd for SharedFd {
@@ -123,25 +158,28 @@ impl SharedFd {
     }
 
     pub(crate) fn new_without_register(fd: RawFd) -> SharedFd {
-        Self::with_parts(fd, OnceCell::new())
+        Self::with_parts(fd, OnceLock::new())
     }
 
     /// A direct-only file: it exists only in the fixed table slot, there is no fd.
     pub(crate) fn new_direct(fixed: FixedSlot) -> SharedFd {
-        Self::with_parts(-1, OnceCell::from(fixed))
+        Self::with_parts(-1, OnceLock::from(fixed))
     }
 
-    fn with_parts(fd: RawFd, fixed: OnceCell<FixedSlot>) -> SharedFd {
+    fn with_parts(fd: RawFd, fixed: OnceLock<FixedSlot>) -> SharedFd {
         SharedFd {
-            inner: Rc::new(Inner {
+            inner: Arc::new(Inner {
                 fd,
-                tx_in_flight: Cell::new(0),
-                rx_in_flight: Cell::new(0),
-                eager_send: Cell::new(false),
+                tx_in_flight: AtomicU32::new(0),
+                rx_in_flight: AtomicU32::new(0),
+                eager_send: AtomicBool::new(false),
+                released: false,
                 fixed,
-                state: UnsafeCell::new(State::Init),
+                close_waiters: Mutex::new(Vec::new()),
                 io: ScheduledIo::new(),
             }),
+            #[cfg(not(feature = "sync"))]
+            _local: PhantomData,
         }
     }
 
@@ -152,16 +190,26 @@ impl SharedFd {
 
     /// How SQEs name this file. See [`sqe_fd!`].
     #[inline]
+    ///
+    /// A fixed slot is only valid on its own ring: on any other ring (the file moved to another
+    /// runtime thread) ops name the fd, and a direct-only file has none there (`-1`: the op
+    /// fails with `EBADF`).
     pub(crate) fn fd_ref(&self) -> FdRef {
         match self.inner.fixed.get() {
-            Some(f) => FdRef::Fixed(f.slot),
             None => FdRef::Raw(self.inner.fd),
+            Some(f) if f.ring == ring::current_ring() => FdRef::Fixed(f.slot),
+            Some(_) => FdRef::Raw(self.inner.fd),
         }
     }
 
-    /// The fixed table slot, if any.
+    /// The fixed table slot, if any and if its table may be used here: its ring is the current
+    /// one, or, outside of a runtime, a ring of this thread (see [`ring::usable_here`]).
     pub(crate) fn fixed_slot(&self) -> Option<u32> {
-        self.inner.fixed.get().map(|f| f.slot)
+        self.inner
+            .fixed
+            .get()
+            .filter(|f| ring::usable_here(f.ring))
+            .map(|f| f.slot)
     }
 
     /// Whether the file has no fd (it lives only in the fixed table).
@@ -173,13 +221,13 @@ impl SharedFd {
     /// ring send is in flight on it (see [`InFlight`]).
     #[inline]
     pub(crate) fn can_send_now(&self) -> bool {
-        self.inner.tx_in_flight.get() == 0 && self.inner.fd >= 0
+        self.inner.tx_in_flight.load(Relaxed) == 0 && self.inner.fd >= 0
     }
 
     /// The receive twin of [`can_send_now`](Self::can_send_now).
     #[inline]
     pub(crate) fn can_recv_now(&self) -> bool {
-        self.inner.rx_in_flight.get() == 0 && self.inner.fd >= 0
+        self.inner.rx_in_flight.load(Relaxed) == 0 && self.inner.fd >= 0
     }
 
     /// One `send(2)` with `MSG_DONTWAIT | MSG_NOSIGNAL | flags`, without the checks of
@@ -295,7 +343,8 @@ impl SharedFd {
     }
 
     /// Readiness of the read direction (`READABLE`, `READ_CLOSED`, `ERROR`); see
-    /// `driver/readiness.rs`. Must be polled on the thread whose runtime owns the file.
+    /// `driver/readiness.rs`. Must be polled inside a runtime; on another runtime than before,
+    /// the direction's poll moves to it.
     #[inline]
     pub(crate) fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<Ready>> {
         self.inner.io.poll_ready(self.fd_ref(), Direction::Read, cx)
@@ -318,17 +367,18 @@ impl SharedFd {
     /// The `set_eager_send` switch of the stream.
     #[inline]
     pub(crate) fn eager_send(&self) -> bool {
-        self.inner.eager_send.get()
+        self.inner.eager_send.load(Relaxed)
     }
 
     /// See [`eager_send`](Self::eager_send).
     #[inline]
     pub(crate) fn set_eager_send(&self, on: bool) {
-        self.inner.eager_send.set(on);
+        self.inner.eager_send.store(on, Relaxed);
     }
 
     /// Put the fd into a free slot of the current ring's fixed file table; ops built from now
-    /// on use the slot. The fd stays open. A no-op if the file already has a slot.
+    /// on use the slot (on this ring). The fd stays open. A no-op if the file already has a
+    /// slot.
     pub(crate) fn register_fixed(&self) -> io::Result<()> {
         if self.inner.fixed.get().is_some() {
             return Ok(());
@@ -339,51 +389,66 @@ impl SharedFd {
             table.release(slot);
             return Err(e);
         }
-        let _ = self.inner.fixed.set(FixedSlot { table, slot });
+        if let Err(ours) = self.inner.fixed.set(FixedSlot::new(&table, slot)) {
+            // Another thread registered the file meanwhile: give our slot back.
+            table.clear_and_release(ours.slot);
+        }
         Ok(())
     }
 
-    /// Try unwrap Rc and return rawfd.
-    /// Note: this action will consume self and return rawfd without closing it.
+    /// Take the fd out without closing it (`into_raw_fd`), if this is the only handle.
     ///
-    /// A registered file leaves the fixed table first. A direct-only file has no fd: `Err`.
+    /// The readiness polls are released and a fixed slot leaves its table first (both on their
+    /// ring). A direct-only file has no fd: `Err`.
     pub(crate) fn try_unwrap(self) -> Result<RawFd, Self> {
-        use std::mem::ManuallyDrop;
-
         if self.is_direct() {
             return Err(self);
         }
-        let fd = self.inner.fd;
-        match Rc::try_unwrap(self.inner) {
+        let SharedFd { inner, .. } = self;
+        match Arc::try_unwrap(inner) {
             Ok(mut inner) => {
-                // Cancel the readiness polls; afterwards the state owns nothing.
                 inner.io.shutdown();
                 if let Some(fixed) = inner.fixed.take() {
                     // No op uses the slot any more (we hold the only reference).
-                    fixed.table.clear_and_release(fixed.slot);
+                    fixed.release(true);
                 }
-                // Only drop Inner's state, skip its drop impl.
-                let inner = ManuallyDrop::new(inner);
-                drop(unsafe { std::ptr::read(&inner.state) });
-                Ok(fd)
+                inner.released = true;
+                Ok(inner.fd)
             }
-            Err(inner) => Err(Self { inner }),
+            Err(inner) => Err(Self {
+                inner,
+                #[cfg(not(feature = "sync"))]
+                _local: PhantomData,
+            }),
         }
     }
 
-    /// An FD cannot be closed until all in-flight operation have completed.
-    /// This prevents bugs where in-flight reads could operate on the incorrect
-    /// file descriptor.
+    /// Close the file and wait until it is closed.
+    ///
+    /// With other handles alive (e.g. the data of an op that was dropped in flight), the fd
+    /// cannot be closed yet: this gives up its own handle and waits until the last one is
+    /// dropped, which pushes the close (it then returns once the close is pushed, not
+    /// completed).
     pub(crate) async fn close(self) {
         let mut this = self;
-        if let Some(inner) = Rc::get_mut(&mut this.inner) {
+        if let Some(inner) = Arc::get_mut(&mut this.inner) {
+            inner.released = true;
             let op = inner.start_close();
-            *inner.state.get_mut() = match op {
-                Some(op) => State::Closing(op),
-                None => State::Closed,
-            };
+            drop(this);
+            if let Some(op) = op {
+                // Nothing to do if the close failed.
+                let _ = op.await;
+            }
+            return;
         }
-        this.inner.closed().await;
+        let signal = Arc::new(CloseSignal::default());
+        this.inner
+            .close_waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(signal.clone());
+        drop(this);
+        std::future::poll_fn(|cx| signal.poll_wait(cx)).await;
     }
 }
 
@@ -415,8 +480,11 @@ impl SharedFd {
 ///     op (`MultishotOp`) until the CQE without `F_MORE`;
 ///   - the submit fails (the SQ stayed full): the kernel never saw the op, and the
 ///     constructor's `map_err` drops the data at once.
-/// - The runtime is single-threaded, and the counters live in the `Rc` that the guard itself
-///   keeps alive.
+/// - The guard is raised and lowered on the thread of the op's ring, and the counters live in
+///   the `Arc` that the guard itself keeps alive. Another thread reads them with `Relaxed`
+///   loads: an op another thread started before it told this one (a channel, a lock) is
+///   seen; two threads using one socket at the same time get no order from the counters, as
+///   two threads writing one socket never do.
 ///
 /// The counter can be **late**: between the CQE being posted and the task that owns the future
 /// being polled (for a dropped op: the driver's next tick) it still says "in flight". Then
@@ -449,7 +517,7 @@ impl<const TX: bool> Drop for InFlight<TX> {
 
 impl SharedFd {
     #[inline]
-    fn in_flight<const TX: bool>(&self) -> &Cell<u32> {
+    fn in_flight<const TX: bool>(&self) -> &AtomicU32 {
         if TX {
             &self.inner.tx_in_flight
         } else {
@@ -462,15 +530,13 @@ impl SharedFd {
     /// once, from its own `Drop`).
     #[inline]
     pub(crate) fn begin_op<const TX: bool>(&self) {
-        let counter = self.in_flight::<TX>();
-        counter.set(counter.get() + 1);
+        self.in_flight::<TX>().fetch_add(1, Relaxed);
     }
 
     /// See [`begin_op`](Self::begin_op).
     #[inline]
     pub(crate) fn end_op<const TX: bool>(&self) {
-        let counter = self.in_flight::<TX>();
-        counter.set(counter.get() - 1);
+        self.in_flight::<TX>().fetch_sub(1, Relaxed);
     }
 }
 
@@ -484,76 +550,65 @@ impl<const TX: bool> Deref for InFlight<TX> {
 }
 
 impl Inner {
-    /// Push the close ops; returns the one to wait for (`None`: already closed synchronously).
+    /// Release what the file keeps on rings and push the close ops; returns the one to wait for
+    /// (`None`: closed synchronously, or the close runs on another thread's ring).
     ///
     /// Only called once no op uses the file any more (sole owner, or drop).
-    fn start_close(&mut self) -> Option<super::op::Op<super::op::close::Close>> {
-        use super::op::{close::Close, Op};
-
-        // The readiness polls first: their cancels go out ahead of the close, so the kernel
-        // drops its file references and the close really releases the socket.
+    fn start_close(&mut self) -> Option<Op<Close>> {
+        // The readiness polls first: their cancels go out ahead of the close, so the kernel drops
+        // its file references and the close really releases the socket. On another thread's
+        // ring the cancel waits for that runtime's next round (see `driver/readiness.rs`,
+        // "Lifetime"); the fd is closed here anyway.
         self.io.shutdown();
 
         // A fixed slot: `Close` on the slot, pushed to the ring the slot belongs to. The slot is
         // freed when that close completes (the op data's drop).
-        let fixed_op = self.fixed.take().and_then(Close::fixed);
+        let fixed_op = self.fixed.take().and_then(close_fixed);
         if self.fd < 0 {
             return fixed_op;
         }
-        // The fd itself (registered mode keeps it open next to the slot). Dropping the slot's
-        // op is fine: closes are never cancelled and the driver keeps the data until the CQE.
+        // The fd itself (registered mode keeps it open next to the slot), on the current ring:
+        // an fd is the process's, any ring may close it. Dropping the slot's op is fine:
+        // closes are never cancelled and the driver keeps the data until the CQE.
         drop(fixed_op);
         match Op::close(self.fd) {
             Ok(op) => Some(op),
             Err(_) => {
+                // No ring here (a plain thread): close it right away.
                 let _ = unsafe { std::fs::File::from_raw_fd(self.fd) };
                 None
             }
         }
     }
+}
 
-    /// Completes when the FD has been closed.
-    async fn closed(&self) {
-        use std::task::Poll;
-
-        crate::macros::support::poll_fn(|cx| {
-            let state = unsafe { &mut *self.state.get() };
-
-            use std::{future::Future, pin::Pin};
-
-            match state {
-                State::Init => {
-                    *state = State::Waiting(Some(cx.waker().clone()));
-                    Poll::Pending
-                }
-                State::Waiting(Some(waker)) => {
-                    if !waker.will_wake(cx.waker()) {
-                        waker.clone_from(cx.waker());
-                    }
-
-                    Poll::Pending
-                }
-                State::Waiting(None) => {
-                    *state = State::Waiting(Some(cx.waker().clone()));
-                    Poll::Pending
-                }
-                State::Closing(op) => {
-                    // Nothing to do if the close operation failed.
-                    let _ = ready!(Pin::new(op).poll(cx));
-                    *state = State::Closed;
-                    Poll::Ready(())
-                }
-                State::Closed => Poll::Ready(()),
-            }
-        })
-        .await;
+/// Close a fixed slot on its ring: here if the ring is alive on this thread (the op is
+/// returned), else posted to the ring's thread (`None`). Nothing to do if the ring is gone.
+fn close_fixed(fixed: FixedSlot) -> Option<Op<Close>> {
+    if let Some(table) = FileTable::of_ring(fixed.ring) {
+        return Close::fixed(table, fixed);
     }
+    let FixedSlot { ring, slot } = fixed;
+    ring::run_on(ring, move |_| {
+        if let Some(table) = FileTable::of_ring(ring) {
+            drop(Close::fixed(table, FixedSlot { ring, slot }));
+        }
+    });
+    None
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        if let State::Init | State::Waiting(..) = self.state.get_mut() {
+        if !self.released {
             drop(self.start_close());
+        }
+        for waiter in self
+            .close_waiters
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+        {
+            waiter.notify();
         }
     }
 }
@@ -594,7 +649,7 @@ mod tests {
     fn guard_is_a_shared_fd() {
         assert_eq!(std::mem::size_of::<TxFd>(), std::mem::size_of::<SharedFd>());
         // The counters and the switch are in the first 16 bytes of the shared state, next to
-        // the `Rc` counts.
+        // the `Arc` counts.
         let fd = devnull();
         let base = &*fd.inner as *const Inner as usize;
         for field in [

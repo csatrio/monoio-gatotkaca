@@ -1,5 +1,4 @@
 use std::{
-    cell::UnsafeCell,
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, ToSocketAddrs},
 };
@@ -98,7 +97,8 @@ pub(crate) fn bind_std(addr: SocketAddr, opts: &ListenerOpts) -> io::Result<std:
 pub struct TcpListener {
     pub(super) fd: SharedFd,
     sys_listener: Option<std::net::TcpListener>,
-    meta: UnsafeCell<ListenerMeta>,
+    // The local address, read once (`Sync`: any thread may ask).
+    local_addr: std::sync::OnceLock<SocketAddr>,
     batch: BatchAcceptor,
     // The multishot direct accept of `accept_batch_direct`.
     batch_direct: BatchAcceptor,
@@ -111,7 +111,7 @@ impl TcpListener {
         Self {
             fd,
             sys_listener: Some(sys_listener),
-            meta: UnsafeCell::new(ListenerMeta::default()),
+            local_addr: std::sync::OnceLock::new(),
             batch: BatchAcceptor::default(),
             batch_direct: BatchAcceptor::default(),
         }
@@ -336,22 +336,24 @@ impl TcpListener {
     }
 
     /// Whether the listening socket is in the fixed file table.
+    ///
+    /// The slot belongs to the runtime (ring) that registered it. On another runtime (the
+    /// value moved threads, `sync` feature) this is `false` and ops use the fd instead.
     pub fn is_fixed(&self) -> bool {
         self.fd.fixed_slot().is_some()
     }
 
     /// Returns the local address that this listener is bound to.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        let meta = self.meta.get();
-        if let Some(addr) = unsafe { &*meta }.local_addr {
-            return Ok(addr);
+        if let Some(addr) = self.local_addr.get() {
+            return Ok(*addr);
         }
         self.sys_listener
             .as_ref()
             .unwrap()
             .local_addr()
             .inspect(|&addr| {
-                unsafe { &mut *meta }.local_addr = Some(addr);
+                let _ = self.local_addr.set(addr);
             })
     }
 
@@ -406,11 +408,6 @@ impl Drop for TcpListener {
         let listener = self.sys_listener.take().unwrap();
         let _ = listener.into_raw_fd();
     }
-}
-
-#[derive(Debug, Default, Clone)]
-struct ListenerMeta {
-    local_addr: Option<SocketAddr>,
 }
 
 /// The address an accept wrote (`AF_INET` or `AF_INET6`), else `InvalidInput`.

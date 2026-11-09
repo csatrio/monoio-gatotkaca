@@ -136,9 +136,9 @@ impl OpenDirectOp {
                     .ok_or_else(|| io::Error::other("direct open without a completion"))?;
                 // With IORING_FILE_INDEX_ALLOC the result of a successful open is the slot.
                 let slot = cqe.result()?;
-                let table = op.data().table.clone();
+                let table = &op.data().table;
                 table.adopt_kernel_slot();
-                Ok(SharedFd::new_direct(FixedSlot { table, slot }))
+                Ok(SharedFd::new_direct(FixedSlot::new(table, slot)))
             }
         }
     }

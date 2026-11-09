@@ -4,7 +4,7 @@ use io_uring::{opcode, types};
 
 use super::{Op, OpAble};
 use crate::driver::{
-    fixed_files::{FixedSlot, SlotRelease},
+    fixed_files::{FileTable, FixedSlot, SlotRelease},
     shared_fd::FdRef,
     uring::UringInner,
 };
@@ -26,14 +26,14 @@ impl Op<Close> {
 }
 
 impl Close {
-    /// Close a fixed slot (`IORING_OP_CLOSE` with `file_index`) on the ring it belongs to,
-    /// which need not be the current one. If the ring is gone, so is its table: nothing to do.
-    /// If the close can't be pushed, the slot is cleared synchronously instead.
-    pub(crate) fn fixed(fixed: FixedSlot) -> Option<Op<Close>> {
-        let driver = fixed.table.driver()?;
+    /// Close a fixed slot (`IORING_OP_CLOSE` with `file_index`) on the ring it belongs to
+    /// (`table`'s, which need not be the current one). If the ring is gone, so is its table:
+    /// nothing to do. If the close can't be pushed, the slot is cleared synchronously instead.
+    pub(crate) fn fixed(table: std::rc::Rc<FileTable>, fixed: FixedSlot) -> Option<Op<Close>> {
+        let driver = table.driver()?;
         let data = Close {
             fd: FdRef::Fixed(fixed.slot),
-            _release: Some(SlotRelease::after_close(fixed)),
+            _release: Some(SlotRelease::after_close(table, fixed)),
         };
         match UringInner::try_submit_with_data(&driver.0, data) {
             Ok(op) => Some(op),

@@ -1,8 +1,8 @@
 use std::{
-    cell::UnsafeCell,
     future::Future,
     io,
     net::{SocketAddr, ToSocketAddrs},
+    sync::OnceLock,
     time::Duration,
 };
 
@@ -187,8 +187,9 @@ impl TcpStream {
     /// A direct-only stream (from [`TcpListener::accept_direct`]) with its peer address.
     pub(crate) fn from_direct(fd: SharedFd, peer: Option<SocketAddr>) -> Self {
         let stream = Self::from_shared_fd(fd);
-        // SAFETY: nothing else borrows the meta of a stream that was just created.
-        unsafe { &mut *stream.meta.meta.get() }.peer_addr = peer;
+        if let Some(peer) = peer {
+            let _ = stream.meta.peer_addr.set(peer);
+        }
         stream
     }
 
@@ -214,12 +215,18 @@ impl TcpStream {
     /// [`TcpListener::accept_direct`]).
     ///
     /// [`TcpListener::accept_direct`]: crate::net::TcpListener::accept_direct
+    ///
+    /// The slot belongs to the runtime (ring) that registered it. On another runtime (the
+    /// value moved threads, `sync` feature) this is `false` and ops use the fd instead.
     pub fn is_fixed(&self) -> bool {
         self.fd.fixed_slot().is_some()
     }
 
     /// The socket's slot in the fixed file table, for SQEs built by hand with
     /// [`types::Fixed`](crate::uring::types::Fixed). `None` if it has none.
+    ///
+    /// The slot belongs to the runtime (ring) that registered it. On another runtime (the
+    /// value moved threads, `sync` feature) this is ``None`` and ops use the fd instead.
     pub fn fixed_slot(&self) -> Option<u32> {
         self.fd.fixed_slot()
     }
@@ -241,6 +248,9 @@ impl TcpStream {
     /// [`peer_addr`](Self::peer_addr) unless the accept reported it.
     /// [`as_raw_fd`](AsRawFd::as_raw_fd) returns `-1`, and
     /// [`into_raw_fd`](IntoRawFd::into_raw_fd) panics.
+    ///
+    /// A direct-only value is bound to the runtime (ring) that made it: moved to another runtime
+    /// (`sync` feature) its ops fail with `EBADF` there, as it has no fd to fall back on.
     ///
     /// [`TcpListener::accept_direct`]: crate::net::TcpListener::accept_direct
     pub fn is_direct(&self) -> bool {
@@ -645,13 +655,9 @@ fn shutdown_write(fd: &SharedFd) -> impl Future<Output = io::Result<()>> {
 struct StreamMeta {
     // `None` for a direct-only socket (no fd).
     socket: Option<socket2::Socket>,
-    meta: UnsafeCell<Meta>,
-}
-
-#[derive(Debug, Default, Clone)]
-struct Meta {
-    local_addr: Option<SocketAddr>,
-    peer_addr: Option<SocketAddr>,
+    // The addresses, read once (`Sync`: any thread may ask).
+    local_addr: OnceLock<SocketAddr>,
+    peer_addr: OnceLock<SocketAddr>,
 }
 
 impl StreamMeta {
@@ -659,7 +665,8 @@ impl StreamMeta {
         Self {
             // SAFETY: the socket only borrows the fd, `Drop` gives it back without closing it.
             socket: (!fd.is_direct()).then(|| unsafe { socket2::Socket::from_raw_fd(fd.raw_fd()) }),
-            meta: Default::default(),
+            local_addr: OnceLock::new(),
+            peer_addr: OnceLock::new(),
         }
     }
 
@@ -676,9 +683,8 @@ impl StreamMeta {
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        let meta = unsafe { &mut *self.meta.get() };
-        if let Some(addr) = meta.local_addr {
-            return Ok(addr);
+        if let Some(addr) = self.local_addr.get() {
+            return Ok(*addr);
         }
 
         let ret = self
@@ -686,15 +692,14 @@ impl StreamMeta {
             .local_addr()
             .map(|addr| addr.as_socket().expect("tcp socket is expected"));
         if let Ok(addr) = ret {
-            meta.local_addr = Some(addr);
+            let _ = self.local_addr.set(addr);
         }
         ret
     }
 
     fn peer_addr(&self) -> io::Result<SocketAddr> {
-        let meta = unsafe { &mut *self.meta.get() };
-        if let Some(addr) = meta.peer_addr {
-            return Ok(addr);
+        if let Some(addr) = self.peer_addr.get() {
+            return Ok(*addr);
         }
 
         let ret = self
@@ -702,7 +707,7 @@ impl StreamMeta {
             .peer_addr()
             .map(|addr| addr.as_socket().expect("tcp socket is expected"));
         if let Ok(addr) = ret {
-            meta.peer_addr = Some(addr);
+            let _ = self.peer_addr.set(addr);
         }
         ret
     }

@@ -147,6 +147,12 @@ impl Deadline {
         self.project().entry.disarm();
     }
 
+    /// The ring of the wheel the timer is registered with (or was last).
+    #[cfg(all(test, feature = "sync"))]
+    pub(crate) fn wheel_ring(&self) -> crate::driver::ring::RingId {
+        self.entry.wheel_ring()
+    }
+
     /// Whether the deadline is armed. It stays armed after it expired, until
     /// [`disarm`](Self::disarm) or the next [`arm`](Self::arm).
     pub fn is_armed(&self) -> bool {

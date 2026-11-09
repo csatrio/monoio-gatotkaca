@@ -1,27 +1,54 @@
-use std::{fmt, rc::Rc};
+use std::{fmt, sync::Arc};
 
-use crate::time::driver::ClockTime;
+use super::wheel::Wheel;
+use crate::{driver::ring::RingId, utils::spin_lock::SpinGuard};
 
 /// Handle to time driver instance: one reference to its shared state.
 #[derive(Clone)]
 pub(crate) struct Handle {
-    inner: Rc<super::Inner>,
+    inner: Arc<super::Inner>,
 }
 
 impl Handle {
     /// Creates a new timer `Handle` from a shared `Inner` timer state.
-    pub(super) fn new(inner: Rc<super::Inner>) -> Self {
+    pub(super) fn new(inner: Arc<super::Inner>) -> Self {
         Handle { inner }
-    }
-
-    /// Returns the time source associated with this handle
-    pub(super) fn time_source(&self) -> &ClockTime {
-        &self.inner.time_source
     }
 
     /// Access the driver's inner structure
     pub(super) fn get(&self) -> &super::Inner {
         &self.inner
+    }
+
+    /// The ring whose thread runs this wheel.
+    #[inline]
+    pub(super) fn ring(&self) -> RingId {
+        self.inner.ring
+    }
+
+    /// Locks the wheel.
+    #[inline]
+    pub(super) fn lock(&self) -> SpinGuard<'_, Wheel> {
+        self.inner.wheel.lock()
+    }
+
+    /// Panics if the runtime of this wheel is gone: a timer that stays on it would never fire.
+    /// For timers used on a thread that runs no timer-enabled runtime (in place).
+    #[track_caller]
+    pub(super) fn assert_running(&self) {
+        if self.inner.gone.load(std::sync::atomic::Ordering::Relaxed) {
+            panic!(
+                "the runtime of this timer is gone, and this thread runs no timer-enabled \
+                 runtime to move it to"
+            );
+        }
+    }
+
+    /// Wakes the runtime that runs this wheel, so it computes its park timeout again: another
+    /// thread registered a timer earlier than any it had.
+    pub(super) fn wake_ring(&self) {
+        #[cfg(feature = "sync")]
+        crate::runtime::wake_remote(self.ring(), std::task::Waker::noop().clone());
     }
 }
 
@@ -48,6 +75,11 @@ impl Handle {
                 "unable to get time handle, maybe you have not enable_timer on creating runtime?",
             )
         })
+    }
+
+    /// The current runtime's timer, if there is a runtime and it has one.
+    pub(crate) fn try_current() -> Option<Self> {
+        crate::runtime::CURRENT.try_with(|c| c.and_then(|c| c.time_handle.clone()))
     }
 }
 

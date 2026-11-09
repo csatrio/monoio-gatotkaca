@@ -23,7 +23,8 @@ use super::EntryList;
 /// See `Timer` documentation for some implementation notes.
 #[derive(Debug)]
 pub(crate) struct Wheel {
-    /// The number of milliseconds elapsed since the wheel started.
+    /// The tick (milliseconds since the process-wide epoch) up to which the wheel has been
+    /// processed.
     elapsed: u64,
 
     /// Timer wheel.
@@ -50,6 +51,11 @@ thread_local! {
     pub(crate) static OPS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
 
+// SAFETY: the wheel holds pointers to timer entries that may live on other threads. It is only
+// used behind its lock (`time::driver::Inner::wheel`), and every access through those pointers
+// follows the rules in `entry.rs` ("Threads").
+unsafe impl Send for Wheel {}
+
 /// Number of levels. Each level has 64 slots. By using 6 levels with 64 slots
 /// each, the timer is able to track time up to 2 years into the future with a
 /// precision of 1 millisecond.
@@ -59,8 +65,8 @@ const NUM_LEVELS: usize = 6;
 pub(super) const MAX_DURATION: u64 = (1 << (6 * NUM_LEVELS)) - 1;
 
 impl Wheel {
-    /// Create a new timing wheel
-    pub(crate) fn new() -> Wheel {
+    /// Create a new timing wheel whose time starts at the tick `elapsed`.
+    pub(crate) fn new(elapsed: u64) -> Wheel {
         let levels = Box::new([
             Level::new(0),
             Level::new(1),
@@ -71,7 +77,7 @@ impl Wheel {
         ]);
 
         Wheel {
-            elapsed: 0,
+            elapsed,
             levels,
             pending: EntryList::new(),
         }

@@ -5,12 +5,40 @@
 //! # Ground rules
 //!
 //! A timer is a [`TimerShared`] that lives inside its owner's [`TimerEntry`] (which is inside a
-//! `Sleep`). While it is registered, the driver's wheel links it into one of its lists through a
-//! raw pointer, so the entry must stay pinned and must unlink itself before it goes away.
+//! `Sleep` or a `Deadline`). While it is registered, a wheel links it into one of its lists
+//! through a raw pointer, so the entry must stay pinned and must be unlinked before it goes
+//! away.
 //!
-//! The runtime is single-threaded: the owner and the driver never run at the same time, and the
-//! whole state is plain `Cell`s. (The code came from tokio, where both sides were separated by a
-//! lock and by cache-line padding; neither exists here.)
+//! # Threads
+//!
+//! Every timer-enabled runtime has its own wheel, run by the runtime's thread, behind a lock.
+//! With the `sync` feature a timer may move to another thread (tokio's `Sleep` is `Send`); the
+//! rules that keep that sound, and the single-thread case free of atomic read-modify-writes
+//! except for the lock itself:
+//!
+//! - The wheel's lists, and the `pointers` and `cached_when` of the entries in them, change
+//!   only under the wheel's lock. The wheel fires entries under it (state and waker taken) and
+//!   wakes them after releasing it. No waker is woken or dropped under the lock (either may run
+//!   any code, timers included); the only foreign call there is a waker clone, when the owner
+//!   polls in place.
+//! - The owner (`Pin<&mut TimerEntry>`) reads and writes the state and the waker without the
+//!   lock while the entry's wheel is the current runtime's ("local"): that wheel runs on this
+//!   thread, so it never runs at the same time. Inserting and removing still lock, since other
+//!   threads may unlink their own entries from this wheel at any moment.
+//! - On another thread, the owner first moves the entry to the current runtime's wheel
+//!   ([`TimerEntry::localize`]: unlink from the old wheel under its lock, register on the new
+//!   one), so a `Sleep` polled on runtime B (with the timer enabled) is fired by B, also after A
+//!   is gone. On a thread without a timer-enabled runtime the owner works on the old wheel in
+//!   place, under its lock, and wakes that runtime when it moved the wheel's next deadline
+//!   earlier; the timer then fires when that runtime runs (as with tokio's current-thread
+//!   runtime outside `block_on`), and polling or resetting it there panics once that runtime is
+//!   gone (as tokio's timers do after a shutdown) instead of waiting forever. `disarm` always
+//!   works in place (nothing to move for a timer that will not fire).
+//! - Dropped on another thread, the entry is unlinked under its wheel's lock.
+//! - `&TimerEntry` methods only load the state, an atomic.
+//!
+//! Ticks are milliseconds since one process-wide epoch, so every wheel reads them the same and
+//! an entry keeps its expiration when it moves.
 //!
 //! # State field
 //!
@@ -38,16 +66,17 @@
 //! waking anybody (its state becomes `STATE_INIT`, "not registered, not fired").
 
 use std::{
-    cell::{Cell, UnsafeCell},
+    cell::UnsafeCell,
     fmt,
     marker::PhantomPinned,
     pin::Pin,
     ptr::NonNull,
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
     task::{Context, Poll, Waker},
 };
 
-use super::Handle;
-use crate::{time::Instant, utils::linked_list};
+use super::{coarse, wheel::Wheel, Handle};
+use crate::{driver::ring, time::Instant, utils::linked_list};
 
 /// Not in the wheel, and fired: a `Sleep` that completed, a `Deadline` that expired while armed.
 const STATE_DEREGISTERED: u64 = u64::MAX;
@@ -71,15 +100,25 @@ pub(super) const MAX_TICK: u64 = STATE_NEVER - 1;
 /// before polling.
 #[derive(Debug)]
 pub(crate) struct TimerEntry {
-    /// The driver. The reference keeps the wheel alive for as long as this entry may be linked
-    /// into it, also when the entry outlives the runtime.
+    /// The wheel the entry is registered with (or was last, or was made for). The reference
+    /// keeps the wheel alive for as long as the entry may be linked into it, also when the
+    /// entry outlives the runtime.
     driver: Handle,
-    /// The state the driver sees. It is part of an intrusive linked list, so the driver holds
+    /// The state the wheel sees. It is part of an intrusive linked list, so the wheel holds
     /// pointers to it while this entry is registered.
     inner: UnsafeCell<TimerShared>,
     /// Ensure the type is !Unpin
     _m: PhantomPinned,
 }
+
+// SAFETY: see "Threads" in the module docs. Another thread reaches the shared state either as
+// the owner (`Pin<&mut Self>`, which moves the entry to its own wheel or holds the wheel's
+// lock) or through `&self`, which only loads atomics. Without `sync` timers stay on their
+// thread (wakers may not cross threads there).
+#[cfg(feature = "sync")]
+unsafe impl Send for TimerEntry {}
+#[cfg(feature = "sync")]
+unsafe impl Sync for TimerEntry {}
 
 /// An TimerHandle is the (non-enforced) "unique" pointer from the driver to the
 /// timer entry. Generally, at most one TimerHandle exists for a timer at a time
@@ -98,25 +137,28 @@ pub(crate) struct TimerHandle {
 
 pub(super) type EntryList = crate::utils::linked_list::LinkedList<TimerShared, TimerShared>;
 
-/// The state of a timer, shared between its owner (`TimerEntry`) and the driver.
+/// The state of a timer, shared between its owner (`TimerEntry`) and the wheel.
 ///
 /// 48 bytes, alignment 8: everything `poll`, `fire` and the wheel touch is within one cache
-/// line's worth of memory.
+/// line's worth of memory. The atomics are only ever loaded and stored (no read-modify-write):
+/// who may write when is decided by the rules in the module docs, the atomics only make the
+/// `&self` reads from other threads well defined.
 pub(crate) struct TimerShared {
     /// The true expiration tick, or one of the `STATE_*` flags. Written by the owner (register,
-    /// lazy reset) and by the driver (pending, fired).
-    state: Cell<u64>,
+    /// lazy reset) and by the wheel (pending, fired).
+    state: AtomicU64,
 
     /// The tick of the wheel slot this entry is linked into (`u64::MAX`: the pending list). Valid
-    /// only while registered; owned by the driver.
-    cached_when: Cell<u64>,
+    /// only while registered; owned by the wheel. Before the first registration of a coarse
+    /// timer it carries the tick to register at (0: none).
+    cached_when: AtomicU64,
 
     /// A link within the doubly-linked list of timers on a particular level and
-    /// slot. Valid only while registered.
+    /// slot. Valid only while registered. Only touched under the wheel's lock.
     pointers: UnsafeCell<linked_list::Pointers<TimerShared>>,
 
     /// The waker of the task that last got `Pending` from this timer.
-    waker: Cell<Option<Waker>>,
+    waker: UnsafeCell<Option<Waker>>,
 
     _p: PhantomPinned,
 }
@@ -124,8 +166,8 @@ pub(crate) struct TimerShared {
 impl fmt::Debug for TimerShared {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TimerShared")
-            .field("state", &self.state.get())
-            .field("cached_when", &self.cached_when.get())
+            .field("state", &self.state())
+            .field("cached_when", &self.cached_when())
             .finish()
     }
 }
@@ -133,34 +175,51 @@ impl fmt::Debug for TimerShared {
 impl TimerShared {
     fn new(state: u64) -> Self {
         Self {
-            state: Cell::new(state),
-            cached_when: Cell::new(0),
+            state: AtomicU64::new(state),
+            cached_when: AtomicU64::new(0),
             pointers: UnsafeCell::new(linked_list::Pointers::new()),
-            waker: Cell::new(None),
+            waker: UnsafeCell::new(None),
             _p: PhantomPinned,
         }
     }
 
+    #[inline]
+    fn state(&self) -> u64 {
+        self.state.load(Relaxed)
+    }
+
+    #[inline]
+    fn set_state(&self, state: u64) {
+        self.state.store(state, Relaxed);
+    }
+
     /// Gets the cached time-of-expiration value
+    #[inline]
     pub(super) fn cached_when(&self) -> u64 {
-        self.cached_when.get()
+        self.cached_when.load(Relaxed)
+    }
+
+    #[inline]
+    fn set_cached_when(&self, tick: u64) {
+        self.cached_when.store(tick, Relaxed);
     }
 
     /// Gets the true time-of-expiration value, and copies it into the cached
     /// time-of-expiration value.
     ///
-    /// SAFETY: Must be called when this entry is not in any timer wheel lists.
+    /// SAFETY: Must be called when this entry is not in any timer wheel lists, with the wheel
+    /// locked.
     pub(super) unsafe fn sync_when(&self) -> u64 {
         let true_when = self.true_when();
 
-        self.cached_when.set(true_when);
+        self.set_cached_when(true_when);
 
         true_when
     }
 
     /// Returns the true time-of-expiration value. Only for an entry whose state is a tick.
     pub(super) fn true_when(&self) -> u64 {
-        let state = self.state.get();
+        let state = self.state();
         debug_assert!(state < STATE_MIN_VALUE, "timer is not scheduled");
         state
     }
@@ -168,11 +227,11 @@ impl TimerShared {
     /// Sets the true time-of-expiration value, even if it is less than the
     /// current expiration or the timer is deregistered.
     ///
-    /// SAFETY: Must only be called with the entry not in the timer wheel.
+    /// SAFETY: Must only be called with the entry not in the timer wheel, with the wheel locked.
     pub(super) unsafe fn set_expiration(&self, t: u64) {
         debug_assert!(t < STATE_MIN_VALUE);
-        self.state.set(t);
-        self.cached_when.set(t);
+        self.set_state(t);
+        self.set_cached_when(t);
     }
 
     /// Moves the true time-of-expiration to `t` if the entry can stay in its wheel slot: it is
@@ -180,37 +239,40 @@ impl TimerShared {
     ///
     /// Returns `false` without changing anything otherwise (not registered, on the pending list,
     /// or `t` is earlier than the slot). The entry must be re-registered then.
+    ///
+    /// Owner only: local, or with the wheel locked.
     #[inline]
     fn move_expiration(&self, t: u64) -> bool {
         debug_assert!(t <= MAX_TICK);
-        if self.state.get() >= STATE_MIN_VALUE || t < self.cached_when.get() {
+        if self.state() >= STATE_MIN_VALUE || t < self.cached_when() {
             return false;
         }
-        self.state.set(t);
+        self.set_state(t);
         true
     }
 
     /// Disarms the entry: it will not fire, and nobody is woken, until its expiration is set
-    /// again.
+    /// again. Owner only: local, or with the wheel locked.
     #[inline]
     fn disarm(&self) {
-        let state = self.state.get();
+        let state = self.state();
         if state < STATE_MIN_VALUE {
             // In a wheel slot. It stays there (`STATE_NEVER` is later than the slot's tick).
-            self.state.set(STATE_NEVER);
+            self.set_state(STATE_NEVER);
         } else if state == STATE_DEREGISTERED {
             // Expired: forget that.
-            self.state.set(STATE_INIT);
+            self.set_state(STATE_INIT);
         } else if state == STATE_PENDING_FIRE {
-            // Only from a waker that runs inside the driver's pass.
-            self.state.set(STATE_PENDING_SILENT);
+            // From a waker that runs inside the driver's pass, or from the owner on another
+            // thread while the wheel's pass is between two batches.
+            self.set_state(STATE_PENDING_SILENT);
         }
     }
 
     /// Whether a fire would be reported: the entry is scheduled (or about to fire) and not
     /// disarmed, or it already fired.
     fn is_armed(&self) -> bool {
-        let state = self.state.get();
+        let state = self.state();
         state < STATE_NEVER || state == STATE_PENDING_FIRE || state == STATE_DEREGISTERED
     }
 
@@ -223,43 +285,49 @@ impl TimerShared {
 
     /// Whether the entry is linked into the wheel (a slot or the pending list).
     pub(super) fn is_registered(&self) -> bool {
-        self.state.get() <= STATE_PENDING_FIRE
+        self.state() <= STATE_PENDING_FIRE
     }
 
     /// `Ready` once the timer fired. Otherwise remembers the waker for `fire`, unless the entry
-    /// is disarmed: nothing will fire then.
+    /// is disarmed: nothing will fire then. Returns the waker it replaced, to be dropped by the
+    /// caller after it released the wheel's lock (dropping a waker may run any code).
+    ///
+    /// Owner only: local, or with the wheel locked.
     #[inline]
-    fn poll(&self, waker: &Waker) -> Poll<()> {
-        let state = self.state.get();
+    fn poll(&self, waker: &Waker) -> (Poll<()>, Option<Waker>) {
+        let state = self.state();
         if state == STATE_DEREGISTERED {
-            return Poll::Ready(());
+            return (Poll::Ready(()), None);
         }
         if state < STATE_NEVER || state == STATE_PENDING_FIRE {
-            self.register_waker(waker);
+            return (Poll::Pending, self.register_waker(waker));
         }
-        Poll::Pending
+        (Poll::Pending, None)
     }
 
-    /// Stores `waker` unless the stored one already wakes the same task.
+    /// Stores `waker` unless the stored one already wakes the same task. Returns the replaced
+    /// one.
     #[inline]
-    fn register_waker(&self, waker: &Waker) {
-        // SAFETY: the reference to the cell's content ends before anything else touches the cell,
+    fn register_waker(&self, waker: &Waker) -> Option<Waker> {
+        // SAFETY: the owner's access (see `poll`); the reference ends before the cell is written,
         // and `same_waker` only compares pointers (it calls nothing).
-        match unsafe { (*self.waker.as_ptr()).as_ref() } {
+        match unsafe { (*self.waker.get()).as_ref() } {
             // A timer made for one request: its first `Pending`.
-            None => self.waker.set(Some(waker.clone())),
-            Some(old) if same_waker(old, waker) => {}
+            None => {
+                unsafe { *self.waker.get() = Some(waker.clone()) };
+                None
+            }
+            Some(old) if same_waker(old, waker) => None,
             Some(_) => self.replace_waker(waker),
         }
     }
 
     /// Another task polls the timer now.
     #[cold]
-    fn replace_waker(&self, waker: &Waker) {
-        // The clone and the drop of the old waker are calls into the waker's vtable; neither
-        // happens while the cell is borrowed.
-        let old = self.waker.replace(Some(waker.clone()));
-        drop(old);
+    fn replace_waker(&self, waker: &Waker) -> Option<Waker> {
+        // The clone is a call into the waker's vtable; it happens before the cell is touched.
+        let new = waker.clone();
+        unsafe { (*self.waker.get()).replace(new) }
     }
 
     /// Marks this timer as being moved to the pending list, if its scheduled
@@ -267,21 +335,23 @@ impl TimerShared {
     ///
     /// If the timer is scheduled for a time after `not_after`, returns an Err
     /// containing the current scheduled time.
+    ///
+    /// The wheel only, under its lock.
     fn mark_pending(&self, not_after: u64) -> Result<(), u64> {
-        let cur_state = self.state.get();
+        let cur_state = self.state();
 
         debug_assert!(cur_state < STATE_MIN_VALUE);
 
         if cur_state > not_after {
             if cur_state == STATE_NEVER {
                 // Disarmed and not armed again in time: it leaves the wheel.
-                self.state.set(STATE_PENDING_SILENT);
+                self.set_state(STATE_PENDING_SILENT);
                 return Ok(());
             }
             return Err(cur_state);
         }
 
-        self.state.set(STATE_PENDING_FIRE);
+        self.set_state(STATE_PENDING_FIRE);
         Ok(())
     }
 
@@ -289,21 +359,55 @@ impl TimerShared {
     /// was disarmed, silently deregistered (`STATE_INIT`). Does nothing if it is not registered.
     ///
     /// Returns the waker and whether to wake it. Either way the caller lets go of it only after
-    /// it is done with the entry and with the wheel: waking, and also dropping the last waker of
-    /// a task, may run code that uses timers or frees this entry.
+    /// it released the wheel: waking, and also dropping the last waker of a task, may run code
+    /// that uses timers or frees this entry.
+    ///
+    /// The wheel only, under its lock, after the entry left its lists.
     fn fire(&self) -> (Option<Waker>, bool) {
-        let state = self.state.get();
+        let state = self.state();
         if state >= STATE_INIT {
             return (None, false);
         }
+        // SAFETY: under the wheel's lock; the owner touches the waker only when local (this
+        // thread, not now) or under the same lock.
+        let waker = unsafe { (*self.waker.get()).take() };
         if state == STATE_PENDING_SILENT {
-            self.state.set(STATE_INIT);
-            return (self.waker.take(), false);
+            self.set_state(STATE_INIT);
+            return (waker, false);
         }
 
-        self.state.set(STATE_DEREGISTERED);
+        self.set_state(STATE_DEREGISTERED);
 
-        (self.waker.take(), true)
+        (waker, true)
+    }
+
+    /// Takes the entry off the wheel `wheel` (locked by the caller) for a move to another one.
+    /// Returns the tick to register it at there, if it was scheduled; a fire that was already
+    /// due counts as fired, a disarmed entry ends up not registered.
+    ///
+    /// SAFETY: `wheel` must be the wheel the entry is registered with, if it is.
+    unsafe fn detach(&self, wheel: &mut Wheel) -> Option<u64> {
+        let state = self.state();
+        if state > STATE_PENDING_FIRE {
+            // Not registered (`STATE_INIT`, `STATE_DEREGISTERED`).
+            return None;
+        }
+        unsafe { wheel.remove(NonNull::from(self)) };
+        match state {
+            STATE_PENDING_FIRE => {
+                self.set_state(STATE_DEREGISTERED);
+                None
+            }
+            STATE_NEVER | STATE_PENDING_SILENT => {
+                self.set_state(STATE_INIT);
+                None
+            }
+            tick => {
+                // Registered again right away by the caller (it is not linked anywhere now).
+                self.set_state(STATE_INIT);
+                Some(tick)
+            }
+        }
     }
 }
 
@@ -356,26 +460,69 @@ impl TimerEntry {
         unsafe { &*self.inner.get() }
     }
 
+    /// Whether the entry's wheel is the current runtime's: it runs on this thread, so the
+    /// owner may use the state without its lock.
+    #[inline]
+    fn is_local(&self) -> bool {
+        self.driver.ring() == ring::current_ring()
+    }
+
+    /// Prepares an owner operation: `true` when the entry is local (moved to the current
+    /// runtime's wheel first if it was on another one), `false` when this thread runs no timer:
+    /// the operation then holds the lock of the entry's wheel.
+    #[inline]
+    fn localize(self: Pin<&mut Self>) -> bool {
+        self.is_local() || self.relocate()
+    }
+
+    /// Moves the entry to the current runtime's wheel. `false` if there is none.
+    #[cold]
+    fn relocate(self: Pin<&mut Self>) -> bool {
+        let Some(current) = Handle::try_current() else {
+            return false;
+        };
+        // SAFETY: nothing is moved out; the entry stays where it is pinned.
+        let this = unsafe { self.get_unchecked_mut() };
+        let tick = {
+            let mut wheel = this.driver.lock();
+            // SAFETY: the entry is registered with `this.driver`, if at all.
+            unsafe { this.inner().detach(&mut wheel) }
+        };
+        this.driver = current;
+        if let Some(tick) = tick {
+            // SAFETY: not registered anywhere, and `this` is the exclusive owner.
+            let (waker, _) = unsafe {
+                this.driver
+                    .reregister(None, tick, NonNull::from(this.inner()))
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+        true
+    }
+
     /// Whether the timer fired (and was not reset since).
     pub(crate) fn is_elapsed(&self) -> bool {
-        self.inner().state.get() == STATE_DEREGISTERED
+        self.inner().state() == STATE_DEREGISTERED
     }
 
     /// An entry that is not registered yet and knows its expiration already: the tick
     /// `ticks_from_recent` after the coarse clock. The first `poll_elapsed` registers it there.
+    /// `driver` must be the current runtime's.
     pub(crate) fn new_coarse(driver: Handle, ticks_from_recent: u64) -> Self {
-        let tick = driver.recent_tick().saturating_add(ticks_from_recent);
+        let tick = coarse::recent_tick().saturating_add(ticks_from_recent);
         let this = Self::new(driver);
         // Not registered, so `cached_when` is free to carry the tick (never 0: `recent_tick` is
         // at least 1).
-        this.inner().cached_when.set(tick.min(MAX_TICK));
+        this.inner().set_cached_when(tick.min(MAX_TICK));
         this
     }
 
     /// Moves the timer to `new_time`, registering it if it is not in the wheel.
     pub(crate) fn reset(self: Pin<&mut Self>, new_time: Instant) {
-        let tick = self.driver.time_source().deadline_to_tick(new_time);
-        self.set_tick(tick.min(MAX_TICK));
+        let tick = super::deadline_to_tick(new_time);
+        self.set_tick(|_| tick.min(MAX_TICK));
     }
 
     /// Moves the timer to the tick `ticks_from_recent` after the coarse clock
@@ -383,27 +530,75 @@ impl TimerEntry {
     /// `recent() + ticks`, at most one tick later (both parts are rounded up).
     #[inline]
     pub(crate) fn reset_coarse(self: Pin<&mut Self>, ticks_from_recent: u64) {
-        let tick = self.driver.recent_tick().saturating_add(ticks_from_recent);
-        self.set_tick(tick.min(MAX_TICK));
+        self.set_tick(|local| {
+            // The coarse clock is kept by the timer-enabled runtime of this thread; without
+            // one (`!local`) it is the clock itself.
+            let now = if local {
+                coarse::recent_tick()
+            } else {
+                super::deadline_to_tick(Instant::now()).max(1)
+            };
+            now.saturating_add(ticks_from_recent).min(MAX_TICK)
+        });
     }
 
-    /// Moves the timer to `tick`: one store if the entry can stay in its wheel slot, else it is
-    /// (re)registered.
+    /// Moves the timer to `tick(local)`: one store if the entry can stay in its wheel slot, else
+    /// it is (re)registered.
     #[inline]
-    fn set_tick(self: Pin<&mut Self>, tick: u64) {
-        if self.inner().move_expiration(tick) {
-            return;
-        }
-
-        unsafe {
-            self.driver.reregister(tick, NonNull::from(self.inner()));
+    fn set_tick(mut self: Pin<&mut Self>, tick: impl FnOnce(bool) -> u64) {
+        let local = self.as_mut().localize();
+        let tick = tick(local);
+        if local {
+            if self.inner().move_expiration(tick) {
+                return;
+            }
+            // SAFETY: the exclusive owner; the entry is registered with `self.driver` if at all.
+            let (waker, _) = unsafe {
+                self.driver
+                    .reregister(None, tick, NonNull::from(self.inner()))
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        } else {
+            self.set_tick_in_place(tick);
         }
     }
 
-    /// See [`TimerShared::disarm`].
+    /// `set_tick` on a thread without a timer: on the entry's wheel, under its lock.
+    #[cold]
+    #[track_caller]
+    fn set_tick_in_place(&self, tick: u64) {
+        self.driver.assert_running();
+        let (waker, earlier) = {
+            let mut wheel = self.driver.lock();
+            if self.inner().move_expiration(tick) {
+                return;
+            }
+            // SAFETY: as in `set_tick`, with the wheel locked.
+            unsafe {
+                self.driver
+                    .reregister(Some(&mut wheel), tick, NonNull::from(self.inner()))
+            }
+        };
+        if earlier {
+            self.driver.wake_ring();
+        }
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    /// See [`TimerShared::disarm`]. In place on any thread: a disarmed timer has nothing to
+    /// move.
     #[inline]
     pub(crate) fn disarm(self: Pin<&mut Self>) {
-        self.inner().disarm();
+        if self.is_local() {
+            self.inner().disarm();
+        } else {
+            let _wheel = self.driver.lock();
+            self.inner().disarm();
+        }
     }
 
     /// See [`TimerShared::is_armed`].
@@ -419,27 +614,88 @@ impl TimerEntry {
         cx: &mut Context<'_>,
         deadline: Instant,
     ) -> Poll<()> {
-        if self.inner().state.get() == STATE_INIT {
-            match self.inner().cached_when.get() {
-                0 => self.as_mut().reset(deadline),
-                tick => self.as_mut().set_tick(tick),
+        if !self.as_mut().localize() {
+            return self.poll_in_place(cx, Some(deadline));
+        }
+        if self.inner().state() == STATE_INIT {
+            let tick = match self.inner().cached_when() {
+                0 => super::deadline_to_tick(deadline).min(MAX_TICK),
+                tick => tick,
+            };
+            // SAFETY: the exclusive owner, local; not registered.
+            let (waker, _) = unsafe {
+                self.driver
+                    .reregister(None, tick, NonNull::from(self.inner()))
+            };
+            if let Some(waker) = waker {
+                waker.wake();
             }
         }
-
-        self.inner().poll(cx.waker())
+        self.inner().poll(cx.waker()).0
     }
 
     /// `Ready` once the timer fired while armed. Never registers the entry: that is `reset`'s
     /// and `reset_coarse`'s job (a `Deadline` is armed explicitly).
     #[inline]
-    pub(crate) fn poll_fired(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        self.inner().poll(cx.waker())
+    pub(crate) fn poll_fired(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if !self.as_mut().localize() {
+            return self.poll_in_place(cx, None);
+        }
+        self.inner().poll(cx.waker()).0
+    }
+
+    /// `poll_elapsed` / `poll_fired` on a thread without a timer: on the entry's wheel, under
+    /// its lock. `register`: the deadline to register an unregistered entry at.
+    #[cold]
+    #[track_caller]
+    fn poll_in_place(&self, cx: &mut Context<'_>, register: Option<Instant>) -> Poll<()> {
+        let state = self.inner().state();
+        let waits = state < STATE_NEVER
+            || state == STATE_PENDING_FIRE
+            || (state == STATE_INIT && register.is_some());
+        if waits {
+            // It would wait for a fire that nothing will make.
+            self.driver.assert_running();
+        }
+        let mut fired = None;
+        let mut earlier = false;
+        let (res, old) = {
+            let mut wheel = self.driver.lock();
+            if let Some(deadline) = register {
+                if self.inner().state() == STATE_INIT {
+                    let tick = match self.inner().cached_when() {
+                        0 => super::deadline_to_tick(deadline).min(MAX_TICK),
+                        tick => tick,
+                    };
+                    // SAFETY: the exclusive owner, with the wheel locked; not registered.
+                    (fired, earlier) = unsafe {
+                        self.driver
+                            .reregister(Some(&mut wheel), tick, NonNull::from(self.inner()))
+                    };
+                }
+            }
+            self.inner().poll(cx.waker())
+        };
+        drop(old);
+        if earlier {
+            self.driver.wake_ring();
+        }
+        if let Some(waker) = fired {
+            waker.wake();
+        }
+        res
     }
 
     /// The tick of the wheel slot the entry sits in (valid while registered).
     #[cfg(test)]
     pub(crate) fn slot_tick(&self) -> u64 {
         self.inner().cached_when()
+    }
+
+    /// The ring of the wheel the entry is registered with (or was last).
+    #[cfg(all(test, feature = "sync"))]
+    pub(crate) fn wheel_ring(&self) -> ring::RingId {
+        self.driver.ring()
     }
 }
 
@@ -473,11 +729,11 @@ impl TimerHandle {
         match shared.mark_pending(not_after) {
             Ok(()) => {
                 // mark this as being on the pending queue in cached_when
-                shared.cached_when.set(u64::MAX);
+                shared.set_cached_when(u64::MAX);
                 Ok(())
             }
             Err(tick) => {
-                shared.cached_when.set(tick);
+                shared.set_cached_when(tick);
                 Err(tick)
             }
         }
@@ -502,9 +758,19 @@ impl Drop for TimerEntry {
     fn drop(&mut self) {
         // The memory is about to be reused, so the wheel must not keep a pointer to it. A timer
         // that fired or was never registered is in no list, and its waker (if any) goes with the
-        // field.
-        if self.inner().is_registered() {
-            unsafe { self.driver.remove(NonNull::from(self.inner())) };
+        // field, after the wheel's lock is released.
+        let entry = NonNull::from(self.inner());
+        if self.is_local() {
+            // The state is stable here (the wheel runs on this thread).
+            if self.inner().is_registered() {
+                unsafe { self.driver.remove(entry) };
+            }
+        } else {
+            // The wheel may be firing the entry right now: decide under its lock.
+            let mut wheel = self.driver.lock();
+            if self.inner().is_registered() {
+                unsafe { wheel.remove(entry) };
+            }
         }
     }
 }

@@ -37,6 +37,7 @@ use std::{
 };
 
 use super::{
+    ring::RingId,
     uring::{IoUringDriver, UringInner},
     Inner, CURRENT,
 };
@@ -94,6 +95,8 @@ pub(crate) struct FileTable {
     // The ring: identity, and whether it still exists. Weak, so the table never keeps the
     // driver alive (the registry and the streams hold the table).
     driver: Weak<UnsafeCell<UringInner>>,
+    // The ring's id: what a `FixedSlot` (held by `Send` types) names its table by.
+    ring: RingId,
     ring_fd: RawFd,
     // Runtime slots are `0..user`, kernel-allocated ones `user..user + kernel`.
     user: u32,
@@ -111,7 +114,7 @@ thread_local! {
 impl FileTable {
     /// Register a sparse table of `user + kernel` slots on `driver`'s ring. Called by the
     /// builder right after the ring is built, before anything else uses it.
-    pub(crate) fn register(driver: &Inner, user: u32, kernel: u32) -> io::Result<()> {
+    pub(crate) fn register(driver: &Inner, ring: RingId, user: u32, kernel: u32) -> io::Result<()> {
         let total = user
             .checked_add(kernel)
             .filter(|t| *t > 0 && *t <= MAX_TABLE_SLOTS)
@@ -167,6 +170,7 @@ impl FileTable {
         }
         let table = Rc::new(FileTable {
             driver: Rc::downgrade(&driver.0),
+            ring,
             ring_fd,
             user,
             kernel,
@@ -199,6 +203,26 @@ impl FileTable {
                     .cloned()
             })
         })
+    }
+
+    /// The table of ring `ring`, if that ring is alive on this thread (a table is only ever
+    /// used on its ring's thread).
+    pub(crate) fn of_ring(ring: RingId) -> Option<Rc<FileTable>> {
+        TABLES
+            .try_with(|tables| {
+                tables
+                    .borrow()
+                    .iter()
+                    .find(|t| t.ring == ring && t.alive())
+                    .cloned()
+            })
+            .ok()
+            .flatten()
+    }
+
+    /// The id of the table's ring.
+    pub(crate) fn ring(&self) -> RingId {
+        self.ring
     }
 
     /// The table of the current ring, or the error to return when there is none.
@@ -322,11 +346,37 @@ impl fmt::Debug for FileTable {
     }
 }
 
-/// A fixed slot owned by a `SharedFd`.
+/// A fixed slot owned by a `SharedFd`: the slot and the ring whose table it is in. Plain data
+/// (`Send`): the table itself is reached on the ring's thread ([`FileTable::of_ring`]).
 #[derive(Debug)]
 pub(crate) struct FixedSlot {
-    pub(crate) table: Rc<FileTable>,
+    pub(crate) ring: RingId,
     pub(crate) slot: u32,
+}
+
+impl FixedSlot {
+    pub(crate) fn new(table: &FileTable, slot: u32) -> Self {
+        Self {
+            ring: table.ring,
+            slot,
+        }
+    }
+
+    /// Give the slot back to its table (clearing it first if `clear`), on the table's ring:
+    /// at once on its thread, posted from another (see `driver::ring`). Nothing to do if the
+    /// ring is gone.
+    pub(crate) fn release(self, clear: bool) {
+        let FixedSlot { ring, slot } = self;
+        super::ring::run_on(ring, move |_| {
+            if let Some(table) = FileTable::of_ring(ring) {
+                if clear {
+                    table.clear_and_release(slot);
+                } else {
+                    table.release(slot);
+                }
+            }
+        });
+    }
 }
 
 /// Returns a slot to its table when dropped: held by the data of the op that closes or fills
@@ -340,10 +390,11 @@ pub(crate) struct SlotRelease {
 }
 
 impl SlotRelease {
-    /// Release after the slot was closed by the op holding this.
-    pub(crate) fn after_close(fixed: FixedSlot) -> Self {
+    /// Release after the slot was closed by the op holding this (`table` is `fixed`'s).
+    pub(crate) fn after_close(table: Rc<FileTable>, fixed: FixedSlot) -> Self {
+        debug_assert_eq!(table.ring, fixed.ring);
         Self {
-            table: fixed.table,
+            table,
             slot: fixed.slot,
             clear: false,
         }
@@ -365,13 +416,11 @@ impl SlotRelease {
 
     /// The op filled the slot and the caller takes it over.
     pub(crate) fn claim(self) -> FixedSlot {
-        let this = std::mem::ManuallyDrop::new(self);
-        // SAFETY: `this` is never dropped, so the table is moved out exactly once.
-        let table = unsafe { std::ptr::read(&this.table) };
-        FixedSlot {
-            table,
-            slot: this.slot,
-        }
+        let mut this = std::mem::ManuallyDrop::new(self);
+        let fixed = FixedSlot::new(&this.table, this.slot);
+        // SAFETY: `this` is never dropped, so the table handle is dropped exactly once.
+        unsafe { std::ptr::drop_in_place(&mut this.table) };
+        fixed
     }
 
     /// Clear the slot synchronously on drop (the op that should have closed it never ran).
@@ -396,7 +445,7 @@ pub(crate) fn register_fixed_files(
     user: u32,
     kernel: u32,
 ) -> io::Result<()> {
-    FileTable::register(&driver.handle(), user, kernel)
+    FileTable::register(&driver.handle(), driver.ring_id(), user, kernel)
 }
 
 /// The counters of the current ring's fixed file table, or `None` if the ring has none (or

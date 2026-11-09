@@ -74,6 +74,9 @@ impl File {
     }
 
     /// Whether the file is in the fixed file table (registered, or direct-only).
+    ///
+    /// The slot belongs to the runtime (ring) that registered it. On another runtime (the
+    /// value moved threads, `sync` feature) this is `false` and ops use the fd instead.
     pub fn is_fixed(&self) -> bool {
         self.fd.fixed_slot().is_some()
     }
@@ -83,11 +86,17 @@ impl File {
     /// fixed file table and has no fd. [`as_raw_fd`](AsRawFd::as_raw_fd) then returns `-1` and
     /// [`metadata`](Self::metadata) returns `Unsupported`; the positional ops, `fadvise`,
     /// `sync_*`, splice and `read_at_then_send` work.
+    ///
+    /// A direct-only file is bound to the runtime (ring) that opened it: moved to another
+    /// runtime (`sync` feature) its ops fail with `EBADF` there, as it has no fd to fall back on.
     pub fn is_direct(&self) -> bool {
         self.fd.is_direct()
     }
 
     /// The file's slot in the fixed file table, for hand-built SQEs with `types::Fixed`.
+    ///
+    /// The slot belongs to the runtime (ring) that registered it. On another runtime (the
+    /// value moved threads, `sync` feature) this is ``None`` and ops use the fd instead.
     pub fn fixed_slot(&self) -> Option<u32> {
         self.fd.fixed_slot()
     }

@@ -1,18 +1,19 @@
 //! Multishot accept (`IORING_ACCEPT_MULTISHOT`, Linux 5.19+).
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     io,
-    rc::Rc,
+    sync::Mutex,
     task::{Context, Poll},
 };
 
 use io_uring::opcode;
 
-use super::{multishot::MultishotOp, OpAble, OpKind};
+use super::{multishot::DetachedMulti, OpAble, OpKind};
 use crate::driver::{
     fixed_files::{FileTable, FixedSlot},
     raw::Cqe,
+    ring::{self, RingId},
     shared_fd::sqe_fd,
     shared_fd::SharedFd,
 };
@@ -22,9 +23,36 @@ pub(crate) struct AcceptMulti {
     fd: SharedFd,
     /// `SOCK_*` flags for every new socket (`accept4`).
     flags: libc::c_int,
-    /// Direct accept: every socket goes into a slot the kernel allocates in this table
-    /// (`IORING_FILE_INDEX_ALLOC`, within the kernel range of the table).
-    direct: Option<Rc<FileTable>>,
+    /// Direct accept: every socket goes into a slot the kernel allocates in the table of this
+    /// ring (`IORING_FILE_INDEX_ALLOC`, within the kernel range of the table).
+    direct: Option<RingId>,
+}
+
+impl AcceptMulti {
+    /// The same accept, to arm on the current ring: a direct accept takes this ring's table.
+    fn for_current_ring(&self) -> io::Result<Self> {
+        Ok(Self {
+            fd: self.fd.clone(),
+            flags: self.flags,
+            direct: match self.direct {
+                Some(_) => Some(direct_table()?.ring()),
+                None => None,
+            },
+        })
+    }
+}
+
+/// The current ring's table, if it can take kernel-allocated slots.
+fn direct_table() -> io::Result<std::rc::Rc<FileTable>> {
+    let table = FileTable::current_or_err()?;
+    if !table.has_kernel_range() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "multishot direct accept needs kernel-allocated fixed file slots (see \
+             RuntimeBuilder::with_fixed_files_kernel_alloc)",
+        ));
+    }
+    Ok(table)
 }
 
 impl OpAble for AcceptMulti {
@@ -41,10 +69,13 @@ impl OpAble for AcceptMulti {
     fn discard_cqe(&mut self, cqe: Cqe) {
         // An accepted connection nobody takes: close it.
         if cqe.res() >= 0 {
-            match &self.direct {
+            match self.direct {
                 // A slot the kernel allocated: clear it (a register syscall, not the driver).
-                Some(table) => {
-                    let _ = table.update_sync(cqe.res() as u32, -1);
+                // The driver of the table's ring runs this, on its thread.
+                Some(ring) => {
+                    if let Some(table) = FileTable::of_ring(ring) {
+                        let _ = table.update_sync(cqe.res() as u32, -1);
+                    }
                 }
                 // SAFETY: the kernel handed us this new fd, nothing else owns it.
                 None => unsafe {
@@ -61,9 +92,13 @@ impl OpAble for AcceptMulti {
 /// does so when it can't post another CQE, e.g. on a full CQ): the next poll submits a new
 /// multishot accept, so the caller sees one uninterrupted stream. An error ends it (yielded
 /// once, then `None`); so does a cancel.
+///
+/// The op is held detached (`Send`): polled on another ring than the one it was armed on (the
+/// listener moved to another runtime thread), the old accept is released on its ring, which
+/// closes the connections it had queued, and a new one is armed on the polling ring.
 pub(crate) struct AcceptMultiOp {
     // `None` once a re-arm failed to submit.
-    op: Option<MultishotOp<AcceptMulti>>,
+    op: Option<DetachedMulti<AcceptMulti>>,
     // The kernel ended the multishot after a connection: submit it again on the next poll.
     rearm: Cell<bool>,
     // `cancel` was called: never re-arm.
@@ -73,7 +108,7 @@ pub(crate) struct AcceptMultiOp {
 }
 
 impl AcceptMultiOp {
-    fn from_op(op: MultishotOp<AcceptMulti>) -> Self {
+    fn from_op(op: DetachedMulti<AcceptMulti>) -> Self {
         Self {
             op: Some(op),
             rearm: Cell::new(false),
@@ -89,7 +124,7 @@ impl AcceptMultiOp {
             flags,
             direct: None,
         };
-        MultishotOp::submit(data)
+        DetachedMulti::submit(data)
             .map(Self::from_op)
             .map_err(|(e, _)| e)
     }
@@ -99,27 +134,20 @@ impl AcceptMultiOp {
     /// (`RuntimeBuilder::with_fixed_files_kernel_alloc`), else `Unsupported`. `SOCK_CLOEXEC` is
     /// dropped from `flags` (the kernel rejects it for direct descriptors).
     pub(crate) fn new_direct(fd: &SharedFd, flags: libc::c_int) -> io::Result<Self> {
-        let table = FileTable::current_or_err()?;
-        if !table.has_kernel_range() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "multishot direct accept needs kernel-allocated fixed file slots (see \
-                 RuntimeBuilder::with_fixed_files_kernel_alloc)",
-            ));
-        }
+        let table = direct_table()?;
         let data = AcceptMulti {
             fd: fd.clone(),
             flags: flags & !libc::SOCK_CLOEXEC,
-            direct: Some(table),
+            direct: Some(table.ring()),
         };
-        MultishotOp::submit(data)
+        DetachedMulti::submit(data)
             .map(Self::from_op)
             .map_err(|(e, _)| e)
     }
 
     /// The `SOCK_*` flags set on every accepted socket.
     pub(crate) fn flags(&self) -> Option<libc::c_int> {
-        self.op.as_ref().map(|op| op.data().flags)
+        self.op.as_ref().and_then(|op| op.data()).map(|d| d.flags)
     }
 
     /// Next accepted fd, owned by the caller. An error ends the accept loop when the kernel
@@ -132,6 +160,28 @@ impl AcceptMultiOp {
         if let Some(e) = self.pending_err.take() {
             return Poll::Ready(Some(Err(e)));
         }
+        if self
+            .op
+            .as_ref()
+            .is_some_and(|op| op.ring() != ring::current_ring())
+        {
+            // Armed on another ring: release it there (dropped), arm the same accept here.
+            let old = self.op.take().unwrap();
+            self.rearm.set(false);
+            if self.cancelled.get() {
+                return Poll::Ready(None);
+            }
+            let data = match old.data().map(AcceptMulti::for_current_ring) {
+                Some(Ok(data)) => data,
+                Some(Err(e)) => return Poll::Ready(Some(Err(e))),
+                None => return Poll::Ready(None),
+            };
+            drop(old);
+            match DetachedMulti::submit(data) {
+                Ok(op) => self.op = Some(op),
+                Err((e, _)) => return Poll::Ready(Some(Err(e))),
+            }
+        }
         if self.rearm.replace(false) {
             let Some(op) = self.op.take() else {
                 return Poll::Ready(None);
@@ -140,7 +190,7 @@ impl AcceptMultiOp {
             let Ok(data) = op.into_data() else {
                 unreachable!("re-arm before the final CQE")
             };
-            match MultishotOp::submit(data) {
+            match DetachedMulti::submit(data) {
                 Ok(op) => self.op = Some(op),
                 Err((e, _)) => return Poll::Ready(Some(Err(e))),
             }
@@ -148,7 +198,11 @@ impl AcceptMultiOp {
         let Some(op) = self.op.as_mut() else {
             return Poll::Ready(None);
         };
-        let Some(cqe) = ready!(op.poll_next(cx)) else {
+        // The op is on the current ring (moved here above).
+        let Some(next) = op.with_current(|op| op.poll_next(cx)) else {
+            return Poll::Ready(None);
+        };
+        let Some(cqe) = ready!(next) else {
             return Poll::Ready(None);
         };
         Poll::Ready(match cqe.result() {
@@ -156,14 +210,13 @@ impl AcceptMultiOp {
                 if !cqe.more() && !self.cancelled.get() {
                     self.rearm.set(true);
                 }
-                match &op.data().direct {
+                match op.data().and_then(|d| d.direct) {
                     // A direct accept: `res` is the slot the kernel picked, now ours.
-                    Some(table) => {
-                        table.adopt_kernel_slot();
-                        Some(Ok(SharedFd::new_direct(FixedSlot {
-                            table: table.clone(),
-                            slot: res,
-                        })))
+                    Some(ring) => {
+                        if let Some(table) = FileTable::of_ring(ring) {
+                            table.adopt_kernel_slot();
+                        }
+                        Some(Ok(SharedFd::new_direct(FixedSlot { ring, slot: res })))
                     }
                     // `SharedFd::new` takes ownership (it never fails today).
                     None => Some(SharedFd::new(res as _)),
@@ -230,23 +283,34 @@ impl AcceptMultiOp {
 
 /// The multishot accept a listener keeps for `accept_batch`: armed by the first call, kept
 /// between calls (connections the kernel accepts in between are queued, not lost), and
-/// re-created by the next call after it ended (after an error was returned).
+/// re-created by the next call after it ended (after an error was returned). `Send + Sync`
+/// (with `sync`): a listener may move to another runtime thread, see [`AcceptMultiOp`].
 #[derive(Default)]
 pub(crate) struct BatchAcceptor {
-    op: RefCell<Option<AcceptMultiOp>>,
-    busy: Cell<bool>,
+    state: Mutex<BatchState>,
 }
 
-/// Clears `BatchAcceptor::busy` when an `accept` future completes or is dropped.
-struct BusyGuard<'a>(&'a Cell<bool>);
+#[derive(Default)]
+struct BatchState {
+    op: Option<AcceptMultiOp>,
+    // A task is in `accept_batch`: others get `ResourceBusy`.
+    busy: bool,
+}
+
+/// Clears `BatchState::busy` when an `accept` future completes or is dropped.
+struct BusyGuard<'a>(&'a BatchAcceptor);
 
 impl Drop for BusyGuard<'_> {
     fn drop(&mut self) {
-        self.0.set(false);
+        self.0.lock().busy = false;
     }
 }
 
 impl BatchAcceptor {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BatchState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Accept at least one and up to `max` connections on `fd` (see
     /// `AcceptMultiOp::poll_batch`). Never returns `Ok(0)`.
     pub(crate) async fn accept(
@@ -283,18 +347,22 @@ impl BatchAcceptor {
         max: usize,
         mut push: impl FnMut(SharedFd) -> bool,
     ) -> io::Result<usize> {
-        if self.busy.replace(true) {
-            return Err(io::Error::new(
-                io::ErrorKind::ResourceBusy,
-                "another task is in accept_batch on this listener",
-            ));
+        {
+            let mut state = self.lock();
+            if state.busy {
+                return Err(io::Error::new(
+                    io::ErrorKind::ResourceBusy,
+                    "another task is in accept_batch on this listener",
+                ));
+            }
+            state.busy = true;
         }
-        let _guard = BusyGuard(&self.busy);
+        let _guard = BusyGuard(self);
         let mut fresh = false;
         loop {
             {
-                let mut op = self.op.borrow_mut();
-                match &*op {
+                let mut state = self.lock();
+                match &state.op {
                     Some(armed) if !armed.is_finished() => {
                         if armed.flags() != Some(flags) {
                             return Err(io::Error::new(
@@ -304,7 +372,7 @@ impl BatchAcceptor {
                         }
                     }
                     _ => {
-                        *op = Some(if direct {
+                        state.op = Some(if direct {
                             AcceptMultiOp::new_direct(fd, flags)?
                         } else {
                             AcceptMultiOp::new(fd, flags)?
@@ -313,9 +381,9 @@ impl BatchAcceptor {
                     }
                 }
             }
-            // The borrow is only held within a poll: `busy` keeps other tasks out, and dropping
+            // The lock is only held within a poll: `busy` keeps other tasks out, and dropping
             // this future leaves the accept armed with its queued connections.
-            let res = std::future::poll_fn(|cx| match self.op.borrow_mut().as_mut() {
+            let res = std::future::poll_fn(|cx| match self.lock().op.as_mut() {
                 Some(op) => op.poll_batch(cx, max, &mut push),
                 None => Poll::Ready(Ok(0)),
             })
@@ -323,15 +391,15 @@ impl BatchAcceptor {
             match res {
                 // A new accept that ends without a connection or an error: don't spin.
                 Ok(0) if fresh => {
-                    *self.op.borrow_mut() = None;
+                    self.lock().op = None;
                     return Err(io::Error::other("multishot accept ended at once"));
                 }
-                Ok(0) => *self.op.borrow_mut() = None,
+                Ok(0) => self.lock().op = None,
                 Ok(n) => return Ok(n),
                 Err(e) => {
-                    let mut op = self.op.borrow_mut();
-                    if op.as_ref().is_some_and(|op| op.is_finished()) {
-                        *op = None;
+                    let mut state = self.lock();
+                    if state.op.as_ref().is_some_and(|op| op.is_finished()) {
+                        state.op = None;
                     }
                     return Err(e);
                 }

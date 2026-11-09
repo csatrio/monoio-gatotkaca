@@ -76,6 +76,9 @@ impl UnixStream {
     }
 
     /// Whether the socket is in the fixed file table.
+    ///
+    /// The slot belongs to the runtime (ring) that registered it. On another runtime (the
+    /// value moved threads, `sync` feature) this is `false` and ops use the fd instead.
     pub fn is_fixed(&self) -> bool {
         self.fd.fixed_slot().is_some()
     }
