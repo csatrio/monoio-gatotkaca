@@ -154,6 +154,21 @@ impl<T> Slab<T> {
         }
     }
 
+    /// Call `f` with the key and value of every occupied entry. `f` gets the value only, so it
+    /// cannot insert or remove; cold (the driver's shutdown).
+    pub(crate) fn for_each_mut(&mut self, mut f: impl FnMut(usize, &mut T)) {
+        for page in self.pages.iter_mut().flatten() {
+            for i in 0..page.initialized {
+                // SAFETY: the first `initialized` slots of a page are initialized, and `&mut self`
+                // makes this the only access to them while `f` runs.
+                let slot = unsafe { &mut *page.slots.as_ptr().add(i) };
+                if let Entry::Occupied(value) = &mut slot.0 {
+                    f(page.first_key + i, value);
+                }
+            }
+        }
+    }
+
     /// Insert an element into slab. The key is returned.
     /// Note: If the slab is out of slot, it will panic.
     ///
@@ -719,6 +734,38 @@ mod tests {
         assert_eq!(Rc::strong_count(&count), 101);
         drop(slab);
         assert_eq!(Rc::strong_count(&count), 1);
+    }
+
+    #[test]
+    fn for_each_mut_visits_occupied_entries_across_pages() {
+        let mut slab = Slab::new();
+        let keys: Vec<usize> = (0..PAGE_INITIAL_SIZE * 3 + 5)
+            .map(|i| slab.insert(i))
+            .collect();
+        // Free every third entry: the walk must skip vacant slots.
+        for key in keys.iter().step_by(3) {
+            slab.remove(*key);
+        }
+        let mut seen = Vec::new();
+        slab.for_each_mut(|key, value| {
+            assert_eq!(
+                key, *value,
+                "the key of a value inserted in order is the value"
+            );
+            *value += 1_000_000;
+            seen.push(key);
+        });
+        let expected: Vec<usize> = keys
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(i, _)| i % 3 != 0)
+            .map(|(_, k)| k)
+            .collect();
+        assert_eq!(seen, expected);
+        for key in expected {
+            assert_eq!(*slab.get(key).unwrap(), key + 1_000_000);
+        }
     }
 
     #[test]
