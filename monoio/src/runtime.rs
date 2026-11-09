@@ -393,7 +393,7 @@ impl<D> Runtime<D> {
                             }
                             // check if ready
                             if let std::task::Poll::Ready(t) = join.as_mut().poll(cx) {
-                                return t;
+                                return main_output(t);
                             }
                         }
 
@@ -445,12 +445,36 @@ impl<D> Runtime<D> {
     }
 }
 
+/// The output of `block_on`'s future. With `sync` it runs as a task, whose panic is caught:
+/// resume it here, so `block_on` panics as the future did.
+#[cfg(feature = "sync")]
+fn main_output<T>(res: Result<T, crate::task::JoinError>) -> T {
+    match res {
+        Ok(t) => t,
+        Err(e) => match e.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            // Nothing can abort it: no handle to it is given out.
+            Err(e) => unreachable!("block_on future failed: {e}"),
+        },
+    }
+}
+
+#[cfg(not(feature = "sync"))]
+#[inline(always)]
+fn main_output<T>(t: T) -> T {
+    t
+}
+
 /// Spawns a new asynchronous task, returning a [`JoinHandle`] for it.
 ///
 /// Spawning a task enables the task to execute concurrently to other tasks.
 /// There is no guarantee that a spawned task will execute to completion. When a
 /// runtime is shutdown, all outstanding tasks are dropped, regardless of the
 /// lifecycle of that task.
+///
+/// Awaiting the handle yields `Ok(output)`, or a [`JoinError`](crate::task::JoinError) if the
+/// task panicked (the panic is caught and does not reach the runtime) or was aborted
+/// ([`JoinHandle::abort`]). Dropping the handle detaches the task.
 ///
 ///
 /// [`JoinHandle`]: super::task::JoinHandle
@@ -468,7 +492,7 @@ impl<D> Runtime<D> {
 ///     });
 ///
 ///     // Let the task complete
-///     handle.await;
+///     handle.await.unwrap();
 /// }
 /// ```
 pub fn spawn<T>(future: T) -> JoinHandle<T::Output>

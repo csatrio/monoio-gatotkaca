@@ -7,7 +7,7 @@
 //! `max_threads` and shrinks after `keep_alive`, and every runtime pushes to its own lock-free
 //! queue. Any type implementing [`ThreadPool`] can be attached instead.
 
-use std::{any::Any, fmt, future::Future, io, task::Poll, time::Duration};
+use std::{fmt, future::Future, io, task::Poll, time::Duration};
 
 use crate::{
     task::{new_task, JoinHandle},
@@ -33,120 +33,30 @@ use self::{
 pub trait ThreadPool {
     /// Monoio runtime will call `schedule_task` on `spawn_blocking`.
     /// ThreadPool impl must execute it now or later. Dropping the task instead cancels it: its
-    /// [`JoinHandle`] resolves to [`JoinError::Canceled`].
+    /// [`JoinHandle`] resolves to a cancelled [`JoinError`].
     fn schedule_task(&self, task: BlockingTask);
 }
 
-/// Error on waiting blocking task.
-#[non_exhaustive]
-pub enum JoinError {
-    /// Task is canceled (dropped by the thread pool without running, e.g. at shutdown).
-    Canceled,
-    /// The closure panicked; holds the panic payload.
-    Panic(Box<dyn Any + Send + 'static>),
-}
-
-impl JoinError {
-    /// Whether the task was canceled.
-    pub fn is_canceled(&self) -> bool {
-        matches!(self, Self::Canceled)
-    }
-
-    /// Whether the closure panicked.
-    pub fn is_panic(&self) -> bool {
-        matches!(self, Self::Panic(_))
-    }
-
-    /// The panic payload, or `Err(self)` if the task did not panic. Resume the panic with
-    /// `std::panic::resume_unwind`.
-    pub fn try_into_panic(self) -> Result<Box<dyn Any + Send + 'static>, JoinError> {
-        match self {
-            Self::Panic(payload) => Ok(payload),
-            other => Err(other),
-        }
-    }
-
-    fn panic_message(&self) -> Option<&str> {
-        match self {
-            Self::Panic(p) => p
-                .downcast_ref::<&'static str>()
-                .copied()
-                .or_else(|| p.downcast_ref::<String>().map(String::as_str)),
-            _ => None,
-        }
-    }
-}
-
-impl fmt::Debug for JoinError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Canceled => f.write_str("Canceled"),
-            Self::Panic(_) => match self.panic_message() {
-                Some(msg) => f.debug_tuple("Panic").field(&msg).finish(),
-                None => f.write_str("Panic(..)"),
-            },
-        }
-    }
-}
-
-impl fmt::Display for JoinError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Canceled => f.write_str("blocking task was canceled"),
-            Self::Panic(_) => match self.panic_message() {
-                Some(msg) => write!(f, "blocking task panicked: {msg}"),
-                None => f.write_str("blocking task panicked"),
-            },
-        }
-    }
-}
-
-impl std::error::Error for JoinError {}
-
-impl From<JoinError> for io::Error {
-    fn from(e: JoinError) -> Self {
-        io::Error::other(e.to_string())
-    }
-}
+pub use crate::task::JoinError;
 
 /// BlockingTask is contrusted by monoio, ThreadPool impl
 /// will execute it with `.run()`.
 pub struct BlockingTask {
     task: Option<crate::task::Task<NoopScheduler>>,
-    blocking_vtable: &'static BlockingTaskVtable,
-}
-
-unsafe impl Send for BlockingTask {}
-
-struct BlockingTaskVtable {
-    drop: unsafe fn(&mut crate::task::Task<NoopScheduler>),
     /// From [`spawn_blocking_mandatory`]: run even when still queued at shutdown.
     mandatory: bool,
 }
 
-fn blocking_vtable<V>(mandatory: bool) -> &'static BlockingTaskVtable {
-    if mandatory {
-        &BlockingTaskVtable {
-            drop: blocking_task_drop::<V>,
-            mandatory: true,
-        }
-    } else {
-        &BlockingTaskVtable {
-            drop: blocking_task_drop::<V>,
-            mandatory: false,
-        }
-    }
-}
-
-fn blocking_task_drop<V>(task: &mut crate::task::Task<NoopScheduler>) {
-    let mut opt: Option<Result<V, JoinError>> = Some(Err(JoinError::Canceled));
-    unsafe { task.finish((&mut opt) as *mut _ as *mut ()) };
-}
+// SAFETY: the task inside is a `BlockingFuture`, whose closure and output are `Send`, and
+// whose `NoopScheduler` never touches a runtime: it may be run or dropped on any thread.
+unsafe impl Send for BlockingTask {}
 
 impl Drop for BlockingTask {
     fn drop(&mut self) {
-        if let Some(task) = self.task.as_mut() {
-            unsafe { (self.blocking_vtable.drop)(task) };
+        // Dropped unrun (by the pool, at shutdown): the `JoinHandle` gets a cancelled
+        // `JoinError`.
+        if let Some(task) = self.task.take() {
+            task.cancel_unpolled();
         }
     }
 }
@@ -163,7 +73,7 @@ impl BlockingTask {
     /// drop it when it is still queued at shutdown.
     #[inline]
     pub fn is_mandatory(&self) -> bool {
-        self.blocking_vtable.mandatory
+        self.mandatory
     }
 }
 
@@ -202,10 +112,12 @@ pub enum BlockingStrategy {
 ///
 /// To used it, users may initialize a thread pool and attach it on creating runtime.
 /// Users can also set `BlockingStrategy` for a runtime when there is no thread pool.
-/// A panic in `func` is caught and returned as [`JoinError::Panic`].
+/// Awaiting the handle yields `func`'s output, or a [`JoinError`]: a panic in `func` (caught),
+/// or cancellation (the pool dropped the task unrun, or [`JoinHandle::abort`] before it
+/// started; a running closure is not interrupted).
 /// WARNING: DO NOT USE THIS FOR ASYNC TASK! Async tasks will not be executed but only built the
 /// future!
-pub fn spawn_blocking<F, R>(func: F) -> JoinHandle<Result<R, JoinError>>
+pub fn spawn_blocking<F, R>(func: F) -> JoinHandle<R>
 where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
@@ -216,7 +128,7 @@ where
 /// [`spawn_blocking`] for work that must not be lost at shutdown (an `fsync`, a final write):
 /// if the pool shuts down while the task is still queued, it runs instead of being canceled. A
 /// task scheduled after the shutdown began is still canceled.
-pub fn spawn_blocking_mandatory<F, R>(func: F) -> JoinHandle<Result<R, JoinError>>
+pub fn spawn_blocking_mandatory<F, R>(func: F) -> JoinHandle<R>
 where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
@@ -224,7 +136,7 @@ where
     spawn_blocking_inner(func, true)
 }
 
-fn spawn_blocking_inner<F, R>(func: F, mandatory: bool) -> JoinHandle<Result<R, JoinError>>
+fn spawn_blocking_inner<F, R>(func: F, mandatory: bool) -> JoinHandle<R>
 where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
@@ -236,7 +148,7 @@ where
         match handle {
             BlockingHandle::Attached(shared) => shared.schedule_task(BlockingTask {
                 task: Some(task),
-                blocking_vtable: blocking_vtable::<R>(mandatory),
+                mandatory,
             }),
             BlockingHandle::Empty(BlockingStrategy::ExecuteLocal) => task.run(),
             BlockingHandle::Empty(BlockingStrategy::Panic) => {
@@ -302,7 +214,7 @@ macro_rules! with_handle {
 /// - **Shutdown** begins when the last clone is dropped (or with
 ///   [`shutdown_timeout`](Self::shutdown_timeout)): running tasks finish, queued
 ///   [`spawn_blocking_mandatory`] tasks run, the other queued tasks are canceled
-///   ([`JoinError::Canceled`]), and so are tasks scheduled afterwards.
+///   (a cancelled [`JoinError`]), and so are tasks scheduled afterwards.
 pub struct DefaultThreadPool {
     handle: PoolKind,
 }
@@ -607,7 +519,7 @@ where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
-    type Output = Result<R, JoinError>;
+    type Output = R;
 
     fn poll(
         mut self: std::pin::Pin<&mut Self>,
@@ -615,11 +527,8 @@ where
     ) -> std::task::Poll<Self::Output> {
         let me = &mut *self;
         let func = me.0.take().expect("blocking task ran twice.");
-        // Catch the panic: uncaught, the task would never complete and its `JoinHandle` would
-        // wait forever.
-        Poll::Ready(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(func)).map_err(JoinError::Panic),
-        )
+        // A panic is caught by the task harness and reaches the `JoinHandle` as a `JoinError`.
+        Poll::Ready(func())
     }
 }
 
@@ -715,7 +624,7 @@ mod tests {
             .unwrap();
         rt.block_on(async {
             let ret = crate::spawn_blocking(|| 1).await;
-            assert!(matches!(ret, Err(super::JoinError::Canceled)));
+            assert!(ret.unwrap_err().is_cancelled());
         });
     }
 

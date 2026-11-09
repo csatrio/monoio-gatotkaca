@@ -1,6 +1,6 @@
 use std::{
     future::Future,
-    panic,
+    mem, panic,
     ptr::NonNull,
     task::{Context, Poll, Waker},
 };
@@ -11,7 +11,7 @@ use crate::{
         core::{Cell, Core, CoreStage, Header, Trailer},
         state::Snapshot,
         waker::waker_ref,
-        Schedule, Task,
+        Id, IdGuard, JoinError, Schedule, Task,
     },
     utils::thread_id::{try_get_current_thread_id, DEFAULT_THREAD_ID},
 };
@@ -76,12 +76,20 @@ where
     /// alive when call this method
     fn poll_inner(&self) -> PollFuture {
         // notified -> running
-        self.header().state.transition_to_running();
+        let cancelled = self.header().state.transition_to_running();
+        let id = self.header().id;
+        let _id = IdGuard::enter(id);
+
+        if cancelled {
+            // Aborted: drop the future here, on the owner thread, instead of polling it.
+            cancel_task(&self.core().stage, id);
+            return PollFuture::Complete;
+        }
 
         // poll the future
         let waker_ref = waker_ref::<T, S>(self.header());
         let cx = Context::from_waker(&waker_ref);
-        let res = poll_future(&self.core().stage, cx);
+        let res = poll_future(&self.core().stage, id, cx);
 
         if res == Poll::Ready(()) {
             return PollFuture::Complete;
@@ -108,18 +116,56 @@ where
         }
     }
 
-    #[cfg(feature = "sync")]
-    pub(super) fn finish(self, val: <T as Future>::Output) {
-        trace!("MONOIO DEBUG[Harness]:: finish");
-        self.header().state.transition_to_running();
-        self.core().stage.store_output(val);
+    /// Cancel a task that was never polled (a blocking task its pool dropped unrun): drop the
+    /// future, store `JoinError::Cancelled` and complete. The caller owns the task's
+    /// notification, as `poll` does.
+    pub(super) fn cancel_unpolled(self) {
+        trace!("MONOIO DEBUG[Harness]:: cancel_unpolled");
+        let _ = self.header().state.transition_to_running();
+        let id = self.header().id;
+        let _id = IdGuard::enter(id);
+        cancel_task(&self.core().stage, id);
         self.complete();
+    }
+
+    /// Abort the task (`JoinHandle::abort`, `AbortHandle::abort`). The caller holds a
+    /// ref-count. The task is cancelled at its next poll, on its owner thread; this wakes it
+    /// so that poll comes.
+    pub(super) fn abort(&self) {
+        trace!("MONOIO DEBUG[Harness]:: abort");
+        if !self.header().state.transition_to_cancelled() {
+            // Complete, or aborted (and woken) already.
+            return;
+        }
+        let owner_id = self.header().owner_id;
+        if owner_id == DEFAULT_THREAD_ID {
+            // A blocking task: it is not woken but run by its pool, which sees the bit then.
+            return;
+        }
+        let remote = is_remote_task(owner_id);
+        // Without `sync` a waker can't reach another thread: the bit takes effect at the
+        // task's next poll.
+        #[cfg(not(feature = "sync"))]
+        if remote {
+            return;
+        }
+        if !remote && !crate::runtime::CURRENT.is_set() {
+            // On the owner thread outside its `block_on` (e.g. a `LocalSet` dropped after
+            // `block_on` returned) there is no queue to push to: the bit takes effect at the
+            // task's next poll.
+            return;
+        }
+        self.wake_by_ref();
     }
 
     // ===== join handle =====
 
     /// Read the task output into `dst`.
-    pub(super) fn try_read_output(self, dst: &mut Poll<T::Output>, waker: &Waker) {
+    pub(super) fn try_read_output(
+        self,
+        dst: &mut Poll<Result<T::Output, JoinError>>,
+        waker: &Waker,
+    ) {
         trace!("MONOIO DEBUG[Harness]:: try_read_output");
         if can_read_output(self.header(), self.trailer(), waker) {
             *dst = Poll::Ready(self.core().stage.take_output());
@@ -408,44 +454,45 @@ enum PollFuture {
     Done,
 }
 
-/// Poll the future. If the future completes, the output is written to the
-/// stage field.
-fn poll_future<T: Future>(core: &CoreStage<T>, cx: Context<'_>) -> Poll<()> {
-    // CHIHAI: For efficiency we do not catch.
+/// Poll the future. If the future completes or panics, the output (or the panic as a
+/// `JoinError`) is written to the stage field.
+fn poll_future<T: Future>(core: &CoreStage<T>, id: Id, cx: Context<'_>) -> Poll<()> {
+    // If the future panics on poll, drop it inside the panic guard.
+    struct Guard<'a, T: Future> {
+        core: &'a CoreStage<T>,
+    }
+    impl<T: Future> Drop for Guard<'_, T> {
+        fn drop(&mut self) {
+            self.core.drop_future_or_output();
+        }
+    }
 
-    // Poll the future.
-    // let output = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-    //     struct Guard<'a, T: Future> {
-    //         core: &'a CoreStage<T>,
-    //     }
-    //     impl<'a, T: Future> Drop for Guard<'a, T> {
-    //         fn drop(&mut self) {
-    //             // If the future panics on poll, we drop it inside the panic
-    //             // guard.
-    //             self.core.drop_future_or_output();
-    //         }
-    //     }
-    //     let guard = Guard { core };
-    //     let res = guard.core.poll(cx);
-    //     mem::forget(guard);
-    //     res
-    // }));
-    let output = core.poll(cx);
+    // `catch_unwind` costs nothing on the non-panicking path (a landing pad).
+    let output = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+        let guard = Guard { core };
+        let res = guard.core.poll(cx);
+        mem::forget(guard);
+        res
+    }));
 
-    // Prepare output for being placed in the core stage.
     let output = match output {
-        // Ok(Poll::Pending) => return Poll::Pending,
-        // Ok(Poll::Ready(output)) => Ok(output),
-        // Err(panic) => Err(JoinError::panic(panic)),
-        Poll::Pending => return Poll::Pending,
-        Poll::Ready(output) => output,
+        Ok(Poll::Pending) => return Poll::Pending,
+        Ok(Poll::Ready(output)) => Ok(output),
+        Err(panic) => Err(JoinError::panic(id, panic)),
     };
 
-    // Catch and ignore panics if the future panics on drop.
-    // let _ = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-    //     core.store_output(output);
-    // }));
+    // The stage is `Consumed` here: storing drops nothing.
     core.store_output(output);
 
     Poll::Ready(())
+}
+
+/// Drop the future of an aborted task and store the `JoinError`. A panic while dropping the
+/// future becomes the task's panic.
+fn cancel_task<T: Future>(core: &CoreStage<T>, id: Id) {
+    let res = panic::catch_unwind(panic::AssertUnwindSafe(|| core.drop_future_or_output()));
+    core.store_output(Err(match res {
+        Ok(()) => JoinError::cancelled(id),
+        Err(panic) => JoinError::panic(id, panic),
+    }));
 }

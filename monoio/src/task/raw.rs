@@ -4,7 +4,7 @@ use std::{
     task::{Poll, Waker},
 };
 
-use crate::task::{Cell, Harness, Header, Schedule};
+use crate::task::{Cell, Harness, Header, JoinError, Schedule};
 
 pub(crate) struct RawTask {
     ptr: NonNull<Header>,
@@ -30,9 +30,14 @@ pub(crate) struct Vtable {
     /// The join handle has been dropped
     pub(crate) drop_join_handle_slow: unsafe fn(NonNull<Header>),
 
-    /// Set future output
-    #[cfg(feature = "sync")]
-    pub(crate) finish: unsafe fn(NonNull<Header>, *mut ()),
+    /// Drop one ref-count (an `AbortHandle`), deallocating on the last
+    pub(crate) drop_reference: unsafe fn(NonNull<Header>),
+
+    /// Abort the task (the caller holds a ref-count)
+    pub(crate) abort: unsafe fn(NonNull<Header>),
+
+    /// Cancel a task that was never polled
+    pub(crate) cancel_unpolled: unsafe fn(NonNull<Header>),
 }
 
 /// Get the vtable for the requested `T` and `S` generics.
@@ -42,8 +47,9 @@ pub(super) fn vtable<T: Future, S: Schedule>() -> &'static Vtable {
         dealloc: dealloc::<T, S>,
         try_read_output: try_read_output::<T, S>,
         drop_join_handle_slow: drop_join_handle_slow::<T, S>,
-        #[cfg(feature = "sync")]
-        finish: finish::<T, S>,
+        drop_reference: drop_reference::<T, S>,
+        abort: abort::<T, S>,
+        cancel_unpolled: cancel_unpolled::<T, S>,
     }
 }
 
@@ -80,7 +86,7 @@ impl RawTask {
         }
     }
 
-    /// Safety: `dst` must be a `*mut Poll<super::Result<T::Output>>` where `T`
+    /// Safety: `dst` must be a `*mut Poll<Result<T::Output, JoinError>>` where `T`
     /// is the future stored by the task.
     pub(crate) unsafe fn try_read_output(self, dst: *mut (), waker: &Waker) {
         let vtable = self.header().vtable;
@@ -92,10 +98,25 @@ impl RawTask {
         unsafe { (vtable.drop_join_handle_slow)(self.ptr) }
     }
 
-    #[cfg(feature = "sync")]
-    pub(crate) unsafe fn finish(self, val_slot: *mut ()) {
+    /// Drop one ref-count, deallocating the task on the last one.
+    ///
+    /// Safety: the caller owns the ref-count it drops.
+    pub(crate) unsafe fn drop_reference(self) {
         let vtable = self.header().vtable;
-        unsafe { (vtable.finish)(self.ptr, val_slot) }
+        (vtable.drop_reference)(self.ptr)
+    }
+
+    /// Safety: the caller holds a ref-count for the duration of the call.
+    pub(crate) unsafe fn abort(self) {
+        let vtable = self.header().vtable;
+        (vtable.abort)(self.ptr)
+    }
+
+    /// Safety: the caller owns the task's notification (it would otherwise poll it) and the
+    /// task was never polled.
+    pub(crate) unsafe fn cancel_unpolled(self) {
+        let vtable = self.header().vtable;
+        (vtable.cancel_unpolled)(self.ptr)
     }
 }
 
@@ -109,11 +130,19 @@ unsafe fn dealloc<T: Future, S: Schedule>(ptr: NonNull<Header>) {
     harness.dealloc();
 }
 
-#[cfg(feature = "sync")]
-unsafe fn finish<T: Future, S: Schedule>(ptr: NonNull<Header>, val: *mut ()) {
+unsafe fn cancel_unpolled<T: Future, S: Schedule>(ptr: NonNull<Header>) {
     let harness = Harness::<T, S>::from_raw(ptr);
-    let val = &mut *(val as *mut Option<<T as Future>::Output>);
-    harness.finish(val.take().unwrap());
+    harness.cancel_unpolled();
+}
+
+unsafe fn drop_reference<T: Future, S: Schedule>(ptr: NonNull<Header>) {
+    let harness = Harness::<T, S>::from_raw(ptr);
+    harness.drop_reference();
+}
+
+unsafe fn abort<T: Future, S: Schedule>(ptr: NonNull<Header>) {
+    let harness = Harness::<T, S>::from_raw(ptr);
+    harness.abort();
 }
 
 unsafe fn try_read_output<T: Future, S: Schedule>(
@@ -121,7 +150,7 @@ unsafe fn try_read_output<T: Future, S: Schedule>(
     dst: *mut (),
     waker: &Waker,
 ) {
-    let out = &mut *(dst as *mut Poll<T::Output>);
+    let out = &mut *(dst as *mut Poll<Result<T::Output, JoinError>>);
 
     let harness = Harness::<T, S>::from_raw(ptr);
     harness.try_read_output(out, waker);

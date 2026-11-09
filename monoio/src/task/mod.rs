@@ -18,6 +18,36 @@ mod join;
 #[allow(unreachable_pub)] // https://github.com/rust-lang/rust/issues/57411
 pub use self::join::JoinHandle;
 
+mod abort;
+pub use self::abort::AbortHandle;
+
+mod error;
+pub use self::error::JoinError;
+
+mod id;
+pub(crate) use self::id::IdGuard;
+pub use self::id::{id, try_id, Id};
+
+mod join_set;
+pub use self::join_set::JoinSet;
+
+mod local;
+pub use self::local::{block_in_place, spawn_local, LocalSet};
+
+#[cfg(feature = "sync")]
+pub use crate::blocking::spawn_blocking;
+pub use crate::runtime::spawn;
+
+/// The task API under tokio's names, for the `tokio` shim (`tokio::task` re-exports it).
+pub mod compat {
+    #[cfg(feature = "sync")]
+    pub use super::spawn_blocking;
+    pub use super::{
+        block_in_place, consume_budget, id, spawn, spawn_local, try_id, unconstrained, yield_now,
+        AbortHandle, Id, JoinError, JoinHandle, JoinSet, LocalSet, Unconstrained,
+    };
+}
+
 mod raw;
 use self::raw::RawTask;
 
@@ -64,9 +94,12 @@ impl<S: 'static> Task<S> {
         crate::utils::slab::prefetch_read(p.wrapping_add(64));
     }
 
-    #[cfg(feature = "sync")]
-    pub(crate) unsafe fn finish(&mut self, val_slot: *mut ()) {
-        self.raw.finish(val_slot);
+    /// Cancel a task that was never polled: its `JoinHandle` resolves to a cancelled
+    /// `JoinError`. Consumes the notification (the run) this `Task` stands for.
+    pub(crate) fn cancel_unpolled(self) {
+        // SAFETY: a `Task` is the task's notification, consumed here instead of a poll; the
+        // callers (`BlockingTask`) only hold tasks that never ran.
+        unsafe { self.raw.cancel_unpolled() };
     }
 }
 

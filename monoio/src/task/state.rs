@@ -36,8 +36,14 @@ const JOIN_INTEREST: usize = 0b1_000;
 #[allow(clippy::unusual_byte_groupings)] // https://github.com/rust-lang/rust-clippy/issues/6556
 const JOIN_WAKER: usize = 0b10_000;
 
+/// The task was aborted: its next poll drops the future instead of polling it.
+///
+/// Once this bit is set, it is never unset.
+#[allow(clippy::unusual_byte_groupings)] // https://github.com/rust-lang/rust-clippy/issues/6556
+const CANCELLED: usize = 0b100_000;
+
 /// All bits
-const STATE_MASK: usize = LIFECYCLE_MASK | NOTIFIED | JOIN_INTEREST | JOIN_WAKER;
+const STATE_MASK: usize = LIFECYCLE_MASK | NOTIFIED | JOIN_INTEREST | JOIN_WAKER | CANCELLED;
 
 /// Bits used by the ref count portion of the state.
 const REF_COUNT_MASK: usize = !STATE_MASK;
@@ -82,14 +88,32 @@ impl State {
 
     /// Attempt to transition the lifecycle to `Running`. This sets the
     /// notified bit to false so notifications during the poll can be detected.
-    pub(super) fn transition_to_running(&self) {
+    ///
+    /// Returns `true` if the task was aborted: the caller must cancel it instead of polling it.
+    pub(super) fn transition_to_running(&self) -> bool {
         self.fetch_update_action(|mut curr| {
             debug_assert!(curr.is_notified());
             debug_assert!(curr.is_idle());
             curr.set_running();
             curr.unset_notified();
-            ((), Some(curr))
-        });
+            (curr.is_cancelled(), Some(curr))
+        })
+    }
+
+    /// Mark the task aborted.
+    ///
+    /// Returns `true` if this call set the bit on a task that is not complete: the caller must
+    /// then wake the task (so its next poll cancels it). Returns `false` if the task is complete
+    /// or already aborted (whoever aborted it first woke it).
+    pub(super) fn transition_to_cancelled(&self) -> bool {
+        self.fetch_update_action(|mut curr| {
+            if curr.is_complete() || curr.is_cancelled() {
+                (false, None)
+            } else {
+                curr.set_cancelled();
+                (true, Some(curr))
+            }
+        })
     }
 
     /// Transitions the task from `Running` -> `Idle`.
@@ -351,6 +375,14 @@ impl Snapshot {
         self.0 &= !JOIN_INTEREST
     }
 
+    pub(super) fn is_cancelled(self) -> bool {
+        self.0 & CANCELLED == CANCELLED
+    }
+
+    fn set_cancelled(&mut self) {
+        self.0 |= CANCELLED;
+    }
+
     pub(super) fn has_join_waker(self) -> bool {
         self.0 & JOIN_WAKER == JOIN_WAKER
     }
@@ -383,6 +415,7 @@ impl fmt::Debug for Snapshot {
             .field("is_notified", &self.is_notified())
             .field("is_join_interested", &self.is_join_interested())
             .field("has_join_waker", &self.has_join_waker())
+            .field("is_cancelled", &self.is_cancelled())
             .field("ref_count", &self.ref_count())
             .finish()
     }

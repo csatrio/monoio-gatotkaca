@@ -9,7 +9,7 @@ use super::{
     raw::{self, Vtable},
     state::State,
     utils::UnsafeCellExt,
-    Schedule,
+    Id, JoinError, Schedule,
 };
 
 #[repr(C)]
@@ -31,7 +31,7 @@ pub(crate) struct CoreStage<T: Future> {
 
 pub(crate) enum Stage<T: Future> {
     Running(T),
-    Finished(T::Output),
+    Finished(Result<T::Output, JoinError>),
     Consumed,
 }
 
@@ -43,6 +43,8 @@ pub(crate) struct Header {
     pub(crate) vtable: &'static Vtable,
     /// Thread ID(sync: used for wake task on its thread; sync disabled: do checking)
     pub(crate) owner_id: usize,
+    /// The task id; immutable, read from any thread.
+    pub(crate) id: Id,
     /// `small_io_priority`: small completions still needed before this task's completion
     /// wakes count as priority wakes again (0: they do). Only touched on the owner thread.
     pub(crate) bulk: std::cell::Cell<u8>,
@@ -62,6 +64,7 @@ impl<T: Future, S: Schedule> Cell<T, S> {
                 state: State::new(),
                 vtable: raw::vtable::<T, S>(),
                 owner_id,
+                id: Id::next(),
                 bulk: std::cell::Cell::new(0),
             },
             core: Core {
@@ -82,6 +85,8 @@ impl<T: Future> CoreStage<T> {
         self.stage.with_mut(f)
     }
 
+    /// Poll the future. On `Ready` the future is dropped (the stage becomes `Consumed`); the
+    /// caller stores the output.
     pub(crate) fn poll(&self, mut cx: Context<'_>) -> Poll<T::Output> {
         let res = {
             self.with_mut(|ptr| {
@@ -122,7 +127,7 @@ impl<T: Future> CoreStage<T> {
     /// # Safety
     ///
     /// The caller must ensure it is safe to mutate the `stage` field.
-    pub(crate) fn store_output(&self, output: T::Output) {
+    pub(crate) fn store_output(&self, output: Result<T::Output, JoinError>) {
         // Safety: the caller ensures mutual exclusion to the field.
         unsafe {
             self.set_stage(Stage::Finished(output));
@@ -134,7 +139,7 @@ impl<T: Future> CoreStage<T> {
     /// # Safety
     ///
     /// The caller must ensure it is safe to mutate the `stage` field.
-    pub(crate) fn take_output(&self) -> T::Output {
+    pub(crate) fn take_output(&self) -> Result<T::Output, JoinError> {
         use std::mem;
 
         self.with_mut(|ptr| {

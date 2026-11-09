@@ -13,7 +13,7 @@ use std::{
 
 use super::{CatchUnwind, Handle, Msg, WORKER};
 use crate::{
-    blocking::JoinError,
+    task::{Id, JoinError},
     uring::{EventSender, SendError},
 };
 
@@ -36,6 +36,7 @@ impl Handle {
             "multi_thread: remote spawn is off; enable it with MultiThreadBuilder::remote_spawn(true)"
         );
         let (done, join) = oneshot();
+        let id = join.slot.id;
         // A worker's runtime never drops a task parked on a wakeup it holds (a timer, an op,
         // a channel), so the worker cancels what is left when it shuts down.
         let slot: Weak<dyn Cancel + Send + Sync> = Arc::downgrade(&join.slot) as _;
@@ -45,10 +46,10 @@ impl Handle {
                 Ok(fut) => {
                     crate::spawn(async move {
                         let out = CatchUnwind { inner: fut }.await;
-                        done.complete(out.map_err(JoinError::Panic));
+                        done.complete(out.map_err(|p| JoinError::panic(id, p)));
                     });
                 }
-                Err(panic) => done.complete(Err(JoinError::Panic(panic))),
+                Err(panic) => done.complete(Err(JoinError::panic(id, panic))),
             });
         if self.is_current_worker(i) {
             job();
@@ -116,7 +117,7 @@ trait Cancel {
 
 impl<T> Cancel for Slot<T> {
     fn cancel(&self) {
-        self.set(Err(JoinError::Canceled));
+        self.set(Err(JoinError::cancelled(self.id)));
     }
 
     fn is_done(&self) -> bool {
@@ -160,8 +161,8 @@ impl Pending {
 // ===== join handle =====
 
 /// Awaits a task spawned with [`Handle::spawn_on`] from any thread: `Ok(output)`,
-/// `Err(JoinError::Panic(..))` if the task (or the closure building it) panicked, or
-/// `Err(JoinError::Canceled)` if its runtime was dropped first. Dropping it detaches the task.
+/// a panic [`JoinError`] if the task (or the closure building it) panicked, or a cancelled one
+/// if its runtime was dropped first. Dropping it detaches the task.
 pub struct RemoteJoinHandle<T> {
     slot: Arc<Slot<T>>,
 }
@@ -175,6 +176,8 @@ impl<T> fmt::Debug for RemoteJoinHandle<T> {
 }
 
 struct Slot<T> {
+    /// The id its `JoinError`s carry (the remote job has no task of its own until it runs).
+    id: Id,
     state: Mutex<SlotState<T>>,
 }
 
@@ -189,6 +192,7 @@ struct Done<T>(Option<Arc<Slot<T>>>);
 
 fn oneshot<T>() -> (Done<T>, RemoteJoinHandle<T>) {
     let slot = Arc::new(Slot {
+        id: Id::next(),
         state: Mutex::new(SlotState {
             result: None,
             waker: None,
@@ -209,7 +213,7 @@ impl<T> Done<T> {
 impl<T> Drop for Done<T> {
     fn drop(&mut self) {
         if let Some(slot) = self.0.take() {
-            slot.set(Err(JoinError::Canceled));
+            slot.set(Err(JoinError::cancelled(slot.id)));
         }
     }
 }
