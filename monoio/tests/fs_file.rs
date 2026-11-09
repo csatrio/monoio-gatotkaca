@@ -306,3 +306,366 @@ async fn flush_and_shutdown() {
     let res = file.shutdown().await;
     assert!(matches!(res, Ok(())));
 }
+
+/// Borrowed mode (`poll_read`, `poll_write`, `start_seek`, ...).
+///
+/// Adapted from tokio 1.54.1 tests/fs_file.rs (MIT).
+///
+/// Not ported (they need tokio-only machinery or API this `File` does not have):
+/// - `coop`: tokio's coop budget driven through `tokio_test::task`;
+/// - `set_times`: no `File::set_times`;
+/// - `set_max_buf_size_panics_on_zero`: this `set_max_buf_size` does not panic on 0;
+/// - `windows_handle`, the windows `file_debug_fmt`: unix only.
+///
+/// `buf_reader_seek_after_write` is ported without `BufReader` (write, seek, read to end).
+mod borrowed {
+    use std::{
+        future::poll_fn,
+        io::{IoSlice, SeekFrom, Write},
+        mem::MaybeUninit,
+        os::unix::io::{AsRawFd, FromRawFd, IntoRawFd},
+        task::Poll,
+    };
+
+    use monoio::fs::File;
+    use tempfile::NamedTempFile;
+
+    const HELLO: &[u8] = b"hello world...";
+
+    fn tempfile() -> NamedTempFile {
+        NamedTempFile::new().unwrap()
+    }
+
+    /// One `poll_read` into a fresh `n`-byte buffer; returns the bytes read.
+    async fn read(file: &mut File, n: usize) -> std::io::Result<Vec<u8>> {
+        let mut dst = vec![MaybeUninit::<u8>::uninit(); n];
+        let got = poll_fn(|cx| file.poll_read(cx, &mut dst)).await?;
+        // SAFETY: `poll_read` initialized `dst[..got]`.
+        Ok(dst[..got]
+            .iter()
+            .map(|b| unsafe { b.assume_init() })
+            .collect())
+    }
+
+    async fn read_to_end(file: &mut File) -> std::io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        loop {
+            let chunk = read(file, 1024).await?;
+            if chunk.is_empty() {
+                return Ok(out);
+            }
+            out.extend_from_slice(&chunk);
+        }
+    }
+
+    async fn write(file: &mut File, src: &[u8]) -> std::io::Result<usize> {
+        poll_fn(|cx| file.poll_write(cx, src)).await
+    }
+
+    async fn write_all(file: &mut File, mut src: &[u8]) -> std::io::Result<()> {
+        while !src.is_empty() {
+            let n = write(file, src).await?;
+            assert_ne!(n, 0);
+            src = &src[n..];
+        }
+        Ok(())
+    }
+
+    async fn flush(file: &mut File) -> std::io::Result<()> {
+        poll_fn(|cx| file.poll_flush(cx)).await
+    }
+
+    async fn shutdown(file: &mut File) -> std::io::Result<()> {
+        poll_fn(|cx| file.poll_shutdown(cx)).await
+    }
+
+    #[monoio::test]
+    async fn basic_read() {
+        let mut tempfile = tempfile();
+        tempfile.write_all(HELLO).unwrap();
+
+        let mut file = File::open(tempfile.path()).await.unwrap();
+
+        let buf = read(&mut file, 1024).await.unwrap();
+        assert_eq!(buf, HELLO);
+    }
+
+    #[monoio::test]
+    async fn basic_write() {
+        let tempfile = tempfile();
+
+        let mut file = File::create(tempfile.path()).await.unwrap();
+
+        write_all(&mut file, HELLO).await.unwrap();
+        flush(&mut file).await.unwrap();
+
+        let file = std::fs::read(tempfile.path()).unwrap();
+        assert_eq!(file, HELLO);
+    }
+
+    #[monoio::test]
+    async fn basic_write_and_shutdown() {
+        let tempfile = tempfile();
+
+        let mut file = File::create(tempfile.path()).await.unwrap();
+
+        write_all(&mut file, HELLO).await.unwrap();
+        shutdown(&mut file).await.unwrap();
+
+        let file = std::fs::read(tempfile.path()).unwrap();
+        assert_eq!(file, HELLO);
+    }
+
+    #[monoio::test]
+    async fn write_vectored() {
+        let tempfile = tempfile();
+
+        let mut file = File::create(tempfile.path()).await.unwrap();
+        assert!(file.is_write_vectored());
+
+        let bufs = [IoSlice::new(HELLO), IoSlice::new(HELLO)];
+        let ret = poll_fn(|cx| file.poll_write_vectored(cx, &bufs))
+            .await
+            .unwrap();
+        assert_eq!(ret, HELLO.len() * 2);
+        flush(&mut file).await.unwrap();
+
+        let file = std::fs::read(tempfile.path()).unwrap();
+        assert_eq!(file, [HELLO, HELLO].concat());
+    }
+
+    #[monoio::test]
+    async fn write_vectored_and_shutdown() {
+        let tempfile = tempfile();
+
+        let mut file = File::create(tempfile.path()).await.unwrap();
+
+        let bufs = [IoSlice::new(HELLO), IoSlice::new(HELLO)];
+        let ret = poll_fn(|cx| file.poll_write_vectored(cx, &bufs))
+            .await
+            .unwrap();
+        assert_eq!(ret, HELLO.len() * 2);
+        shutdown(&mut file).await.unwrap();
+
+        let file = std::fs::read(tempfile.path()).unwrap();
+        assert_eq!(file, [HELLO, HELLO].concat());
+    }
+
+    #[monoio::test]
+    async fn rewind_seek_position() {
+        let tempfile = tempfile();
+
+        let mut file = File::create(tempfile.path()).await.unwrap();
+
+        file.seek(SeekFrom::Current(10)).await.unwrap();
+
+        file.seek(SeekFrom::Start(0)).await.unwrap();
+
+        assert_eq!(file.seek(SeekFrom::Current(0)).await.unwrap(), 0);
+    }
+
+    #[monoio::test]
+    async fn seek_after_write() {
+        for (seek, expected) in [
+            (SeekFrom::Start(0), 0),
+            (SeekFrom::End(-2), HELLO.len() - 2),
+            (SeekFrom::Current(-2), HELLO.len() - 2),
+        ] {
+            let mut file = File::from_std(tempfile().into_file()).unwrap();
+
+            write_all(&mut file, HELLO).await.unwrap();
+            assert_eq!(file.seek(seek).await.unwrap(), expected as u64);
+
+            let contents = read_to_end(&mut file).await.unwrap();
+            assert_eq!(contents, &HELLO[expected..]);
+        }
+    }
+
+    #[monoio::test]
+    async fn write_to_clone() {
+        let tempfile = tempfile();
+
+        let file = File::create(tempfile.path()).await.unwrap();
+        let mut clone = file.try_clone().await.unwrap();
+
+        write_all(&mut clone, HELLO).await.unwrap();
+        flush(&mut clone).await.unwrap();
+
+        let contents = std::fs::read(tempfile.path()).unwrap();
+        assert_eq!(contents, HELLO);
+    }
+
+    #[monoio::test]
+    async fn write_into_std() {
+        let tempfile = tempfile();
+
+        let file = File::create(tempfile.path()).await.unwrap();
+        let mut std_file = file.into_std().await;
+
+        std_file.write_all(HELLO).unwrap();
+
+        let contents = std::fs::read(tempfile.path()).unwrap();
+        assert_eq!(contents, HELLO);
+    }
+
+    #[monoio::test]
+    async fn write_into_std_immediate() {
+        let tempfile = tempfile();
+
+        let file = File::create(tempfile.path()).await.unwrap();
+        let mut std_file = file.try_into_std().unwrap();
+
+        std_file.write_all(HELLO).unwrap();
+
+        let contents = std::fs::read(tempfile.path()).unwrap();
+        assert_eq!(contents, HELLO);
+    }
+
+    #[monoio::test]
+    async fn read_file_from_std() {
+        let mut tempfile = tempfile();
+        tempfile.write_all(HELLO).unwrap();
+
+        let std_file = std::fs::File::open(tempfile.path()).unwrap();
+        let mut file = File::from_std(std_file).unwrap();
+
+        let buf = read(&mut file, 1024).await.unwrap();
+        assert_eq!(buf, HELLO);
+    }
+
+    #[monoio::test]
+    async fn empty_read() {
+        let mut tempfile = tempfile();
+        tempfile.write_all(HELLO).unwrap();
+
+        let mut file = File::open(tempfile.path()).await.unwrap();
+
+        // Perform an empty read and get a length of zero, without waiting.
+        poll_fn(|cx| {
+            assert!(matches!(file.poll_read(cx, &mut []), Poll::Ready(Ok(0))));
+            Poll::Ready(())
+        })
+        .await;
+
+        // Check that we don't get EOF on the next read.
+        let buf = read(&mut file, 1024).await.unwrap();
+        assert_eq!(buf, HELLO);
+    }
+
+    #[monoio::test]
+    async fn set_max_buf_size_read() {
+        let mut tempfile = tempfile();
+        tempfile.write_all(HELLO).unwrap();
+        let mut file = File::open(tempfile.path()).await.unwrap();
+        file.set_max_buf_size(1);
+        assert_eq!(file.max_buf_size(), 1);
+
+        // A single read operation reads a maximum of 1 byte.
+        assert_eq!(read(&mut file, 1024).await.unwrap().len(), 1);
+    }
+
+    #[monoio::test]
+    async fn set_max_buf_size_write() {
+        let tempfile = tempfile();
+        let mut file = File::create(tempfile.path()).await.unwrap();
+        file.set_max_buf_size(1);
+
+        // A single write operation writes a maximum of 1 byte.
+        assert_eq!(write(&mut file, HELLO).await.unwrap(), 1);
+    }
+
+    #[monoio::test]
+    async fn default_max_buf_size() {
+        let tempfile = tempfile();
+        let file = File::create(tempfile.path()).await.unwrap();
+        assert_eq!(file.max_buf_size(), 2 * 1024 * 1024);
+    }
+
+    #[monoio::test]
+    async fn file_debug_fmt() {
+        let tempfile = tempfile();
+
+        let file = File::open(tempfile.path()).await.unwrap();
+
+        let s = format!("{file:?}");
+        assert!(s.starts_with("File { fd:"), "{s}");
+    }
+
+    #[monoio::test]
+    async fn unix_fd_is_valid() {
+        let tempfile = tempfile();
+
+        let file = File::create(tempfile.path()).await.unwrap();
+        assert!(file.as_raw_fd() as u64 > 0);
+    }
+
+    #[monoio::test]
+    async fn read_file_from_unix_fd() {
+        let mut tempfile = tempfile();
+        tempfile.write_all(HELLO).unwrap();
+
+        let file1 = File::open(tempfile.path()).await.unwrap();
+        let raw_fd = file1.into_std().await.into_raw_fd();
+        assert!(raw_fd > 0);
+
+        // SAFETY: `raw_fd` was just released by `into_raw_fd`; we own it.
+        let std_file = unsafe { std::fs::File::from_raw_fd(raw_fd) };
+        let mut file2 = File::from_std(std_file).unwrap();
+
+        let buf = read(&mut file2, 1024).await.unwrap();
+        assert_eq!(buf, HELLO);
+    }
+
+    #[monoio::test]
+    async fn create_new_and_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+
+        let mut file = File::create_new(&path).await.unwrap();
+        write_all(&mut file, HELLO).await.unwrap();
+        file.seek(SeekFrom::Start(0)).await.unwrap();
+        assert_eq!(read_to_end(&mut file).await.unwrap(), HELLO);
+        assert!(File::create_new(&path).await.is_err());
+
+        let mut file = File::options().read(true).open(&path).await.unwrap();
+        assert_eq!(read_to_end(&mut file).await.unwrap(), HELLO);
+    }
+
+    /// From tokio's mocked `partial_read_set_len_ok` (src/fs/file/tests.rs), on a real file: a
+    /// read that returns part of what was staged, then `set_len`, then the next read continues
+    /// at the logical position.
+    #[monoio::test]
+    async fn partial_read_set_len_ok() {
+        let mut tempfile = tempfile();
+        tempfile.write_all(HELLO).unwrap();
+        let mut file = File::options()
+            .read(true)
+            .write(true)
+            .open(tempfile.path())
+            .await
+            .unwrap();
+
+        // Stage a read of the whole file, hand out only 4 bytes.
+        let mut big = vec![MaybeUninit::<u8>::uninit(); 1024];
+        let mut small = [MaybeUninit::<u8>::uninit(); 4];
+        let mut first = true;
+        let n = poll_fn(|cx| {
+            if first {
+                first = false;
+                assert!(file.poll_read(cx, &mut big).is_pending());
+                Poll::Pending
+            } else {
+                file.poll_read(cx, &mut small)
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(n, 4);
+
+        file.set_len(123).await.unwrap();
+        let rest = read_to_end(&mut file).await.unwrap();
+        let mut expected = HELLO[4..].to_vec();
+        expected.resize(123 - 4, 0);
+        assert_eq!(rest, expected);
+    }
+}
