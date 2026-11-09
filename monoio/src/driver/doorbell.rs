@@ -99,6 +99,12 @@ impl Doorbells {
         }
     }
 
+    /// Take the wakers of all bells without waking them (the driver's shutdown: a later ring
+    /// marks the bell rung and wakes nobody).
+    pub(crate) fn take_wakers(&mut self, out: &mut Vec<Waker>) {
+        out.extend(self.bells.iter_mut().filter_map(|bell| bell.waker.take()));
+    }
+
     /// Route a CQE with a bell prefix. Called from the tick.
     pub(crate) fn complete(&mut self, user_data: u64, res: i32) {
         let slot = (user_data & SLOT_MASK) as u32;

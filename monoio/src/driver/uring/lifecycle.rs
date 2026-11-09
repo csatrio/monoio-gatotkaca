@@ -44,8 +44,8 @@ const IORING_CQE_F_MORE: u32 = 2;
 /// in the same word as the state's tag, so it costs the slot nothing.
 #[derive(Clone, Copy)]
 struct Meta {
-    /// The result of the op is a fd, to be closed if nobody takes it.
-    is_fd: bool,
+    /// [`Meta::FD`], [`Meta::FINISH`], [`Meta::CANCELLED`].
+    bits: u8,
     kind: OpKind,
     /// The SQE opcode, recorded at submit for `op_ticks_by_opcode`; [`NO_TICKS`] once the first
     /// CQE was measured (or never recorded).
@@ -55,6 +55,21 @@ struct Meta {
     /// alignment 1.
     #[cfg(feature = "metrics")]
     submit_tick: [u8; 4],
+}
+
+impl Meta {
+    /// The result of the op is a fd, to be closed if nobody takes it.
+    const FD: u8 = 1;
+    /// The driver's shutdown lets the op finish before it cancels anything else (staged file
+    /// writes, see `MaybeFdLifecycle::set_finish_on_shutdown`).
+    const FINISH: u8 = 2;
+    /// The driver's shutdown pushed a cancel for the op.
+    const CANCELLED: u8 = 4;
+
+    #[inline]
+    fn is_fd(self) -> bool {
+        self.bits & Self::FD != 0
+    }
 }
 
 /// The state of a slot. Every state starts with the slot's [`Meta`], which never changes: a
@@ -123,7 +138,6 @@ impl Lifecycle {
         }
     }
 
-    #[cfg(feature = "metrics")]
     #[inline]
     fn meta_mut(&mut self) -> &mut Meta {
         match self {
@@ -272,7 +286,7 @@ impl MaybeFdLifecycle {
     #[inline]
     pub(crate) fn new(is_fd: bool, kind: OpKind) -> Self {
         let meta = Meta {
-            is_fd,
+            bits: if is_fd { Meta::FD } else { 0 },
             kind,
             #[cfg(feature = "metrics")]
             opcode: NO_TICKS,
@@ -293,6 +307,60 @@ impl MaybeFdLifecycle {
             Lifecycle::Waiting(_, waker) => Some(waker),
             _ => None,
         }
+    }
+
+    /// Whether the kernel may still post a CQE for this op, or read or write its data: every
+    /// state but a final result (`Completed`, `Notified`) and a multishot op whose final CQE is
+    /// in. The driver's shutdown waits for these and never frees the data of one.
+    pub(crate) fn kernel_owned(&self) -> bool {
+        match &self.lifecycle {
+            Lifecycle::Completed(..) | Lifecycle::Notified(_) => false,
+            Lifecycle::Multi(_, state) => !state.finished,
+            _ => true,
+        }
+    }
+
+    /// Take the waker of whoever waits for this op, without waking it, and leave the slot in
+    /// the matching state without a waker: later CQEs then wake nobody. For the driver's
+    /// shutdown, which runs without a runtime to schedule woken tasks on.
+    pub(crate) fn take_waker(&mut self) -> Option<Waker> {
+        let meta = self.lifecycle.meta();
+        match &mut self.lifecycle {
+            Lifecycle::Multi(_, state) => return state.waker.take(),
+            Lifecycle::AwaitNotif(_, waker) => return waker.take(),
+            Lifecycle::Waiting(..) | Lifecycle::WaitingFirst(..) | Lifecycle::WaitingMore(..) => {}
+            _ => return None,
+        }
+        match std::mem::replace(&mut self.lifecycle, Lifecycle::Submitted(meta)) {
+            // A two-step zero-copy op goes back to `Submitted` too: its CQEs then lead to
+            // `CompletedMore` and `Completed`, as for a future that was never polled.
+            Lifecycle::Waiting(_, waker) | Lifecycle::WaitingFirst(_, waker) => Some(waker),
+            Lifecycle::WaitingMore(_, waker, result, flags) => {
+                self.lifecycle = Lifecycle::CompletedMore(meta, result, flags);
+                Some(waker)
+            }
+            // Matched above.
+            _ => unreachable!(),
+        }
+    }
+
+    /// Let the driver's shutdown wait for this op to finish before it cancels the other ops
+    /// (and only cancel it if it is still running at the deadline).
+    pub(crate) fn set_finish_on_shutdown(&mut self) {
+        self.lifecycle.meta_mut().bits |= Meta::FINISH;
+    }
+
+    /// See [`set_finish_on_shutdown`](Self::set_finish_on_shutdown).
+    pub(crate) fn finish_on_shutdown(&self) -> bool {
+        self.lifecycle.meta().bits & Meta::FINISH != 0
+    }
+
+    /// Mark that the shutdown pushed a cancel for this op; `false` if it already had.
+    pub(crate) fn mark_cancelled(&mut self) -> bool {
+        let meta = self.lifecycle.meta_mut();
+        let first = meta.bits & Meta::CANCELLED == 0;
+        meta.bits |= Meta::CANCELLED;
+        first
     }
 
     /// Record the opcode and the driver's tick counter at submit (`metrics` only).
@@ -344,7 +412,7 @@ impl Ref<'_, MaybeFdLifecycle> {
             unsafe {
                 match &*slot {
                     Lifecycle::Waiting(meta, waker) => {
-                        let result = Self::result(res, meta.is_fd);
+                        let result = Self::result(res, meta.is_fd());
                         let waker = std::ptr::read(waker);
                         let meta = *meta;
                         std::ptr::write(slot, Lifecycle::Completed(meta, result, flags));
@@ -353,7 +421,7 @@ impl Ref<'_, MaybeFdLifecycle> {
                         return Completed::default();
                     }
                     Lifecycle::Submitted(meta) => {
-                        let result = Self::result(res, meta.is_fd);
+                        let result = Self::result(res, meta.is_fd());
                         let meta = *meta;
                         std::ptr::write(slot, Lifecycle::Completed(meta, result, flags));
                         return Completed::default();
@@ -436,7 +504,7 @@ impl Ref<'_, MaybeFdLifecycle> {
             };
         }
 
-        let result = Self::result(res, meta.is_fd);
+        let result = Self::result(res, meta.is_fd());
         if more && meta.kind == OpKind::Single {
             trace!(
                 "MONOIO DEBUG[lifecycle]: F_MORE on a single-shot op, flags {}",
@@ -1334,7 +1402,7 @@ mod tests {
         let mut cx = Context::from_waker(&waker);
         let check = |slab: &mut Slab<MaybeFdLifecycle>, key: usize, kind: OpKind| {
             let meta = slab.get(key).unwrap().lifecycle.meta();
-            assert!(meta.is_fd);
+            assert!(meta.is_fd());
             assert_eq!(meta.kind, kind);
         };
 
@@ -1357,7 +1425,7 @@ mod tests {
         );
         check(&mut slab, key, OpKind::Single);
         let done = unsafe { slab.get(key).unwrap().complete(-libc::ECANCELED, 0) };
-        assert!(done.deferred.unwrap().lifecycle.meta().is_fd);
+        assert!(done.deferred.unwrap().lifecycle.meta().is_fd());
 
         // Zero-copy: WaitingFirst -> CompletedMore -> AwaitNotif -> Notified.
         let key = slab.insert(MaybeFdLifecycle::new(true, OpKind::ZeroCopy));
@@ -1379,6 +1447,132 @@ mod tests {
         let key = slab.insert(MaybeFdLifecycle::new(true, OpKind::Multishot));
         unsafe { slab.get(key).unwrap().complete(1, IORING_CQE_F_MORE) };
         check(&mut slab, key, OpKind::Multishot);
+    }
+
+    /// Shutdown: a waker taken out of a waiting single-shot slot is not woken by the CQE, the
+    /// result is still kept, and the slot is no longer kernel-owned once the final CQE is in.
+    #[test]
+    fn shutdown_take_waker_single() {
+        let mut slab = Slab::new();
+        let (waker, woken) = flag_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        // Not polled yet: no waker, in flight.
+        let key = insert_lifecycle(&mut slab);
+        assert!(slab.get(key).unwrap().kernel_owned());
+        assert!(slab.get(key).unwrap().take_waker().is_none());
+
+        // Waiting -> (take) -> final CQE: nobody woken, result kept.
+        assert!(slab.get(key).unwrap().poll_op(&mut cx).is_pending());
+        assert!(slab.get(key).unwrap().take_waker().is_some());
+        assert!(slab.get(key).unwrap().take_waker().is_none(), "taken once");
+        unsafe { slab.get(key).unwrap().complete(5, 0) };
+        assert!(!woken.load(Ordering::SeqCst));
+        assert!(!slab.get(key).unwrap().kernel_owned());
+        match slab.get(key).unwrap().poll_op(&mut cx) {
+            Poll::Ready(meta) => assert_eq!(meta.result.unwrap().into_inner(), 5),
+            Poll::Pending => panic!("completed op is pending"),
+        }
+
+        // WaitingMore -> (take) -> CompletedMore: still in flight until the final CQE.
+        let key = insert_lifecycle(&mut slab);
+        assert!(slab.get(key).unwrap().poll_op(&mut cx).is_pending());
+        unsafe { slab.get(key).unwrap().complete(1, IORING_CQE_F_MORE) };
+        assert!(slab.get(key).unwrap().take_waker().is_some());
+        assert!(slab.get(key).unwrap().kernel_owned());
+        unsafe { slab.get(key).unwrap().complete(0, 0) };
+        assert!(!woken.load(Ordering::SeqCst));
+        assert!(!slab.get(key).unwrap().kernel_owned());
+        assert!(slab.get(key).unwrap().poll_op(&mut cx).is_ready());
+
+        // A dropped op stays kernel-owned (and keeps its data) until its CQE.
+        let key = insert_lifecycle(&mut slab);
+        let mut data = Some([7u64; 2]);
+        slab.get(key).unwrap().drop_op(&mut data);
+        assert!(data.is_none());
+        assert!(slab.get(key).unwrap().kernel_owned());
+        assert!(slab.get(key).unwrap().take_waker().is_none());
+        let done = unsafe { slab.get(key).unwrap().complete(-libc::ECANCELED, 0) };
+        assert!(done.deferred.is_some());
+        assert!(slab.get(key).is_none());
+    }
+
+    /// Shutdown, zero-copy: a taken `WaitingFirst` waker goes back to `Submitted` (in flight
+    /// until the notification), and a taken `AwaitNotif` waker is not woken by it.
+    #[test]
+    fn shutdown_take_waker_zero_copy() {
+        let mut slab = Slab::new();
+        let (waker, woken) = flag_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        let key = insert_zc(&mut slab);
+        assert!(slab.get(key).unwrap().poll_zc_first(&mut cx).is_pending());
+        assert!(slab.get(key).unwrap().take_waker().is_some());
+        unsafe { slab.get(key).unwrap().complete(42, IORING_CQE_F_MORE) };
+        assert!(!woken.load(Ordering::SeqCst));
+        assert!(
+            slab.get(key).unwrap().kernel_owned(),
+            "the notification is still due"
+        );
+        unsafe { slab.get(key).unwrap().complete(0, IORING_CQE_F_NOTIF) };
+        assert!(!slab.get(key).unwrap().kernel_owned());
+
+        let key = insert_zc(&mut slab);
+        assert!(slab.get(key).unwrap().poll_zc_first(&mut cx).is_pending());
+        unsafe { slab.get(key).unwrap().complete(42, IORING_CQE_F_MORE) };
+        assert!(woken.swap(false, Ordering::SeqCst));
+        assert!(slab.get(key).unwrap().poll_zc_first(&mut cx).is_ready());
+        assert!(slab.get(key).unwrap().poll_zc_notif(&mut cx).is_pending());
+        assert!(slab.get(key).unwrap().kernel_owned());
+        assert!(slab.get(key).unwrap().take_waker().is_some());
+        unsafe { slab.get(key).unwrap().complete(0, IORING_CQE_F_NOTIF) };
+        assert!(!woken.load(Ordering::SeqCst));
+        assert!(!slab.get(key).unwrap().kernel_owned());
+    }
+
+    /// Shutdown, multishot: the poller's waker can be taken, and the op is kernel-owned until
+    /// its final CQE.
+    #[test]
+    fn shutdown_take_waker_multishot() {
+        let mut slab = Slab::new();
+        let (waker, woken) = flag_waker();
+        let mut cx = Context::from_waker(&waker);
+        let key = slab.insert(MaybeFdLifecycle::new(false, OpKind::Multishot));
+        assert!(slab.get(key).unwrap().poll_multi(&mut cx).is_pending());
+        assert!(slab.get(key).unwrap().take_waker().is_some());
+        unsafe { slab.get(key).unwrap().complete(1, IORING_CQE_F_MORE) };
+        assert!(!woken.load(Ordering::SeqCst));
+        assert!(slab.get(key).unwrap().kernel_owned());
+        unsafe { slab.get(key).unwrap().complete(-libc::ECANCELED, 0) };
+        assert!(!slab.get(key).unwrap().kernel_owned());
+    }
+
+    /// The shutdown marks (finish, cancelled) live in the meta: kept across transitions and
+    /// independent of the fd bit.
+    #[test]
+    fn shutdown_marks_survive_transitions() {
+        let (waker, _woken) = flag_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut slab = Slab::new();
+        for is_fd in [false, true] {
+            let key = slab.insert(MaybeFdLifecycle::new(is_fd, OpKind::Single));
+            assert!(!slab.get(key).unwrap().finish_on_shutdown());
+            slab.get(key).unwrap().set_finish_on_shutdown();
+            assert!(slab.get(key).unwrap().poll_op(&mut cx).is_pending());
+            assert!(slab.get(key).unwrap().finish_on_shutdown());
+            assert!(slab.get(key).unwrap().mark_cancelled());
+            assert!(
+                !slab.get(key).unwrap().mark_cancelled(),
+                "only the first mark counts"
+            );
+            slab.get(key).unwrap().take_waker();
+            assert!(slab.get(key).unwrap().finish_on_shutdown());
+            assert_eq!(slab.get(key).unwrap().lifecycle.meta().is_fd(), is_fd);
+            unsafe { slab.get(key).unwrap().complete(-libc::ECANCELED, 0) };
+            assert!(slab.get(key).unwrap().finish_on_shutdown());
+            assert_eq!(slab.get(key).unwrap().lifecycle.meta().is_fd(), is_fd);
+            assert!(slab.get(key).unwrap().poll_op(&mut cx).is_ready());
+        }
     }
 
     struct Counting(std::rc::Rc<std::cell::Cell<usize>>);
