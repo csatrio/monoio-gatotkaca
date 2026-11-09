@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Checks for the `tokio` shim (tokio-shim/, tokio-shim-macros/). Builds only, no tests: the shim's tests
+# run in scripts/check.sh (cargo test --workspace, under the test lock).
+#   1. every feature builds alone (a `cargo hack --each-feature`), plus the combinations that share code;
+#   2. cargo fmt / clippy -D warnings for the two packages, all targets, every feature;
+#   3. cargo doc builds (broken intra-doc links to items that arrive with SH-NET/SH-RT/SH-FS only warn);
+#   4. cargo deny: licenses and banned crates (native-tls, openssl, mio);
+#   5. vendored files: "verbatim" files equal upstream tokio 1.54.1, patched ones carry `gk:`, manifest current;
+#   6. tree guard for the shim: one `tokio`, the workspace path package, no registry tokio, no tokio-util etc.
+set -uo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+root="$(cd "$here/../.." && pwd)"
+if [ -f "$here/../lib/common.sh" ]; then . "$here/../lib/common.sh"; else
+  case ":$PATH:" in *":$HOME/.cargo/bin:"*) ;; *) PATH="$HOME/.cargo/bin:$PATH" ;; esac
+  gk_ok()   { printf 'ok   %s\n' "$*" >&2; }
+  gk_warn() { printf 'warn %s\n' "$*" >&2; }
+  gk_fail() { printf 'FAIL %s\n' "$*" >&2; }
+fi
+cd "$root" || exit 1
+rc=0
+fail() { gk_fail "$*"; rc=1; }
+
+# 1. feature matrix
+features=(fs io-util io-std macros net process rt rt-multi-thread signal sync test-util time
+          parking_lot tracing stats taskdump gk gk-udp-zc full)
+combos=("io-util,sync" "macros,rt-multi-thread" "sync,signal" "net,time,rt,io-util")
+if cargo check -q -p tokio --no-default-features 2>/dev/null; then gk_ok "tokio: no features"; else fail "tokio: no features"; fi
+for f in "${features[@]}" "${combos[@]}"; do
+  if out="$(cargo check -q -p tokio --no-default-features --features "$f" 2>&1)"; then gk_ok "tokio: features $f"
+  else fail "tokio: features $f"; printf '%s\n' "$out" | head -n 20 >&2; fi
+done
+if cargo check -q -p tokio-macros 2>/dev/null; then gk_ok "tokio-macros builds"; else fail "tokio-macros"; fi
+
+# 2. fmt and clippy
+if cargo fmt -p tokio -p tokio-macros -- --check >/dev/null 2>&1; then gk_ok "fmt (tokio, tokio-macros)"; else fail "fmt (tokio, tokio-macros): run cargo fmt -p tokio -p tokio-macros"; fi
+if cargo clippy -q -p tokio -p tokio-macros --all-targets --features full -- -D warnings 2>&1 | grep -E '^(error|warning)' >&2; then
+  fail "clippy -D warnings"; else gk_ok "clippy -D warnings (tokio, tokio-macros)"; fi
+for f in "" sync io-util; do
+  if cargo clippy -q -p tokio --all-targets --no-default-features ${f:+--features "$f"} -- -D warnings 2>&1 | grep -E '^(error|warning)' >&2; then
+    fail "clippy -D warnings, features '${f:-none}'"; fi
+done
+
+# 3. docs
+if out="$(cargo doc -q -p tokio -p tokio-macros --no-deps --features full 2>&1)"; then
+  n="$(printf '%s\n' "$out" | grep -c '^warning')"
+  [ "$n" -gt 0 ] && gk_warn "cargo doc: $n warnings (links to modules that are not implemented yet)"
+  gk_ok "cargo doc"
+else fail "cargo doc"; printf '%s\n' "$out" | head -n 20 >&2; fi
+
+# 4. cargo deny
+if command -v cargo-deny >/dev/null 2>&1; then
+  if cargo deny --config tokio-shim/deny.toml --manifest-path tokio-shim/Cargo.toml check licenses bans >/dev/null 2>&1; then gk_ok "cargo deny (licenses, bans)"
+  else fail "cargo deny"; cargo deny --config tokio-shim/deny.toml --manifest-path tokio-shim/Cargo.toml check licenses bans 2>&1 | grep -E '^(error|warning)' -A6 | head -n 30 >&2; fi
+else gk_warn "cargo-deny not installed: licenses/bans not checked (cargo install cargo-deny)"; fi
+
+# 5. vendored files
+if python3 -I tokio-shim/scripts/vendor.py check; then gk_ok "vendored tokio files match the manifest"; else fail "vendor.py check"; fi
+if git diff --quiet -- tokio-shim/vendor-tokio.toml 2>/dev/null; then :; else gk_warn "vendor-tokio.toml has uncommitted changes"; fi
+
+# 6. tree guard
+tokios="$(cargo tree --workspace -e normal,build,dev --prefix none --format '{p}' 2>/dev/null | grep -E '^tokio v' | sort -u)"
+n="$(printf '%s\n' "$tokios" | grep -c .)"
+if [ "$n" -eq 1 ] && printf '%s\n' "$tokios" | grep -q 'tokio-shim)'; then gk_ok "tree: one tokio, the shim ($tokios)"
+else fail "tree: expected exactly one tokio, the workspace shim; got: $tokios"; fi
+bad="$(cargo tree -p tokio -e normal,build --prefix none --format '{p}' 2>/dev/null | grep -E '^(mio|tokio-util|tokio-stream|tower-service|native-tls|openssl) ' | sort -u)"
+if [ -z "$bad" ]; then gk_ok "tree: the shim pulls none of mio, tokio-util, tokio-stream, tower-service, native-tls, openssl"
+else fail "tree: forbidden dependencies of the shim: $bad"; fi
+
+[ $rc = 0 ] && gk_ok "shim-build: all checks passed" || gk_fail "shim-build: FAILED"
+exit $rc

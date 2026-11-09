@@ -1,0 +1,88 @@
+[package]
+# The shim is a package literally named `tokio`: dependencies name the crate `tokio` themselves, so only
+# `[patch.crates-io] tokio = ...` in the root workspace can replace it. The version `1.54.1+gk.N` is the
+# tokio release whose API it matches (build metadata is ignored by Cargo resolution), `N` counts shim
+# revisions on that base. It must stay >= the highest `tokio` requirement in the tree (tokio-util: >= 1.51).
+name = "tokio"
+version = "1.54.1+gk.1"
+edition = "2021"
+rust-version = "1.85"
+authors = ["Tokio Contributors <team@tokio.rs>", "csatrio"]
+license = "MIT"
+# Private: the name `tokio` belongs to the tokio project on crates.io. Consumed only through git/path [patch].
+publish = false
+description = "tokio-compatible API over the monoio-gatotkaca io_uring runtime (private shim; vendors tokio 1.54.1 io/sync/macros code, MIT)"
+
+[features]
+# As tokio: nothing by default.
+default = []
+
+# Every feature that any crate in the dependency tree requests must exist, even when it has no content
+# (Cargo fails resolution otherwise). Features that need engine work (net, time, rt, fs, signal) are
+# declared now and filled by SH-NET, SH-RT and SH-FS.
+full = [
+  "fs",
+  "io-util",
+  "io-std",
+  "macros",
+  "net",
+  "parking_lot",
+  "process",
+  "rt",
+  "rt-multi-thread",
+  "signal",
+  "sync",
+  "time",
+]
+
+fs = []
+io-util = ["bytes"]
+# stdin, stdout, stderr
+io-std = []
+macros = ["tokio-macros"]
+net = ["libc"]
+# stub module whose items panic with a clear message (not used by the kept scope)
+process = ["bytes", "libc"]
+rt = []
+rt-multi-thread = ["rt"]
+signal = ["libc", "monoio/signal"]
+sync = []
+test-util = ["rt", "sync", "time"]
+time = []
+# accepted so that dependents resolve; no content
+parking_lot = ["dep:parking_lot"]
+tracing = []
+stats = []
+taskdump = []
+
+# Shim-only extensions (cfg'd away in salvo for real-tokio builds): kTLS, owned fs mode, bind_per_core
+# re-exports under `tokio::gk`.
+gk = []
+# Public UDP `send_msg_zc` (Z2).
+gk-udp-zc = ["gk"]
+
+[dependencies]
+monoio = { package = "adaptif-gatotkaca-monoio", path = "../monoio", default-features = false, features = ["sync", "min-kernel-6-13"] }
+tokio-macros = { path = "../tokio-shim-macros", version = "2.7.2", optional = true }
+pin-project-lite = "0.2.11"
+bytes = { version = "1.2.1", optional = true }
+libc = { version = "0.2.168", optional = true }
+parking_lot = { version = "0.12.0", optional = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+  # unstable tokio features referenced by the vendored cfg_* macros; the shim never enables them
+  'cfg(feature, values("io-uring", "schedule-latency"))',
+  'cfg(fuzzing)',
+  'cfg(loom)',
+  'cfg(tokio_no_parking_lot)',
+  'cfg(tokio_unstable)',
+  'cfg(tokio_internal_mt_counters)',
+  'cfg(tokio_allow_from_blocking_fd)',
+  'cfg(target_os, values("cygwin"))',
+] }
+
+[dev-dependencies]
+# `futures` is used by the vendored unit tests (`src/tokio_test`). The real `tokio-test` is not used:
+# it needs the full `time` module (SH-RT).
+futures = { version = "0.3", default-features = false, features = ["std", "async-await", "executor"] }

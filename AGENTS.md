@@ -12,6 +12,7 @@ Monoio (published as `adaptif-gatotkaca-monoio`, library name `monoio`): a strip
   - How to run: `setup.sh` (worktrees and builds in `target/xversion`), then `VARIANTS="base:server new:server new:best" run.sh <rounds>`; the wakeup benchmark is `target/xversion/b-<v>/t-sync/release/wake`.
   - Results: `docs/performance-improvement/BASELINE.md` (fork `best` against the base: +17% at 8 connections, +30% at 2000).
 - `monoio-macros/`: separate proc-macro crate (package `adaptif-gatotkaca-monoio-macros`; proc macros cannot live in the runtime crate, so it is published first): proc macros `#[monoio::main]`, `#[monoio::test]`, `#[monoio::test_all]`, and `select!` internals.
+- `tokio-shim/` (package `tokio`, version `1.54.1+gk.N`) and `tokio-shim-macros/` (package `tokio-macros`): the private tokio-compatible API over this runtime, wired into dependent trees with `[patch.crates-io]`; both `publish = false`. Vendors tokio 1.54.1 `io`/`sync`/macros code (MIT; `vendor-tokio.toml`, `tokio-shim/README.md`). Do not edit vendored files without a `gk:` marker and a `scripts/vendor.py manifest` run. Check: `scripts/check/shim-build.sh`.
 - `examples/`: unpublished crate, built with default features off. Run one with `cargo run -p monoio-examples --example echo`. Examples: accept, builder, channel, echo, echo-tfo, join, macro, proxy, tcp_uring, timer, timer-select, uds, tls-{rustls,native}-{server,client} (certs in `monoio/tests/certs`).
 
 ## Commands
@@ -23,7 +24,7 @@ Monoio (published as `adaptif-gatotkaca-monoio`, library name `monoio`): a strip
 
 ## Core concepts
 - **Thread-per-core.** Each thread owns one `Runtime`. Tasks are `!Send`; thread-local state is fine. `monoio::spawn` runs on the current thread only. Use it for IO-bound servers, not for unbalanced CPU work.
-- **Ownership-based IO ("async rent").** Calls take the buffer by value and return it: `let (res, buf) = stream.read(buf).await;`. The kernel may touch the buffer after the future is dropped, so borrowed buffers are unsound. Buffers implement `IoBuf`/`IoBufMut` (`IoVecBuf`/`IoVecBufMut` for vectored IO). Do not expect Tokio's `AsyncRead`/`AsyncWrite`; there is no compat layer.
+- **Ownership-based IO ("async rent").** Calls take the buffer by value and return it: `let (res, buf) = stream.read(buf).await;`. The kernel may touch the buffer after the future is dropped, so borrowed buffers are unsound. Buffers implement `IoBuf`/`IoBufMut` (`IoVecBuf`/`IoVecBufMut` for vectored IO). The runtime crate itself has no Tokio `AsyncRead`/`AsyncWrite`; the Tokio-compatible API is the separate `tokio-shim` package.
 - **Traits.** `AsyncReadRent`, `AsyncWriteRent` and their `*Ext` traits (`read_exact`, `write_all`, ...). They use async-fn-in-trait / `impl Future` returns, not GAT or `poll_*`.
 - **Cancellation.** Dropping a future cannot reliably stop an in-flight op (and with `async-cancel` only tries to). For timeouts use the `Cancelable*` traits:
   ```rust

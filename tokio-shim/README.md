@@ -1,0 +1,63 @@
+# tokio-shim: the `tokio` package over monoio-gatotkaca
+
+A package literally named **`tokio`** (version `1.54.1+gk.N`, `publish = false`) that replaces crates.io
+tokio in a dependency tree via `[patch.crates-io]`. hyper, hyper-util, h2, tokio-util, tokio-rustls,
+tokio-tungstenite, quinn, tus and salvo keep their `tokio::…` code. **Private: never publish it**
+(the name belongs to the tokio project).
+
+`tokio-shim-macros/` is the matching `tokio-macros` (2.7.2, vendored verbatim, `publish = false`).
+
+## Wiring (downstream workspace, e.g. salvo-zc)
+
+```toml
+[patch.crates-io]
+tokio        = { git = "ssh://git@github.com/csatrio/monoio-gatotkaca-zc.git", tag = "tokio-shim-v1.54.1-gk.1" }
+tokio-macros = { git = "ssh://git@github.com/csatrio/monoio-gatotkaca-zc.git", tag = "tokio-shim-v1.54.1-gk.1" }
+```
+
+* Pin a **tag**, never a branch. Only the root workspace's `[patch]` counts: every downstream workspace
+  repeats the two lines.
+* Local development: the same two keys with `path = "…/monoio-gatotkaca-zc/tokio-shim"` and
+  `"…/tokio-shim-macros"` in an uncommitted `.cargo/config.toml` `[patch.crates-io]` table.
+* Tree guard: `cargo tree -i tokio` lists exactly one `tokio`, with the shim as its source.
+* This workspace patches itself the same way (root `Cargo.toml`), so anything built here that depends on
+  `tokio` uses the shim.
+* The version satisfies every `tokio` requirement in the tree (tokio-util needs `>= 1.51`). `+gk.N` counts
+  shim revisions on the 1.54.1 base (Cargo ignores build metadata when resolving).
+
+## What is in it
+
+| Module | State | Source |
+|---|---|---|
+| `io` traits and utilities (`AsyncRead`, `AsyncWrite`, `AsyncBufRead`, `AsyncSeek`, `ReadBuf`, `Interest`, `Ready`, `split`, `copy*`, `duplex`, `BufReader`/`BufWriter`/`BufStream`, Ext traits, `empty`/`sink`/`repeat`) | done | vendored tokio 1.54.1 |
+| `sync` (`mpsc`, `oneshot`, `watch`, `broadcast`, `Mutex`, `RwLock`, `Semaphore`, `Notify`, `Barrier`, `OnceCell`, `SetOnce`, `AtomicWaker`) | done | vendored tokio 1.54.1 |
+| `select!`, `join!`, `try_join!`, `pin!`, `ready!` | done | vendored tokio 1.54.1 |
+| `#[main]`, `#[test]` | re-exported; they expand to `tokio::runtime::Builder`, so they work with SH-RT | tokio-macros 2.7.2 |
+| `time` | stage 1: the engine's items under tokio's names; `Send`/paused clock/method parity with SH-RT | engine |
+| `task::coop` | placeholder (always has budget) until SH-RT | shim |
+| `net` | empty, SH-NET | |
+| `runtime`, `task` (`spawn`, `JoinHandle`, `JoinSet`, `LocalSet`), `signal`, `io-std` | empty, SH-RT | |
+| `fs` | empty, SH-FS | |
+| `process` | never implemented (feature exists so dependents resolve) | |
+| `gk` (feature) | shim-only extensions (kTLS, owned fs mode, `bind_per_core`), filled by their tasks | |
+
+Every feature any crate in the tree requests exists (`full`, `fs`, `io-util`, `io-std`, `macros`, `net`,
+`process`, `rt`, `rt-multi-thread`, `signal`, `sync`, `test-util`, `time`, `parking_lot`, `tracing`,
+`stats`, `taskdump`), even when it has no content yet: Cargo fails resolution otherwise. Shim-only:
+`gk`, `gk-udp-zc`.
+
+## Vendoring and licence
+
+Vendored code is tokio, MIT, Copyright (c) Tokio Contributors: `LICENSE-MIT-TOKIO`, the repository's
+`NOTICE` and `LICENSE-THIRD-PARTY`. Original headers stay in every file, local edits are marked `gk:`.
+`vendor-tokio.toml` pins the upstream tag and commit and lists each vendored file as `verbatim` or
+`patched`, plus the files that are deliberately not vendored. `python3 -I scripts/vendor.py check`
+verifies it against the upstream tag (`TOKIO_REPO`, default `/home/csatrio/rust-dev/tokio`);
+`manifest` regenerates the file list. Re-vendor on the triggers in `recon/fork/02-tokio-shim.md` §7–§9.
+
+## Checks
+
+`scripts/check/shim-build.sh` (every feature alone, fmt, clippy `-D warnings`, doc, cargo deny, vendoring
+manifest, shim tree guard). `scripts/check.sh` runs the unit tests (vendored `sync`, `util`, `io`) and
+`tests/vendored_smoke.rs` with the rest of the workspace under the test lock. The tokio test subset and
+the dependency suites arrive with SH-VALIDATE.

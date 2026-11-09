@@ -1,0 +1,23 @@
+[package]
+# Vendored verbatim from tokio-macros 2.7.2 (MIT, see LICENSE-MIT-TOKIO and ../tokio-shim/vendor-tokio.toml).
+# The package keeps the upstream name so that `[patch.crates-io] tokio-macros` replaces it for
+# every crate in the tree; it is never published (publish = false).
+name = "tokio-macros"
+version = "2.7.2+gk.1"
+edition = "2021"
+rust-version = "1.85"
+authors = ["Tokio Contributors <team@tokio.rs>", "csatrio"]
+license = "MIT"
+publish = false
+description = "Tokio's proc macros, vendored for the monoio-gatotkaca `tokio` shim. Private, not published."
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1.0.60"
+quote = "1"
+syn = { version = "3.0", features = ["full"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tokio_unstable)'] }

@@ -1,0 +1,20 @@
+# cargo-deny config for the shim (scripts/check/shim-build.sh): licenses and banned crates.
+#   cargo deny --config tokio-shim/deny.toml --manifest-path tokio-shim/Cargo.toml check licenses bans
+[graph]
+all-features = true
+
+[licenses]
+allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "Unicode-3.0", "BSD-3-Clause", "ISC", "Zlib"]
+confidence-threshold = 0.9
+unused-allowed-license = "allow"
+
+[bans]
+multiple-versions = "allow"
+deny = [
+  # TLS is rustls + kTLS only
+  { name = "native-tls" },
+  { name = "openssl" },
+  { name = "openssl-sys" },
+  # the shim replaces tokio's mio-based driver; it must never pull it back in
+  { name = "mio" },
+]

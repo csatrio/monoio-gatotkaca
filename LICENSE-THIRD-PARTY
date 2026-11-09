@@ -30,6 +30,8 @@ THE SOFTWARE.
 
 Tokio
 https://github.com/tokio-rs/tokio/blob/master/LICENSE
+(also vendored in tokio-shim/ and tokio-shim-macros/: Tokio 1.54.1 io/sync/macros code, tokio-macros 2.7.2
+and tokio-test 0.4.6; files and local edits are listed in tokio-shim/vendor-tokio.toml)
 
 Copyright (c) 2021 Tokio Contributors
 
