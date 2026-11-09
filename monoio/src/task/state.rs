@@ -1,10 +1,13 @@
 use std::{
     fmt,
-    sync::atomic::{
-        AtomicUsize,
-        Ordering::{AcqRel, Acquire},
-    },
+    sync::atomic::Ordering::{AcqRel, Acquire},
 };
+
+// loom's atomic under `--cfg loom`, for the model tests in `task::loom_tests`.
+#[cfg(loom)]
+use loom::sync::atomic::AtomicUsize;
+#[cfg(not(loom))]
+use std::sync::atomic::AtomicUsize;
 
 pub(crate) struct State(AtomicUsize);
 

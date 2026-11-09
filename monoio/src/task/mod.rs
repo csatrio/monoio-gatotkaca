@@ -53,6 +53,9 @@ use self::raw::RawTask;
 
 mod state;
 
+#[cfg(all(test, loom))]
+mod loom_tests;
+
 mod waker;
 
 use std::{future::Future, marker::PhantomData, ptr::NonNull};
