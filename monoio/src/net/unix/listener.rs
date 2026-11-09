@@ -175,6 +175,12 @@ impl std::fmt::Debug for UnixListener {
 }
 
 impl IntoRawFd for UnixListener {
+    /// Returns the fd without closing it. An armed multishot accept is dropped first.
+    ///
+    /// # Panics
+    /// Panics while another handle still holds the fd: an op dropped in flight, or a multishot
+    /// accept (`accept_multi`, or `accept_batch`'s, whose cancel completes only later).
+    /// [`UnixListener::try_into_raw_fd`] gives the listener back instead.
     #[inline]
     fn into_raw_fd(self) -> RawFd {
         let mut this = ManuallyDrop::new(self);
@@ -189,6 +195,37 @@ impl IntoRawFd for UnixListener {
         // Fails while a multishot accept (`accept_multi`, `accept_batch`) still holds the fd.
         fd.try_unwrap()
             .expect("unexpected multiple reference to rawfd")
+    }
+}
+
+impl UnixListener {
+    /// Takes the fd out without closing it, if nothing else holds it; otherwise gives the
+    /// listener back unchanged (with its `accept_batch` accept and the connections it queued).
+    /// Never panics.
+    ///
+    /// `Ok(fd)` when this is the last handle: no op dropped in flight (or `accept_multi` stream)
+    /// still holds the file (such an op lets go of it when the runtime reaps its final
+    /// completion), and no `accept_batch` accept is armed (an ended one is dropped). The
+    /// readiness polls are released and a fixed slot leaves its table first, as in
+    /// [`into_raw_fd`](IntoRawFd::into_raw_fd), so the engine never touches the fd again: the
+    /// caller owns it and must close it. Unlike `into_raw_fd` this never cancels an armed
+    /// `accept_batch` accept: it returns `Err` then, also in the rare case where the kernel
+    /// had already ended that accept but the runtime had not taken its last completion yet.
+    pub fn try_into_raw_fd(self) -> Result<RawFd, Self> {
+        if self.fd.is_direct() || !self.batch.release_if_finished() {
+            return Err(self);
+        }
+        let mut this = ManuallyDrop::new(self);
+        // The std listener only borrows the fd: give it up without closing it (as `Drop`).
+        let _ = this.sys_listener.take().map(IntoRawFd::into_raw_fd);
+        // SAFETY: `this` is never used or dropped again; `fd` and `batch` are moved out exactly
+        // once here, and `sys_listener` is `None` (owns nothing), so nothing is dropped twice
+        // or leaked.
+        let (fd, batch) = unsafe { (std::ptr::read(&this.fd), std::ptr::read(&this.batch)) };
+        // No accept is left in `batch` (checked above), so it holds no handle on `fd`.
+        drop(batch);
+        // A fresh acceptor is equal to the dropped idle one.
+        fd.try_unwrap().map_err(Self::from_shared_fd)
     }
 }
 

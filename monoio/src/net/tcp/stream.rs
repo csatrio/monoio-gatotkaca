@@ -246,8 +246,9 @@ impl TcpStream {
     /// [`set_tcp_keepalive`](Self::set_tcp_keepalive): a synchronous call cannot wait for a
     /// ring completion; options set on the listener are inherited instead), and
     /// [`peer_addr`](Self::peer_addr) unless the accept reported it.
-    /// [`as_raw_fd`](AsRawFd::as_raw_fd) returns `-1`, and
-    /// [`into_raw_fd`](IntoRawFd::into_raw_fd) panics.
+    /// [`as_raw_fd`](AsRawFd::as_raw_fd) returns `-1`,
+    /// [`into_raw_fd`](IntoRawFd::into_raw_fd) panics and
+    /// [`try_into_raw_fd`](Self::try_into_raw_fd) gives the stream back.
     ///
     /// A direct-only value is bound to the runtime (ring) that made it: moved to another runtime
     /// (`sync` feature) its ops fail with `EBADF` there, as it has no fd to fall back on.
@@ -255,6 +256,24 @@ impl TcpStream {
     /// [`TcpListener::accept_direct`]: crate::net::TcpListener::accept_direct
     pub fn is_direct(&self) -> bool {
         self.fd.is_direct()
+    }
+
+    /// Takes the fd out without closing it, if nothing else holds it; otherwise gives the stream
+    /// back unchanged. Never panics.
+    ///
+    /// `Ok(fd)` exactly when [`into_raw_fd`](IntoRawFd::into_raw_fd) would succeed: this is the
+    /// last handle (no op dropped in flight still holds the file; such an op lets go of it when
+    /// the runtime reaps its final completion, usually within a round or two). The
+    /// readiness polls are released and a fixed slot leaves its table first, as in
+    /// `into_raw_fd`, so the engine never touches the fd again: the caller owns it and must close
+    /// it. A direct-only stream ([`is_direct`](Self::is_direct)) has no fd: `Err`.
+    pub fn try_into_raw_fd(self) -> Result<RawFd, Self> {
+        let TcpStream { fd, meta } = self;
+        match fd.try_unwrap() {
+            // `meta`'s socket only borrows the fd: its drop gives it up without closing.
+            Ok(raw) => Ok(raw),
+            Err(fd) => Err(TcpStream { fd, meta }),
+        }
     }
 
     /// Wait until the socket is ready for any of `interest` and return the set bits (tokio's
@@ -536,13 +555,14 @@ impl IntoRawFd for TcpStream {
     /// Returns the fd without closing it. A registered stream leaves the fixed file table.
     ///
     /// # Panics
-    /// Panics if the stream is direct-only ([`is_direct`](TcpStream::is_direct)): it has no fd.
+    /// Panics if the stream is direct-only ([`is_direct`](TcpStream::is_direct)): it has no fd;
+    /// and while an op dropped in flight still holds the fd (until the runtime reaped its final
+    /// completion). [`TcpStream::try_into_raw_fd`] gives the stream back in both cases instead.
     #[inline]
     fn into_raw_fd(self) -> RawFd {
         assert!(!self.fd.is_direct(), "a direct-only TcpStream has no fd");
-        self.fd
-            .try_unwrap()
-            .expect("unexpected multiple reference to rawfd")
+        self.try_into_raw_fd()
+            .unwrap_or_else(|_| panic!("unexpected multiple reference to rawfd"))
     }
 }
 impl AsRawFd for TcpStream {

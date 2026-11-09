@@ -317,11 +317,30 @@ impl AsWriteFd for UnixStream {
 }
 
 impl IntoRawFd for UnixStream {
+    /// Returns the fd without closing it.
+    ///
+    /// # Panics
+    /// Panics while an op dropped in flight still holds the fd (until the runtime reaped its
+    /// final completion), and for a direct-only file (no fd).
+    /// [`UnixStream::try_into_raw_fd`] gives the stream back instead.
     #[inline]
     fn into_raw_fd(self) -> RawFd {
-        self.fd
-            .try_unwrap()
-            .expect("unexpected multiple reference to rawfd")
+        self.try_into_raw_fd()
+            .unwrap_or_else(|_| panic!("unexpected multiple reference to rawfd"))
+    }
+}
+
+impl UnixStream {
+    /// Takes the fd out without closing it, if nothing else holds it; otherwise gives the stream
+    /// back unchanged. Never panics.
+    ///
+    /// `Ok(fd)` exactly when [`into_raw_fd`](IntoRawFd::into_raw_fd) would succeed: this is the
+    /// last handle (no op dropped in flight still holds the file; such an op lets go of it when
+    /// the runtime reaps its final completion, usually within a round or two). The readiness
+    /// polls are released and a fixed slot leaves its table first, as in `into_raw_fd`, so the
+    /// engine never touches the fd again: the caller owns it and must close it. A direct-only file has no fd: `Err`.
+    pub fn try_into_raw_fd(self) -> Result<RawFd, Self> {
+        self.fd.try_unwrap().map_err(|fd| Self { fd })
     }
 }
 

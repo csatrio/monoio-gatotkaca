@@ -452,7 +452,21 @@ impl SharedFd {
     /// Take the fd out without closing it (`into_raw_fd`), if this is the only handle.
     ///
     /// The readiness polls are released and a fixed slot leaves its table first (both on their
-    /// ring). A direct-only file has no fd: `Err`.
+    /// ring). A direct-only file has no fd: `Err`. Never panics: the public `try_into_raw_fd`
+    /// methods are this, and `into_raw_fd` panics on its `Err`.
+    ///
+    /// The fd handed out is never closed or named by the engine again: `released` stops the
+    /// close of `Inner`'s drop, no op data holds a handle (it would keep the count above 1),
+    /// and what the readiness polls keep names the file by fd/slot only and is cancelled by
+    /// `user_data`, never closed.
+    ///
+    /// With `sync` the check and the take are one atomic step, `Arc::try_unwrap`: a
+    /// compare-exchange of the count from 1 to 0, then an acquire fence, so every other
+    /// handle's last use happens before we own `Inner`. The count cannot rise meanwhile: the
+    /// caller owns `self`, and a new handle is only ever cloned from an existing one, so with
+    /// a count of 1 there is none to clone from. The other handles (data of ops dropped in
+    /// flight, possibly reaped on another thread) can only go away; until the last one has, this
+    /// returns `Err(self)` unchanged.
     pub(crate) fn try_unwrap(self) -> Result<RawFd, Self> {
         if self.is_direct() {
             return Err(self);

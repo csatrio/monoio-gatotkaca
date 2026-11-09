@@ -311,6 +311,22 @@ impl BatchAcceptor {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Drop the accept if it ended, which lets go of its handle on the listener's fd; `true` if
+    /// no accept is left. An ended accept holds no connection and no error (`is_finished`), and
+    /// the next `accept` would replace it anyway, so dropping it changes nothing visible. One
+    /// still armed (or with an error to report) is kept: `false`.
+    pub(crate) fn release_if_finished(&self) -> bool {
+        let mut state = self.lock();
+        match &state.op {
+            None => true,
+            Some(op) if op.is_finished() => {
+                state.op = None;
+                true
+            }
+            Some(_) => false,
+        }
+    }
+
     /// Accept at least one and up to `max` connections on `fd` (see
     /// `AcceptMultiOp::poll_batch`). Never returns `Ok(0)`.
     pub(crate) async fn accept(
