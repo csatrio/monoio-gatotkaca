@@ -29,12 +29,13 @@
 //!   workers. The same holds for [`Handle::block_on`] from any thread that is not a worker.
 //! - **Current-thread** ([`Builder::new_current_thread`]): no worker threads. Tasks run on the
 //!   ring of the thread inside `block_on`, only while it is inside; spawns from other threads
-//!   (or from this one outside `block_on`) wait in a queue that every running `block_on` is
-//!   woken for and the first one drains. Tasks stay on the thread that first ran them (unlike
-//!   tokio, whose single core moves between threads): a task spawned inside `block_on` on
-//!   thread B runs only while B is inside a `block_on` of the runtime, and if the runtime shuts
-//!   down while B is outside, the task is cancelled at B's next compat `block_on` (or dropped
-//!   uncancelled when B exits).
+//!   (or from this one outside `block_on`) wait in a queue drained by the oldest running
+//!   `block_on` (the next one takes over when it returns; a `block_on` whose future is ready
+//!   takes none). Tasks stay on the thread that first ran them, the one that spawned or drained
+//!   them (unlike tokio, whose single core moves between threads): such a task on thread B runs
+//!   only while B is inside a `block_on` of the runtime. If the runtime shuts down meanwhile,
+//!   the task is cancelled at B's next compat `block_on` (or dropped uncancelled when B exits);
+//!   if B is inside its `block_on` then, the task runs until that `block_on` returns.
 //! - **Shutdown** (dropping the [`Runtime`], [`Runtime::shutdown_timeout`],
 //!   [`Runtime::shutdown_background`]): every task placed by [`spawn`] is cancelled (its future
 //!   dropped on its worker; its `JoinHandle` gives a cancelled `JoinError`), and so is every
@@ -337,6 +338,7 @@ impl Builder {
         Ok(Runtime {
             handle: Handle { inner: shared },
             launched: None,
+            shut_down: false,
         })
     }
 
@@ -400,6 +402,7 @@ impl Builder {
         Ok(Runtime {
             handle: Handle { inner: shared },
             launched: Some(launched),
+            shut_down: false,
         })
     }
 }
@@ -442,7 +445,8 @@ enum Kind {
 #[derive(Default)]
 struct Inject {
     tasks: Vec<Placed>,
-    /// The wakers of the `block_on`s draining this queue (any thread), by `block_on` id.
+    /// The wakers of the running `block_on`s (any thread), by `block_on` id, oldest first; the
+    /// first one drains the queue.
     wakers: Vec<(u64, Waker)>,
 }
 
@@ -457,14 +461,24 @@ struct DrainSlot<'a> {
 
 impl Drop for DrainSlot<'_> {
     fn drop(&mut self) {
-        let waker = {
+        let (mine, next) = {
             let mut inj = lock(self.inject);
-            inj.wakers
+            let mine = inj
+                .wakers
                 .iter()
                 .position(|(id, _)| *id == self.id)
-                .map(|i| inj.wakers.swap_remove(i))
+                .map(|i| (i, inj.wakers.remove(i)));
+            // The drainer leaves with tasks queued: the next oldest takes over.
+            let next = match &mine {
+                Some((0, _)) if !inj.tasks.is_empty() => inj.wakers.first().map(|(_, w)| w.clone()),
+                _ => None,
+            };
+            (mine, next)
         };
-        drop(waker);
+        drop(mine);
+        if let Some(w) = next {
+            w.wake();
+        }
     }
 }
 
@@ -689,16 +703,15 @@ impl ContextGuard {
 
 impl Drop for ContextGuard {
     fn drop(&mut self) {
-        let prev = self.prev.take();
-        let _ = CONTEXT.try_with(|c| *c.borrow_mut() = prev);
-        let in_order = DEPTH
-            .try_with(|d| {
-                let ok = d.get() == self.depth;
-                d.set(self.depth - 1);
-                ok
-            })
-            .unwrap_or(true);
-        if !in_order && !thread::panicking() {
+        let in_order = DEPTH.try_with(|d| d.get() == self.depth).unwrap_or(true);
+        if in_order {
+            let prev = self.prev.take();
+            let _ = CONTEXT.try_with(|c| *c.borrow_mut() = prev);
+            let _ = DEPTH.try_with(|d| d.set(self.depth - 1));
+            return;
+        }
+        // Out of order: the context and depth are left as they are (tokio's behaviour).
+        if !thread::panicking() {
             panic!(
                 "`EnterGuard` values dropped out of order. Guards returned by \
                  `Handle::enter()` must be dropped in the reverse order as they were acquired."
@@ -1049,13 +1062,11 @@ impl Handle {
                         return join;
                     }
                     inj.tasks.push(placed);
-                    // Every draining `block_on`: the first to run takes the queue.
-                    inj.wakers
-                        .iter()
-                        .map(|(_, w)| w.clone())
-                        .collect::<Vec<_>>()
+                    // Only the oldest running `block_on` drains (usually the long-lived main
+                    // one), so a short `block_on` elsewhere does not take tasks away with it.
+                    inj.wakers.first().map(|(_, w)| w.clone())
                 };
-                for w in waker {
+                if let Some(w) = waker {
                     w.wake();
                 }
                 join
@@ -1114,8 +1125,12 @@ impl Handle {
                     id: BLOCK_ON_ID.fetch_add(1, Ordering::Relaxed),
                 };
                 lease.ring().block_on(poll_fn(|cx| {
+                    // The future first: once it is ready this `block_on` takes no more tasks.
+                    if let Poll::Ready(out) = future.as_mut().poll(cx) {
+                        return Poll::Ready(out);
+                    }
                     drain(&slot, cx);
-                    future.as_mut().poll(cx)
+                    Poll::Pending
                 }))
             }
         }
@@ -1134,7 +1149,8 @@ fn drain(slot: &DrainSlot<'_>, cx: &Context<'_>) {
             }
             None => inj.wakers.push((slot.id, cx.waker().clone())),
         }
-        if inj.tasks.is_empty() {
+        // Registration order is age order: only the oldest running `block_on` drains.
+        if inj.tasks.is_empty() || inj.wakers.first().is_none_or(|(id, _)| *id != slot.id) {
             return;
         }
         std::mem::take(&mut inj.tasks)
@@ -1241,6 +1257,8 @@ where
 pub struct Runtime {
     handle: Handle,
     launched: Option<Launched<()>>,
+    /// `shutdown` ran (`closed` may also be set by a native shutdown, which joins nothing).
+    shut_down: bool,
 }
 
 impl fmt::Debug for Runtime {
@@ -1306,10 +1324,11 @@ impl Runtime {
 
     /// `deadline`: `None` waits for the workers (not for the blocking pool).
     fn shutdown(&mut self, deadline: Option<Instant>) {
-        let inner = self.handle.inner.clone();
-        if inner.closed.swap(true, Ordering::AcqRel) {
+        if std::mem::replace(&mut self.shut_down, true) {
             return;
         }
+        let inner = self.handle.inner.clone();
+        inner.closed.store(true, Ordering::Release);
         match &inner.kind {
             Kind::Multi { workers, .. } => {
                 // `closed` is visible to a worker that saw this shutdown (`stopping()`).

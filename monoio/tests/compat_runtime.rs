@@ -440,3 +440,80 @@ fn native_shutdown_closes_the_compat_runtime() {
     let other = Builder::new_current_thread().build().unwrap();
     assert!(other.block_on(h).unwrap_err().is_cancelled());
 }
+
+/// Review finding: after a native shutdown, dropping the runtime still waits for the workers.
+#[test]
+fn drop_after_native_shutdown_waits_for_workers() {
+    let stopped = Arc::new(AtomicUsize::new(0));
+    let s = stopped.clone();
+    let rt = Builder::new_multi_thread()
+        .worker_threads(2)
+        .on_thread_stop(move || {
+            thread::sleep(Duration::from_millis(200));
+            s.fetch_add(1, Ordering::SeqCst);
+        })
+        .build()
+        .unwrap();
+    rt.handle().workers().unwrap().shutdown();
+    thread::sleep(Duration::from_millis(50));
+    drop(rt);
+    assert_eq!(stopped.load(Ordering::SeqCst), 2);
+}
+
+/// Review finding: a short `block_on` on another thread, still alive afterwards, does not take
+/// the foreign spawns meant for the long-running one.
+#[test]
+fn current_thread_short_block_on_does_not_strand_spawns() {
+    let rt = Arc::new(Builder::new_current_thread().enable_all().build().unwrap());
+    let (tx, rx) = futures::channel::mpsc::unbounded::<u32>();
+    let (done_tx, done_rx) = mpsc::channel();
+    let a = {
+        let rt = rt.clone();
+        thread::spawn(move || {
+            use futures::StreamExt;
+            let got: Vec<u32> = rt.block_on(async {
+                // Keep this ring busy while the spawns and B's `block_on` happen.
+                thread::sleep(Duration::from_millis(300));
+                rx.take(8).collect().await
+            });
+            done_tx.send(got.len()).unwrap();
+        })
+    };
+    thread::sleep(Duration::from_millis(50));
+    for i in 0..8u32 {
+        let tx = tx.clone();
+        drop(rt.spawn(async move {
+            monoio::task::yield_now().await;
+            tx.unbounded_send(i).unwrap();
+        }));
+    }
+    // B: a short block_on, then stays alive outside it.
+    let (b_done, b_wait) = mpsc::channel::<()>();
+    let h = rt.handle().clone();
+    let b = thread::spawn(move || {
+        h.block_on(async {});
+        let _ = b_wait.recv_timeout(Duration::from_secs(5));
+    });
+    assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 8);
+    drop(b_done);
+    a.join().unwrap();
+    b.join().unwrap();
+}
+
+/// Review finding: a caught out-of-order `EnterGuard` panic leaves the context as it was, so
+/// the other guard still drops cleanly.
+#[test]
+fn out_of_order_enter_guard_leaves_context_intact() {
+    let rt1 = multi(1);
+    let rt2 = multi(1);
+    let a = rt1.enter();
+    let b = rt2.enter();
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(a)));
+    assert!(r.is_err());
+    // rt2 is still current; dropping its guard in order works.
+    assert_eq!(
+        Handle::current().runtime_flavor(),
+        RuntimeFlavor::MultiThread
+    );
+    drop(b);
+}
