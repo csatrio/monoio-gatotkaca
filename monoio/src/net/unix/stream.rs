@@ -222,24 +222,50 @@ impl UnixStream {
         peer_addr(self.as_raw_fd())
     }
 
-    /// Wait for read readiness.
-    /// Note: Do not use it before every io. It is different from other runtimes!
-    ///
-    /// Everytime call to this method may pay a syscall cost.
-    /// It pushes a PollAdd op to the ring.
-    pub async fn readable(&self) -> io::Result<()> {
-        let op = Op::poll_read(&self.fd)?;
-        op.wait().await
+    /// See [`TcpStream::ready`](crate::net::TcpStream::ready): wait for any of `interest` (may be
+    /// spurious; every waiter is woken; cancel safe). Clear with
+    /// [`try_io`](Self::try_io) or [`clear_readiness`](Self::clear_readiness) on `WouldBlock`.
+    #[inline]
+    pub async fn ready(&self, interest: crate::io::Interest) -> io::Result<crate::io::Ready> {
+        self.fd.ready(interest).await
     }
 
-    /// Wait for write readiness.
-    /// Note: Do not use it before every io. It is different from other runtimes!
-    ///
-    /// Everytime call to this method may pay a syscall cost.
-    /// It pushes a PollAdd op to the ring.
+    /// Wait for read readiness: [`ready(Interest::READABLE)`](Self::ready).
+    #[inline]
+    pub async fn readable(&self) -> io::Result<()> {
+        self.fd
+            .ready(crate::io::Interest::READABLE)
+            .await
+            .map(|_| ())
+    }
+
+    /// Wait for write readiness: [`ready(Interest::WRITABLE)`](Self::ready).
+    #[inline]
     pub async fn writable(&self) -> io::Result<()> {
-        let op = Op::poll_write(&self.fd)?;
-        op.wait().await
+        self.fd
+            .ready(crate::io::Interest::WRITABLE)
+            .await
+            .map(|_| ())
+    }
+
+    /// See [`TcpStream::try_io`](crate::net::TcpStream::try_io).
+    #[inline]
+    pub fn try_io<R>(
+        &self,
+        interest: crate::io::Interest,
+        f: impl FnOnce() -> io::Result<R>,
+    ) -> io::Result<R> {
+        self.fd.try_io(interest, f)
+    }
+
+    /// See [`TcpStream::async_io`](crate::net::TcpStream::async_io).
+    #[inline]
+    pub async fn async_io<R>(
+        &self,
+        interest: crate::io::Interest,
+        f: impl FnMut() -> io::Result<R>,
+    ) -> io::Result<R> {
+        self.fd.async_io(interest, f).await
     }
 
     /// See [`TcpStream::poll_read_ready`](crate::net::TcpStream::poll_read_ready): cached

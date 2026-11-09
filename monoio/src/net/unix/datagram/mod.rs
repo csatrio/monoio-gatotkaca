@@ -96,6 +96,10 @@ impl UnixDatagram {
     ///
     /// Everytime call to this method may pay a syscall cost.
     /// It pushes a PollAdd op to the ring.
+    ///
+    /// Unlike the streams' `readable()`/`writable()`, this stays a one-shot poll: the receives
+    /// and sends here are ring ops that never clear a cached readiness, so a cached bit would
+    /// make every later call return at once.
     pub async fn readable(&self) -> io::Result<()> {
         let op = Op::poll_read(&self.fd)?;
         op.wait().await
@@ -105,7 +109,7 @@ impl UnixDatagram {
     /// Note: Do not use it before every io. It is different from other runtimes!
     ///
     /// Everytime call to this method may pay a syscall cost.
-    /// It pushes a PollAdd op to the ring.
+    /// It pushes a PollAdd op to the ring (one-shot, see [`readable`](Self::readable)).
     pub async fn writable(&self) -> io::Result<()> {
         let op = Op::poll_write(&self.fd)?;
         op.wait().await

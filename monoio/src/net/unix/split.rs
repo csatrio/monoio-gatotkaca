@@ -103,6 +103,29 @@ impl UnixOwnedReadHalf {
         unsafe { &*self.0.get() }.clear_readiness(ready)
     }
 
+    /// See [`UnixStream::ready`]. Shares the stream's readiness; every waiter is woken.
+    #[inline]
+    pub async fn ready(&self, interest: crate::io::Interest) -> io::Result<crate::io::Ready> {
+        // Safety: halves of one stream share a thread; the call only reads the fd handle.
+        unsafe { &*self.0.get() }.ready(interest).await
+    }
+
+    /// See [`UnixStream::readable`].
+    #[inline]
+    pub async fn readable(&self) -> io::Result<()> {
+        unsafe { &*self.0.get() }.readable().await
+    }
+
+    /// See [`UnixStream::try_io`].
+    #[inline]
+    pub fn try_io<R>(
+        &self,
+        interest: crate::io::Interest,
+        f: impl FnOnce() -> io::Result<R>,
+    ) -> io::Result<R> {
+        unsafe { &*self.0.get() }.try_io(interest, f)
+    }
+
     /// See [`UnixStream::try_recv_uninit`].
     #[inline]
     pub fn try_recv_uninit(&self, buf: &mut [std::mem::MaybeUninit<u8>]) -> io::Result<usize> {
@@ -195,6 +218,29 @@ impl UnixOwnedWriteHalf {
     #[inline]
     pub fn clear_readiness(&self, ready: crate::io::Ready) {
         unsafe { &*self.0.get() }.clear_readiness(ready)
+    }
+
+    /// See [`UnixStream::ready`]. Shares the stream's readiness; every waiter is woken.
+    #[inline]
+    pub async fn ready(&self, interest: crate::io::Interest) -> io::Result<crate::io::Ready> {
+        // Safety: halves of one stream share a thread; the call only reads the fd handle.
+        unsafe { &*self.0.get() }.ready(interest).await
+    }
+
+    /// See [`UnixStream::writable`].
+    #[inline]
+    pub async fn writable(&self) -> io::Result<()> {
+        unsafe { &*self.0.get() }.writable().await
+    }
+
+    /// See [`UnixStream::try_io`].
+    #[inline]
+    pub fn try_io<R>(
+        &self,
+        interest: crate::io::Interest,
+        f: impl FnOnce() -> io::Result<R>,
+    ) -> io::Result<R> {
+        unsafe { &*self.0.get() }.try_io(interest, f)
     }
 
     /// See [`UnixStream::try_send_vectored`].

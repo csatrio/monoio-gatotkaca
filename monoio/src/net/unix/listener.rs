@@ -135,6 +135,10 @@ impl UnixListener {
     ///
     /// Everytime call to this method may pay a syscall cost.
     /// It pushes a PollAdd op to the ring.
+    ///
+    /// Unlike the streams' `readable()`, this stays a one-shot poll: accepts are ring ops that
+    /// never clear a cached readiness, so a cached bit would make every later call return at
+    /// once.
     pub async fn readable(&self) -> io::Result<()> {
         let op = Op::poll_read(&self.fd)?;
         op.wait().await

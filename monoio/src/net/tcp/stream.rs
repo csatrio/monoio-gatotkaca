@@ -257,24 +257,76 @@ impl TcpStream {
         self.fd.is_direct()
     }
 
-    /// Wait for read readiness.
-    /// Note: Do not use it before every io. It is different from other runtimes!
+    /// Wait until the socket is ready for any of `interest` and return the set bits (tokio's
+    /// `ready`): some of [`READABLE`], [`READ_CLOSED`], [`WRITABLE`], [`WRITE_CLOSED`],
+    /// [`ERROR`].
     ///
-    /// Everytime call to this method may pay a syscall cost.
-    /// It pushes a PollAdd op to the ring.
-    pub async fn readable(&self) -> io::Result<()> {
-        let op = Op::poll_read(&self.fd)?;
-        op.wait().await
+    /// - Readiness is a hint and may be spurious: make the syscall, and on `WouldBlock` clear
+    ///   what you saw ([`try_io`](Self::try_io), [`try_recv`](Self::try_recv),
+    ///   [`try_recv_uninit`](Self::try_recv_uninit), [`try_send`](Self::try_send) and
+    ///   [`try_send_vectored`](Self::try_send_vectored) do it; a raw syscall must be followed
+    ///   by [`clear_readiness`](Self::clear_readiness)). Until then `ready` returns at once;
+    ///   ring ops (`read`, `recv_op`, ...) never clear it.
+    /// - It waits for the kernel: on a fresh socket `readable()` waits for data (the
+    ///   optimistic initial bits of [`poll_read_ready`](Self::poll_read_ready) do not count).
+    /// - Every concurrent waiter is woken by an event (unlike `poll_read_ready` /
+    ///   `poll_write_ready`, where the last poller wins).
+    /// - Cancel safe: dropping the future (e.g. losing a `select!`) only removes its waker;
+    ///   the socket's multishot `POLL_ADD` stays armed and no event is lost.
+    ///
+    /// [`READABLE`]: crate::io::Ready::READABLE
+    /// [`READ_CLOSED`]: crate::io::Ready::READ_CLOSED
+    /// [`WRITABLE`]: crate::io::Ready::WRITABLE
+    /// [`WRITE_CLOSED`]: crate::io::Ready::WRITE_CLOSED
+    /// [`ERROR`]: crate::io::Ready::ERROR
+    #[inline]
+    pub async fn ready(&self, interest: crate::io::Interest) -> io::Result<crate::io::Ready> {
+        self.fd.ready(interest).await
     }
 
-    /// Wait for write readiness.
-    /// Note: Do not use it before every io. It is different from other runtimes!
-    ///
-    /// Everytime call to this method may pay a syscall cost.
-    /// It pushes a PollAdd op to the ring.
+    /// Wait for read readiness: [`ready(Interest::READABLE)`](Self::ready) (read closed and
+    /// errors count too). Same rules: spurious wakeups possible, every waiter woken, cancel
+    /// safe.
+    #[inline]
+    pub async fn readable(&self) -> io::Result<()> {
+        self.fd
+            .ready(crate::io::Interest::READABLE)
+            .await
+            .map(|_| ())
+    }
+
+    /// Wait for write readiness: [`ready(Interest::WRITABLE)`](Self::ready).
+    #[inline]
     pub async fn writable(&self) -> io::Result<()> {
-        let op = Op::poll_write(&self.fd)?;
-        op.wait().await
+        self.fd
+            .ready(crate::io::Interest::WRITABLE)
+            .await
+            .map(|_| ())
+    }
+
+    /// One IO attempt guarded by the cached readiness (tokio's `try_io`): `WouldBlock`
+    /// without calling `f` if no bit of `interest` is set; otherwise `f()` (a direct
+    /// non-blocking syscall on [`as_raw_fd`](AsRawFd::as_raw_fd)), and if it returns
+    /// `WouldBlock` the readiness seen is cleared, so the next [`ready`](Self::ready) waits.
+    /// An event that arrived meanwhile is not cleared.
+    #[inline]
+    pub fn try_io<R>(
+        &self,
+        interest: crate::io::Interest,
+        f: impl FnOnce() -> io::Result<R>,
+    ) -> io::Result<R> {
+        self.fd.try_io(interest, f)
+    }
+
+    /// Wait for `interest`, call `f`, and on `WouldBlock` clear and wait again (tokio's
+    /// `async_io`). Cancel safe as long as `f` is.
+    #[inline]
+    pub async fn async_io<R>(
+        &self,
+        interest: crate::io::Interest,
+        f: impl FnMut() -> io::Result<R>,
+    ) -> io::Result<R> {
+        self.fd.async_io(interest, f).await
     }
 
     /// Poll the read readiness of the socket: the readiness mode under borrowed-buffer IO.
