@@ -29,6 +29,8 @@ const _: () = {
     send_sync::<net::unix::UnixSeqpacketListener>();
     send_sync::<net::unix::Pipe>();
     send_sync::<fs::File>();
+    send_sync::<fs::ReadDir>();
+    send_sync::<fs::DirEntry>();
     // Multishot accept streams: one owner polls them (`&mut`), so `Send` only.
     send::<net::tcp::AcceptStream>();
     send::<net::tcp::DirectAcceptStream>();

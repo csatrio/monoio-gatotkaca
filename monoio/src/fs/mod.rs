@@ -35,6 +35,9 @@ pub use dir::{create_dir_all, remove_dir_all};
 mod path;
 pub use path::{canonicalize, read_link, try_exists};
 
+mod read_dir;
+pub use read_dir::{read_dir, DirEntry, ReadDir};
+
 mod metadata;
 pub use metadata::{metadata, symlink_metadata, Metadata};
 
