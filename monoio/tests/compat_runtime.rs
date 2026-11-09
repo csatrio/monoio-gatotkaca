@@ -345,3 +345,98 @@ fn thread_hooks_and_names() {
     assert_eq!(name.as_deref(), Some("compat-w"));
     assert!(started.load(Ordering::SeqCst) >= 3);
 }
+
+/// Review finding: a short `block_on` on another thread must not take over the wakeup of a
+/// long one, or a spawn from a third thread is never started.
+#[test]
+fn current_thread_two_block_ons_both_get_woken() {
+    let rt = Arc::new(Builder::new_current_thread().enable_all().build().unwrap());
+    let (tx, rx) = futures::channel::oneshot::channel::<u32>();
+    let (done_tx, done_rx) = mpsc::channel();
+    let a = {
+        let rt = rt.clone();
+        thread::spawn(move || {
+            let v = rt.block_on(rx).unwrap();
+            done_tx.send(v).unwrap();
+        })
+    };
+    thread::sleep(Duration::from_millis(50));
+    // B: a short block_on while A waits.
+    let h = rt.handle().clone();
+    thread::spawn(move || h.block_on(async {})).join().unwrap();
+    // C: a spawn from outside any block_on.
+    let h = rt.handle().clone();
+    thread::spawn(move || {
+        drop(h.spawn(async move { tx.send(7).unwrap() }));
+    })
+    .join()
+    .unwrap();
+    assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 7);
+    a.join().unwrap();
+}
+
+/// Review finding: a current-thread task left on another thread's ring is cancelled when
+/// that thread next enters a `block_on` (of any compat runtime) after the runtime shut down.
+#[test]
+fn current_thread_task_on_another_thread_cancelled_at_its_next_block_on() {
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    let h = rt.handle().clone();
+    let (jh_tx, jh_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let b = thread::spawn(move || {
+        let jh = h
+            .block_on(async { Some(spawn(std::future::pending::<()>())) })
+            .unwrap();
+        jh_tx.send(jh).unwrap();
+        go_rx.recv().unwrap();
+        // Another runtime's block_on on this thread prunes (and sweeps) the dead ring.
+        Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {});
+    });
+    let jh = jh_rx.recv().unwrap();
+    drop(rt);
+    go_tx.send(()).unwrap();
+    b.join().unwrap();
+    let other = Builder::new_current_thread().build().unwrap();
+    assert!(other.block_on(jh).unwrap_err().is_cancelled());
+}
+
+/// Review finding: with the tracked list just below its capacity, spawning stays O(1).
+#[test]
+fn many_live_tasks_keep_spawn_cheap() {
+    let rt = multi(1);
+    let elapsed = rt.block_on(async {
+        spawn(async {
+            let mut parked = Vec::new();
+            for _ in 0..65_534 {
+                parked.push(spawn(std::future::pending::<()>()));
+            }
+            let start = std::time::Instant::now();
+            for i in 0..20_000u32 {
+                spawn(async move { i }).await.unwrap();
+            }
+            let e = start.elapsed();
+            for p in &parked {
+                p.abort();
+            }
+            e
+        })
+        .await
+        .unwrap()
+    });
+    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+}
+
+/// Review finding: a shutdown through the native handle also cancels later spawns (the race it
+/// fixed, a spawn adopted between a worker's sweep and its exit, is timing-dependent).
+#[test]
+fn native_shutdown_closes_the_compat_runtime() {
+    let rt = multi(2);
+    rt.handle().workers().unwrap().shutdown();
+    thread::sleep(Duration::from_millis(100));
+    let h = rt.spawn(std::future::pending::<()>());
+    let other = Builder::new_current_thread().build().unwrap();
+    assert!(other.block_on(h).unwrap_err().is_cancelled());
+}

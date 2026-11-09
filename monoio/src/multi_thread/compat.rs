@@ -29,8 +29,12 @@
 //!   workers. The same holds for [`Handle::block_on`] from any thread that is not a worker.
 //! - **Current-thread** ([`Builder::new_current_thread`]): no worker threads. Tasks run on the
 //!   ring of the thread inside `block_on`, only while it is inside; spawns from other threads
-//!   (or from this one outside `block_on`) wait in a queue that `block_on` drains. Tasks stay on
-//!   the thread that first ran them.
+//!   (or from this one outside `block_on`) wait in a queue that every running `block_on` is
+//!   woken for and the first one drains. Tasks stay on the thread that first ran them (unlike
+//!   tokio, whose single core moves between threads): a task spawned inside `block_on` on
+//!   thread B runs only while B is inside a `block_on` of the runtime, and if the runtime shuts
+//!   down while B is outside, the task is cancelled at B's next compat `block_on` (or dropped
+//!   uncancelled when B exits).
 //! - **Shutdown** (dropping the [`Runtime`], [`Runtime::shutdown_timeout`],
 //!   [`Runtime::shutdown_background`]): every task placed by [`spawn`] is cancelled (its future
 //!   dropped on its worker; its `JoinHandle` gives a cancelled `JoinError`), and so is every
@@ -343,7 +347,7 @@ impl Builder {
                 .unwrap_or(1)
         });
         let pool = self.pool()?;
-        let loads: Arc<[Load]> = (0..n).map(|_| Load::default()).collect();
+        let loads: Box<[Arc<Load>]> = (0..n).map(|_| Arc::new(Load::default())).collect();
         let shared = self.shared(
             Kind::Multi {
                 workers: OnceLock::new(),
@@ -426,7 +430,8 @@ enum Kind {
         /// The per-core runtime; set once `launch` returned (on a worker before that, use
         /// `super::Handle::current()`).
         workers: OnceLock<Workers>,
-        loads: Arc<[Load]>,
+        /// One `Arc` per worker: a task's `Counted` shares a count with its worker only.
+        loads: Box<[Arc<Load>]>,
     },
     Current {
         inject: Mutex<Inject>,
@@ -437,8 +442,30 @@ enum Kind {
 #[derive(Default)]
 struct Inject {
     tasks: Vec<Placed>,
-    /// The waker of the `block_on` that drains this queue, while one runs.
-    waker: Option<Waker>,
+    /// The wakers of the `block_on`s draining this queue (any thread), by `block_on` id.
+    wakers: Vec<(u64, Waker)>,
+}
+
+/// Ids of current-thread `block_on` calls (their slot in `Inject::wakers`).
+static BLOCK_ON_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Removes a `block_on`'s waker from its `Inject` when it ends (returns or unwinds).
+struct DrainSlot<'a> {
+    inject: &'a Mutex<Inject>,
+    id: u64,
+}
+
+impl Drop for DrainSlot<'_> {
+    fn drop(&mut self) {
+        let waker = {
+            let mut inj = lock(self.inject);
+            inj.wakers
+                .iter()
+                .position(|(id, _)| *id == self.id)
+                .map(|i| inj.wakers.swap_remove(i))
+        };
+        drop(waker);
+    }
 }
 
 /// Placed tasks of a worker that have not finished; one cache line each.
@@ -447,7 +474,7 @@ struct Inject {
 struct Load(AtomicUsize);
 
 /// The least-loaded worker, or `here` (the calling worker) while its load is within the slack.
-fn place(loads: &[Load], here: Option<usize>) -> usize {
+fn place(loads: &[Arc<Load>], here: Option<usize>) -> usize {
     let n = loads.len();
     if n == 1 {
         return 0;
@@ -488,14 +515,13 @@ pin_project_lite::pin_project! {
     struct Counted<F> {
         #[pin]
         inner: F,
-        loads: Arc<[Load]>,
-        index: usize,
+        load: Arc<Load>,
     }
 
     impl<F> PinnedDrop for Counted<F> {
         fn drop(this: Pin<&mut Self>) {
             let this = this.project();
-            this.loads[*this.index].0.fetch_sub(1, Ordering::Relaxed);
+            this.load.0.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
@@ -610,13 +636,31 @@ thread_local! {
 }
 
 fn track(task: AbortHandle) {
+    // Forget finished tasks once the list is full. Their handles are dropped with `TRACKED`
+    // not borrowed (the last one frees a task, which can run a future's `Drop`, which can spawn).
+    let mut task = Some(task);
+    let full = TRACKED.with(|t| {
+        let mut t = t.borrow_mut();
+        if t.len() >= 64 && t.len() == t.capacity() {
+            Some(std::mem::take(&mut *t))
+        } else {
+            t.extend(task.take());
+            None
+        }
+    });
+    let (Some(mut list), Some(task)) = (full, task) else {
+        return;
+    };
+    list.retain(|h| !h.is_finished());
+    // At least twice the live tasks of room, so the next prune is that many spawns away
+    // (amortised O(1) per spawn).
+    list.reserve(list.len().max(64));
+    list.push(task);
     TRACKED.with(|t| {
         let mut t = t.borrow_mut();
-        // Forget finished tasks once the list doubled, so it stays O(live tasks).
-        if t.len() >= 64 && t.len() == t.capacity() {
-            t.retain(|h| !h.is_finished());
-        }
-        t.push(task);
+        // Tracked while the list was out (from a `Drop` above).
+        let meanwhile = std::mem::replace(&mut *t, list);
+        t.extend(meanwhile);
     });
 }
 
@@ -673,10 +717,29 @@ struct LocalRing {
 }
 
 impl LocalRing {
-    fn is_dead(&self) -> bool {
-        self.shared
-            .upgrade()
-            .is_none_or(|s| s.closed.load(Ordering::Acquire))
+    /// Whether its runtime is gone or shut down; the strong reference taken to check goes to
+    /// `hold`, to be dropped by the caller outside any borrow.
+    fn is_dead(&self, hold: &mut Vec<Arc<Shared>>) -> bool {
+        match self.shared.upgrade() {
+            Some(s) => {
+                let closed = s.closed.load(Ordering::Acquire);
+                hold.push(s);
+                closed
+            }
+            None => true,
+        }
+    }
+
+    /// Cancel this runtime's tasks on the ring (a current-thread runtime that shut down while
+    /// they were here), then drop it. Outside any runtime only.
+    fn sweep(mut self) {
+        let tasks = std::mem::take(&mut self.tracked);
+        if tasks.is_empty() || CURRENT.is_set() {
+            return;
+        }
+        if let Some(ring) = self.ring.as_mut() {
+            ring.block_on(abort_all(tasks));
+        }
     }
 }
 
@@ -700,12 +763,13 @@ struct RingLease {
 
 impl RingLease {
     fn take(shared: &Arc<Shared>) -> io::Result<RingLease> {
+        let mut hold = Vec::new();
         let (dead, ring, tracked) = RINGS.with(|r| {
             let mut r = r.borrow_mut();
             let mut dead = Vec::new();
             let mut i = 0;
             while i < r.len() {
-                if r[i].is_dead() {
+                if r[i].is_dead(&mut hold) {
                     dead.push(r.swap_remove(i));
                 } else {
                     i += 1;
@@ -726,7 +790,10 @@ impl RingLease {
                 }
             }
         });
-        drop(dead);
+        drop(hold);
+        for e in dead {
+            e.sweep();
+        }
         let mut lease = RingLease {
             shared: shared.clone(),
             ring: None,
@@ -808,7 +875,12 @@ async fn abort_all(tasks: Vec<AbortHandle>) {
 /// A multi-thread worker's top-level future: idle until shutdown, then cancel the placed tasks.
 async fn worker_root() {
     super::stopping().await;
-    // From here on `adopt` cancels (it sees `closed`, set before the shutdown this worker saw).
+    // Set by `Runtime::shutdown` before the shutdown this worker saw; set here too for a
+    // shutdown through the native handle (`Handle::workers().shutdown()`). From here on
+    // `adopt` and `spawn` cancel.
+    if let Ok(h) = Handle::try_current() {
+        h.inner.closed.store(true, Ordering::Release);
+    }
     let tasks = TRACKED.with(|t| std::mem::take(&mut *t.borrow_mut()));
     abort_all(tasks).await;
 }
@@ -942,8 +1014,7 @@ impl Handle {
                 loads[i].0.fetch_add(1, Ordering::Relaxed);
                 let future = Counted {
                     inner: future,
-                    loads: loads.clone(),
-                    index: i,
+                    load: loads[i].clone(),
                 };
                 if here == Some(i) && CURRENT.is_set() {
                     let join = crate::spawn(future);
@@ -978,9 +1049,13 @@ impl Handle {
                         return join;
                     }
                     inj.tasks.push(placed);
-                    inj.waker.take()
+                    // Every draining `block_on`: the first to run takes the queue.
+                    inj.wakers
+                        .iter()
+                        .map(|(_, w)| w.clone())
+                        .collect::<Vec<_>>()
                 };
-                if let Some(w) = waker {
+                for w in waker {
                     w.wake();
                 }
                 join
@@ -1034,23 +1109,30 @@ impl Handle {
             Kind::Multi { .. } => lease.ring().block_on(future),
             Kind::Current { inject } => {
                 let mut future = std::pin::pin!(future);
-                let out = lease.ring().block_on(poll_fn(|cx| {
-                    drain(inject, cx);
+                let slot = DrainSlot {
+                    inject,
+                    id: BLOCK_ON_ID.fetch_add(1, Ordering::Relaxed),
+                };
+                lease.ring().block_on(poll_fn(|cx| {
+                    drain(&slot, cx);
                     future.as_mut().poll(cx)
-                }));
-                lock(inject).waker = None;
-                out
+                }))
             }
         }
     }
 }
 
 /// Start the tasks queued for a current-thread runtime and register for more.
-fn drain(inject: &Mutex<Inject>, cx: &Context<'_>) {
+fn drain(slot: &DrainSlot<'_>, cx: &Context<'_>) {
     let tasks = {
-        let mut inj = lock(inject);
-        if !inj.waker.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
-            inj.waker = Some(cx.waker().clone());
+        let mut inj = lock(slot.inject);
+        match inj.wakers.iter_mut().find(|(id, _)| *id == slot.id) {
+            Some((_, w)) => {
+                if !w.will_wake(cx.waker()) {
+                    *w = cx.waker().clone();
+                }
+            }
+            None => inj.wakers.push((slot.id, cx.waker().clone())),
         }
         if inj.tasks.is_empty() {
             return;
@@ -1238,7 +1320,6 @@ impl Runtime {
             Kind::Current { inject } => {
                 let queued = {
                     let mut inj = lock(inject);
-                    inj.waker = None;
                     std::mem::take(&mut inj.tasks)
                 };
                 // Cancelled: their `JoinHandle`s resolve.
@@ -1290,15 +1371,8 @@ fn sweep_this_thread(inner: &Arc<Shared>) {
             .position(|e| std::ptr::eq(e.shared.as_ptr(), Arc::as_ptr(inner)))
             .map(|i| r.swap_remove(i))
     });
-    let Ok(Some(mut entry)) = entry else {
-        return;
-    };
-    let tasks = std::mem::take(&mut entry.tracked);
-    if tasks.is_empty() || CURRENT.is_set() {
-        return;
-    }
-    if let Some(ring) = entry.ring.as_mut() {
-        ring.block_on(abort_all(tasks));
+    if let Ok(Some(entry)) = entry {
+        entry.sweep();
     }
 }
 
@@ -1306,8 +1380,10 @@ fn sweep_this_thread(inner: &Arc<Shared>) {
 mod tests {
     use super::*;
 
-    fn loads(v: &[usize]) -> Vec<Load> {
-        v.iter().map(|&l| Load(AtomicUsize::new(l))).collect()
+    fn loads(v: &[usize]) -> Vec<Arc<Load>> {
+        v.iter()
+            .map(|&l| Arc::new(Load(AtomicUsize::new(l))))
+            .collect()
     }
 
     #[test]
