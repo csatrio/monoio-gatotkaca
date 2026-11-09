@@ -39,19 +39,25 @@ use crate::{
 impl File {
     /// Reads at `pos` into `buf` (owned mode); returns the result and the buffer.
     ///
-    /// The kernel reads into `buf[0..buf.capacity()]` directly, with no copy; on `Ok(n)`,
-    /// `buf.len()` is at least `n` (bytes past `n` are from before the call). One read: `n` can
-    /// be short, and is `0` at end of file or for a buffer with no capacity. The cursor is not
-    /// used or moved.
+    /// The kernel reads into `buf[0..buf.capacity()]` directly, with no copy (earlier contents
+    /// are overwritten); on `Ok(n)`, `buf.len()` is `n`. One read: `n` can be short, and is `0`
+    /// at end of file or for a buffer with no capacity. The cursor is not used or moved.
     ///
     /// The future is `Send` (with feature `sync`, like `File`). It first waits for a staged op
-    /// or an orphaned owned write still in flight. Dropping it does not cancel the read; the buffer is freed when the read ends.
+    /// or an orphaned owned write still in flight. Dropping it does not cancel the read; the
+    /// buffer is freed when the read ends.
     /// Must be called inside a runtime (the read runs in a task on it).
     pub async fn read_at_owned(&self, buf: BytesMut, pos: u64) -> (io::Result<usize>, BytesMut) {
         self.complete_inflight().await;
         let c = start_owned_read(&self.fd, buf, pos, None);
         match poll_fn(|cx| c.poll_take(cx)).await {
-            (Operation::ReadOwned(res, buf), _) => (res, buf),
+            (Operation::ReadOwned(res, mut buf), _) => {
+                if let Ok(n) = res {
+                    // The read set `len` to at least `n`; bytes past it are stale.
+                    buf.truncate(n);
+                }
+                (res, buf)
+            }
             _ => unreachable!("owned read posted another result"),
         }
     }

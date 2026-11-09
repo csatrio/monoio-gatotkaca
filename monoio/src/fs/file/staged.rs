@@ -336,6 +336,9 @@ pub(crate) struct Inner {
     orphans: Vec<Arc<Completion>>,
     /// Borrowed reads try `preadv2(RWF_NOWAIT)` first; off once the file said it can't.
     nowait: bool,
+    /// The fd's flags were checked for `O_DIRECT` (where `RWF_NOWAIT` still waits for the
+    /// device, so the fast path would block the thread).
+    nowait_checked: bool,
 }
 
 impl Inner {
@@ -346,6 +349,7 @@ impl Inner {
             last_write_err: None,
             orphans: Vec::new(),
             nowait: true,
+            nowait_checked: false,
         }
     }
 
@@ -481,9 +485,21 @@ fn read_nowait(fd: &SharedFd, dst: &mut [MaybeUninit<u8>]) -> NoWait {
         return NoWait::Miss;
     }
     match io::Error::last_os_error().raw_os_error() {
-        Some(libc::EOPNOTSUPP | libc::EINVAL | libc::ENOSYS) => NoWait::Unsupported,
+        // `EPERM`/`EACCES`: a seccomp or LSM policy refuses `preadv2`; it will keep doing so.
+        Some(libc::EOPNOTSUPP | libc::EINVAL | libc::ENOSYS | libc::EPERM | libc::EACCES) => {
+            NoWait::Unsupported
+        }
         _ => NoWait::Miss,
     }
+}
+
+/// Whether the file was opened with `O_DIRECT` (or its flags can't be read). A direct read with
+/// `RWF_NOWAIT` still issues the device IO and waits for it, so such files skip the fast path.
+fn is_o_direct(fd: &SharedFd) -> bool {
+    // SAFETY: plain syscall on an fd the `SharedFd` keeps open for the duration of the call; no
+    // memory is passed.
+    let flags = unsafe { libc::fcntl(fd.raw_fd(), libc::F_GETFL) };
+    flags < 0 || flags & libc::O_DIRECT != 0
 }
 
 /// Starts a staged read of `want` bytes at the cursor. `buf` is empty.
@@ -644,7 +660,11 @@ impl File {
                         return Poll::Ready(Ok(n));
                     }
                     let want = cmp::min(dst.len(), max_buf_size);
-                    if inner.nowait && !fd.is_direct() {
+                    if inner.nowait && !inner.nowait_checked {
+                        inner.nowait_checked = true;
+                        inner.nowait = !fd.is_direct() && !is_o_direct(fd);
+                    }
+                    if inner.nowait {
                         match read_nowait(fd, &mut dst[..want]) {
                             NoWait::Read(n) => {
                                 inner.state = State::Idle(Some(buf));
@@ -841,9 +861,13 @@ impl File {
     /// Turns the `preadv2(RWF_NOWAIT)` first attempt of [`poll_read`](Self::poll_read) on or off
     /// (default on). Off, every borrowed read that finds no unread staged bytes goes through
     /// the staging buffer and a ring read: useful when the data is known to be cold (it saves
-    /// the `EAGAIN` syscall per read), and for tests of the staged path.
+    /// the `EAGAIN` syscall per read), and for tests of the staged path. Files opened with
+    /// `O_DIRECT` and direct-only files never use it.
     pub fn set_read_nowait(&mut self, on: bool) {
-        self.inner_mut().nowait = on;
+        let inner = self.inner_mut();
+        inner.nowait = on;
+        // Turned (back) on: check `O_DIRECT` again before the next attempt.
+        inner.nowait_checked = !on;
     }
 
     /// The largest staged read or write.
