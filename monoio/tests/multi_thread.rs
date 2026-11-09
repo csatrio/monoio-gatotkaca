@@ -652,34 +652,32 @@ fn panic_in_the_factory() {
     assert_eq!(ok(rt.block_on(|w| async move { w.index })), vec![0, 1, 2]);
 }
 
-/// With `sync`, `Runtime::block_on` runs the root future as a spawned task, so a panic of
-/// another task that unwinds `block_on` does not drop it: the worker's share of the run must be
-/// reported without the root future's `Drop`, or the other workers wait forever.
+/// A panic in a spawned task is caught by the task (since 0.11.0): it reaches the task's
+/// `JoinHandle` as a `JoinError`, and the worker keeps running (it used to unwind the worker's
+/// `block_on` and poison it).
 #[test]
-fn panic_in_a_spawned_task_poisons_the_worker() {
+fn panic_in_a_spawned_task_is_caught() {
     within(Duration::from_secs(20), || {
         let mut rt = runtime(3);
-        let mut r = rt.block_on(|w| async move {
+        let r = ok(rt.block_on(|w| async move {
             if w.index == 1 {
-                // Not caught by the worker's future: unwinds worker 1's `block_on`.
-                monoio::spawn(async { panic!("task") });
-            }
-            std::future::pending::<()>().await
-        });
-        assert!(r[0].as_ref().unwrap_err().is_stopped(), "{r:?}");
-        assert!(r[2].as_ref().unwrap_err().is_stopped(), "{r:?}");
-        assert_eq!(panic_text(r.remove(1).unwrap_err()), "task");
-
-        // Worker 1 is gone from now on; the others still run.
-        for _ in 0..2 {
-            let r = rt.block_on(|w| async move {
+                let e = monoio::spawn(async { panic!("task") }).await.unwrap_err();
+                assert!(e.is_panic(), "{e:?}");
+                assert_eq!(*e.into_panic().downcast::<&str>().unwrap(), "task");
+                // Detached: the panic goes nowhere, the worker runs on.
+                drop(monoio::spawn(async { panic!("detached") }));
                 monoio::time::sleep(Duration::from_millis(5)).await;
-                w.index
-            });
-            assert_eq!(*r[0].as_ref().unwrap(), 0);
-            assert!(matches!(r[1], Err(WorkerError::Gone)), "{r:?}");
-            assert_eq!(*r[2].as_ref().unwrap(), 2);
-        }
+            }
+            w.index
+        }));
+        assert_eq!(r, vec![0, 1, 2]);
+
+        // Every worker still runs.
+        let r = ok(rt.block_on(|w| async move {
+            monoio::time::sleep(Duration::from_millis(5)).await;
+            w.index
+        }));
+        assert_eq!(r, vec![0, 1, 2]);
     });
 }
 
