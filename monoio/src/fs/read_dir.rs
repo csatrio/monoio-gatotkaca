@@ -62,7 +62,7 @@ enum State {
     /// `None` once the directory is exhausted or a batch was lost.
     Idle(Option<Chunk>),
     #[cfg(feature = "sync")]
-    Pending(crate::task::JoinHandle<Result<Chunk, crate::blocking::JoinError>>),
+    Pending(crate::task::JoinHandle<Chunk>),
 }
 
 impl std::fmt::Debug for ReadDir {
@@ -130,13 +130,16 @@ impl ReadDir {
                     let res = std::task::ready!(Pin::new(handle).poll(cx));
                     match res {
                         Ok(chunk) => self.0 = State::Idle(Some(chunk)),
-                        Err(crate::blocking::JoinError::Panic(payload)) => {
+                        Err(e) => {
                             self.0 = State::Idle(None);
-                            std::panic::resume_unwind(payload)
-                        }
-                        Err(_) => {
-                            self.0 = State::Idle(None);
-                            return Poll::Ready(Err(io::Error::other("background task failed")));
+                            match e.try_into_panic() {
+                                Ok(payload) => std::panic::resume_unwind(payload),
+                                Err(_) => {
+                                    return Poll::Ready(Err(io::Error::other(
+                                        "background task failed",
+                                    )))
+                                }
+                            }
                         }
                     }
                 }

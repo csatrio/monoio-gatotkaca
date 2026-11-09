@@ -16,8 +16,10 @@ where
 {
     match crate::spawn_blocking(f).await {
         Ok(res) => res,
-        Err(crate::blocking::JoinError::Panic(payload)) => std::panic::resume_unwind(payload),
-        Err(_) => Err(io::Error::other("background task failed")),
+        Err(e) => match e.try_into_panic() {
+            Ok(payload) => std::panic::resume_unwind(payload),
+            Err(_) => Err(io::Error::other("background task failed")),
+        },
     }
 }
 
