@@ -666,6 +666,13 @@ impl Drop for Inner {
     }
 }
 
+impl FdSource for SharedFd {
+    #[inline]
+    fn fd_ref(&self) -> FdRef {
+        SharedFd::fd_ref(self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::fd::IntoRawFd;
@@ -774,12 +781,5 @@ mod tests {
         );
         // Nothing to close.
         std::mem::forget(fd);
-    }
-}
-
-impl FdSource for SharedFd {
-    #[inline]
-    fn fd_ref(&self) -> FdRef {
-        SharedFd::fd_ref(self)
     }
 }
