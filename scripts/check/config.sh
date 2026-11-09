@@ -1,9 +1,13 @@
 # shellcheck shell=bash
 # Per-repository settings for the check scripts (monoio-gatotkaca-zc).
 
-# Cargo features used by clippy, tests and the tree guard (every feature except nightly-only
-# `unstable`, which does not compile on stable, and the alternative `tls-rustls-aws-lc-rs` provider).
-GK_FEATURES="${GK_FEATURES-metrics,sync,splice,mkdirat,unlinkat,renameat,symlinkat,signal,tls-rustls-ring}"
+# Cargo features used by clippy, tests and the tree guard: every feature of the engine that builds on
+# stable (checked: `cargo check --workspace` with each added on top of the list). Left out on purpose:
+#   unstable              nightly-only, does not compile on stable;
+#   tls-rustls-aws-lc-rs  alternative crypto provider to tls-rustls-ring (pick one).
+# Not listed because they are implied or default: async-cancel, macros, utils (default), tls-rustls,
+# min-kernel-6-1 and 6-7 (implied by min-kernel-6-13).
+GK_FEATURES="${GK_FEATURES-metrics,sync,splice,mkdirat,unlinkat,renameat,symlinkat,signal,signal-termination,zero-copy,debug,min-kernel-6-13,tls-rustls-ring}"
 GK_FEATURE_ARGS=(); [ -n "$GK_FEATURES" ] && GK_FEATURE_ARGS=(--features "$GK_FEATURES")
 
 # Extra arguments for `cargo test` (after the workspace flags).

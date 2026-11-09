@@ -2,7 +2,7 @@
 # Checks for the `tokio` shim (tokio-shim/, tokio-shim-macros/). Builds only, no tests: the shim's tests
 # run in scripts/check/test.sh (`cargo test -p tokio -p tokio-macros --features full,test-util` after the
 # workspace tests, under the test lock; it fails if tests/vendored_smoke.rs runs fewer than 8 tests).
-#   1. every feature builds alone (a `cargo hack --each-feature`), plus the combinations that share code;
+#   1. every feature builds alone (`cargo hack --each-feature`), plus the combinations that share code;
 #   2. cargo fmt / clippy -D warnings for the two packages, all targets, every feature;
 #   3. cargo doc builds (broken intra-doc links to items that arrive with SH-NET/SH-RT/SH-FS only warn);
 #   4. cargo deny: licenses and banned crates (native-tls, openssl, mio);
@@ -22,11 +22,13 @@ rc=0
 fail() { gk_fail "$*"; rc=1; }
 
 # 1. feature matrix
-features=(fs io-util io-std macros net process rt rt-multi-thread signal sync test-util time
-          parking_lot tracing stats taskdump gk gk-udp-zc full)
 combos=("io-util,sync" "macros,rt-multi-thread" "sync,signal" "net,time,rt,io-util")
-if cargo check -q -p tokio --no-default-features 2>/dev/null; then gk_ok "tokio: no features"; else fail "tokio: no features"; fi
-for f in "${features[@]}" "${combos[@]}"; do
+if command -v cargo-hack >/dev/null 2>&1; then
+  # every feature of the package alone (derived from Cargo.toml, so a new feature is covered at once)
+  if out="$(cargo hack check -q -p tokio --each-feature --no-dev-deps 2>&1)"; then gk_ok "tokio: no features, and each feature alone (cargo hack --each-feature)"
+  else fail "tokio: cargo hack --each-feature"; printf '%s\n' "$out" | tail -n 20 >&2; fi
+else fail "cargo-hack not installed (cargo install cargo-hack --locked)"; fi
+for f in "${combos[@]}"; do
   if out="$(cargo check -q -p tokio --no-default-features --features "$f" 2>&1)"; then gk_ok "tokio: features $f"
   else fail "tokio: features $f"; printf '%s\n' "$out" | head -n 20 >&2; fi
 done
