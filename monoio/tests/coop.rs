@@ -65,8 +65,8 @@ fn ready_ops(coop: Option<u32>) -> (Vec<char>, Vec<i32>) {
             d.set(true);
             results
         });
-        let results = a.await;
-        other.await;
+        let results = a.await.unwrap();
+        other.await.unwrap();
         #[cfg(feature = "metrics")]
         {
             let s = monoio::runtime_stats();
@@ -125,8 +125,8 @@ fn budget_loop(coop: Option<u32>, exempt: bool) -> Vec<char> {
             // The outer budget is still in effect after `unconstrained`.
             d.set(true);
         });
-        a.await;
-        other.await;
+        a.await.unwrap();
+        other.await.unwrap();
         let v = log.borrow().clone();
         v
     })
@@ -178,8 +178,8 @@ fn unconstrained_does_not_charge_outer() {
             }
             d.set(true);
         });
-        a.await;
-        other.await;
+        a.await.unwrap();
+        other.await.unwrap();
         let log = log.borrow();
         assert_eq!(longest_a_run(&log), 4, "{log:?}");
         // All four in one poll: they are consecutive.
@@ -212,6 +212,6 @@ fn chain_counts_once() {
                 .await;
             assert_eq!(cqe.res(), 0);
         });
-        a.await;
+        a.await.unwrap();
     });
 }

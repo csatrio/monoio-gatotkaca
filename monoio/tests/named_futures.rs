@@ -385,7 +385,7 @@ async fn poll_result_state_machine() {
         assert_eq!(res.unwrap(), msg.len());
         assert_eq!(&buf, msg);
     }
-    assert_eq!(handle.await, 64);
+    assert_eq!(handle.await.unwrap(), 64);
 }
 
 // ---- cancel and drop ----

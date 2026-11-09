@@ -60,7 +60,7 @@ async fn default_runtime_works() {
     let (r, buf) = c.read_exact(vec![0u8; 5]).await;
     r.unwrap();
     assert_eq!(&buf, b"hello");
-    srv.await;
+    srv.await.unwrap();
 }
 
 /// The default CQ: twice the SQ, at least 8192; `cq_size` and `uring_builder` keep theirs.

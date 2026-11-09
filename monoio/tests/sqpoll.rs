@@ -106,7 +106,7 @@ async fn echo() {
     let (res, buf) = c.read_exact(vec![0u8; 64]).await;
     res.unwrap();
     assert_eq!(buf, vec![7u8; 64]);
-    server.await;
+    server.await.unwrap();
 }
 
 const IDLE: Duration = Duration::from_millis(10);

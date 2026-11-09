@@ -434,7 +434,10 @@ async fn partial_then_ring<S: Stream>() {
         "the count is relative to the whole buffer"
     );
     assert_eq!(buf.len(), LEN);
-    assert!(reader.await == data, "bytes lost, repeated or out of order");
+    assert!(
+        reader.await.unwrap() == data,
+        "bytes lost, repeated or out of order"
+    );
     assert_eq!(a.try_send(b"x").unwrap(), 1);
 }
 
@@ -576,7 +579,7 @@ async fn mixed_sends_keep_order<S: Stream>() {
         i += 1;
     }
     a.shutdown().await.unwrap();
-    let got = reader.await;
+    let got = reader.await.unwrap();
 
     assert_eq!(got.len(), sent);
     let mut pos = 0;

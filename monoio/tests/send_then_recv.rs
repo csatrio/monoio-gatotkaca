@@ -738,8 +738,8 @@ fn coop_budget_counts_the_pair_once() {
             }
             d.set(true);
         });
-        a.await;
-        other.await;
+        a.await.unwrap();
+        other.await.unwrap();
         let v = log.borrow().clone();
         assert_eq!(v.iter().filter(|&&c| c == 'a').count(), PAIRS);
         let longest_a = v.split(|&c| c != 'a').map(|r| r.len()).max().unwrap_or(0);
@@ -814,7 +814,7 @@ fn one_poll_and_one_cqe_per_frame() {
             }
             (monoio::runtime_stats(), monoio::driver_stats())
         });
-        let (r, d) = server.await;
+        let (r, d) = server.await.unwrap();
         client.join().unwrap();
         let polls = r.tasks_polled as f64 / N as f64;
         let cqes = d.cqes_reaped as f64 / N as f64;

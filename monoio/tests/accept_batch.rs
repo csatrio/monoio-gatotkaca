@@ -81,7 +81,9 @@ async fn queued_connections_accepted_in_two_polls() {
         inner: Box::pin(accept_loop),
         polls: polls.clone(),
     });
-    let Some(conns) = task.await else { return };
+    let Some(conns) = task.await.unwrap() else {
+        return;
+    };
     assert_eq!(conns.len(), N);
     // Poll 1 arms the multishot accept; the kernel accepts the whole queue in that one
     // submission, and poll 2 takes all of it.
@@ -131,7 +133,7 @@ async fn concurrent_accept_batch_is_refused() {
         monoio::spawn(async move { listener.accept_batch(16, AcceptFlags::EMPTY).await })
     };
     // Let `first` arm and park.
-    monoio::spawn(async {}).await;
+    monoio::spawn(async {}).await.unwrap();
     let err = listener
         .accept_batch(16, AcceptFlags::EMPTY)
         .await
@@ -139,7 +141,7 @@ async fn concurrent_accept_batch_is_refused() {
     assert_eq!(err.kind(), std::io::ErrorKind::ResourceBusy);
 
     let _client = std::net::TcpStream::connect(addr).unwrap();
-    match first.await {
+    match first.await.unwrap() {
         Err(e) if unsupported(&e) => {}
         r => assert_eq!(r.unwrap().len(), 1),
     }

@@ -153,12 +153,12 @@ async fn ready_burst(before_park: impl FnOnce(), after_first_park: impl FnOnce()
     // batch the kernel runs. This await parks once; the main future is polled again after the
     // tasks woken by that park ran.
     let mut readers = readers.into_iter();
-    readers.next().unwrap().await;
+    readers.next().unwrap().await.unwrap();
     let first_park = done.get();
     let first_park_took = since.elapsed();
     after_first_park();
     for reader in readers {
-        reader.await;
+        reader.await.unwrap();
     }
     assert_eq!(done.get(), BURST);
     Outcome {
@@ -390,7 +390,7 @@ fn silent_burst(what: &'static str, rb: Builder) -> Option<(usize, Duration)> {
             write_byte(&wr);
             silent_wr.iter().for_each(write_byte);
             let since = Instant::now();
-            reader.await;
+            reader.await.unwrap();
             let took = since.elapsed();
             let ran = SILENT - unread(&silent_rd);
 
@@ -566,7 +566,7 @@ fn parks_with_a_timeout_return_on_time() {
                 }
                 writer.join().unwrap();
                 for task in tasks {
-                    task.await;
+                    task.await.unwrap();
                 }
                 let took = since.elapsed();
                 eprintln!(

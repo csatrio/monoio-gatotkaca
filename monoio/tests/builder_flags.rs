@@ -41,7 +41,7 @@ async fn echo() {
         assert_eq!(buf, vec![i; 16]);
     }
     drop(client);
-    server.await;
+    server.await.unwrap();
 }
 
 /// Whether a build error means the kernel lacks the flag.
@@ -204,7 +204,7 @@ fn completions_while_busy(name: &str, make: impl Fn() -> Builder) {
         res.unwrap();
         assert_eq!(&buf, b"hello");
         done.set(true);
-        spinner.await
+        spinner.await.unwrap()
     });
     assert!(
         !timed_out,
@@ -251,7 +251,7 @@ fn skip_empty_enter_skips() {
                 YieldNow(false).await;
             }
         });
-        spinner.await;
+        spinner.await.unwrap();
     });
     #[cfg(feature = "metrics")]
     let s = rt.driver().stats();

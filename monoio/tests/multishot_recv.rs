@@ -38,7 +38,7 @@ async fn tcp_pair() -> (TcpStream, TcpStream) {
     let addr = listener.local_addr().unwrap();
     let client = monoio::spawn(async move { TcpStream::connect(addr).await.unwrap() });
     let (server, _) = listener.accept().await.unwrap();
-    (server, client.await)
+    (server, client.await.unwrap())
 }
 
 #[monoio::test(timer_enabled = true)]
@@ -77,13 +77,13 @@ async fn echo_until_eof() {
         let (res, back) = client.read_exact(vec![0u8; msg.len()]).await;
         if res.is_err() {
             // The server skipped (no multishot recv).
-            assert!(echo.await.is_none());
+            assert!(echo.await.unwrap().is_none());
             return;
         }
         assert_eq!(back, msg);
     }
     client.shutdown().await.unwrap();
-    assert_eq!(echo.await, Some(sent));
+    assert_eq!(echo.await.unwrap(), Some(sent));
 }
 
 #[monoio::test(timer_enabled = true)]
@@ -490,7 +490,7 @@ async fn next_rearm_waits_for_a_free_buffer() {
 
     // A buffer comes back: the recv is armed again and delivers.
     held.pop();
-    let (next, mut chunks) = task.await;
+    let (next, mut chunks) = task.await.unwrap();
     assert_eq!(next.as_deref(), Some(&b"third"[..]));
     // It did not try again in between: nothing was freed.
     #[cfg(feature = "metrics")]

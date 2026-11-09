@@ -95,7 +95,7 @@ async fn large_payload_with_split() {
     });
     let (res, got) = reader.read_exact(vec![0; expected.len()]).await;
     res.unwrap();
-    write_task.await;
+    write_task.await.unwrap();
     assert!(got == expected, "echoed payload differs");
 }
 

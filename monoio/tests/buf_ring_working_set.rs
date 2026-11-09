@@ -230,7 +230,7 @@ async fn wait_free_wakes_one_waiter_per_buffer() {
     monoio::time::sleep(Duration::from_millis(20)).await;
     assert!(!done.get());
     drop(all);
-    task.await;
+    task.await.unwrap();
     assert!(done.get());
 }
 
@@ -460,7 +460,7 @@ async fn starved(ring: BufRing, bundle: bool) {
     let all = async {
         let mut ok = true;
         for task in tasks {
-            ok &= task.await;
+            ok &= task.await.unwrap();
         }
         ok
     };

@@ -58,7 +58,7 @@ fn many_threads_wake(defer: bool) {
             .collect();
         let mut total = 0;
         for r in receivers {
-            total += r.await;
+            total += r.await.unwrap();
         }
         for t in threads {
             t.join().unwrap();

@@ -80,7 +80,7 @@ fn chain(builder: RuntimeBuilder<IoUringDriver>, len: usize) -> Vec<String> {
         // a link in the middle would take the LIFO slot (the latest wake wins it).
         let last = handles.swap_remove(len - 2);
         drop(handles);
-        last.await;
+        last.await.unwrap();
         let v = log.borrow().clone();
         v
     })
@@ -166,7 +166,7 @@ fn displaced_slot_task_goes_to_queue() {
             sc.set();
         }));
         for h in handles {
-            h.await;
+            h.await.unwrap();
         }
         let v = log.borrow().clone();
         v
@@ -187,8 +187,8 @@ fn lifo_polls_counted() {
         let s2 = s.clone();
         let h = monoio::spawn(async move { s2.wait().await });
         let a = monoio::spawn(async move { s.set() });
-        a.await;
-        h.await;
+        a.await.unwrap();
+        h.await.unwrap();
         assert!(monoio::runtime_stats().lifo_polls >= 1);
     });
 }

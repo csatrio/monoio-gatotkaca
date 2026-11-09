@@ -22,8 +22,8 @@ fn run(builder: RuntimeBuilder<IoUringDriver>, with_yield: bool) -> Vec<&'static
         let b = monoio::spawn(async move {
             l.borrow_mut().push("b");
         });
-        a.await;
-        b.await;
+        a.await.unwrap();
+        b.await.unwrap();
         let v = log.borrow().clone();
         v
     })

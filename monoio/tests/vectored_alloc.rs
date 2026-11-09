@@ -421,7 +421,7 @@ async fn short_send_is_reported_like_send_vectored() {
         sends > 1,
         "the socket buffer is 4 KiB, 900 KB take several sends"
     );
-    assert_eq!(reader.await, expected);
+    assert_eq!(reader.await.unwrap(), expected);
 }
 
 // ---- drop in flight ----

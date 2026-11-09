@@ -103,7 +103,7 @@ fn recent_lags_at_most_one_round_busy() {
             }
             rounds
         });
-        let rounds = task.await;
+        let rounds = task.await.unwrap();
         assert!(rounds > 10, "the busy task made only {rounds} rounds");
     });
 }
@@ -129,7 +129,7 @@ fn recent_is_refreshed_every_round_busy() {
             }
             (polls, changes)
         });
-        let (polls, changes) = task.await;
+        let (polls, changes) = task.await.unwrap();
         assert!(polls > 10, "the busy task was polled only {polls} times");
         assert!(
             changes * 4 >= polls,
@@ -563,7 +563,7 @@ async fn timer_mix() {
         .map(|i| monoio::spawn(checked_sleep(i * 7 % 150)))
         .collect();
     for task in tasks {
-        task.await;
+        task.await.unwrap();
     }
     // A timeout that expires, between timeouts that do not.
     for _ in 0..200 {
@@ -622,7 +622,7 @@ fn timers_fire_on_time_busy() {
                     });
                 }
                 // In a task: the main future is not polled in a round of its own.
-                monoio::spawn(timer_mix()).await;
+                monoio::spawn(timer_mix()).await.unwrap();
                 stop.set(true);
             });
         });
@@ -672,7 +672,8 @@ fn timeouts_dropped_young_leave_nothing_behind() {
                 }
             }
         })
-        .await;
+        .await
+        .unwrap();
         checked_sleep(100).await;
         checked_sleep(1).await;
     });

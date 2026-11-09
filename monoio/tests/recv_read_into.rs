@@ -249,7 +249,7 @@ async fn tcp_read_into_and_bundles() {
     let addr = listener.local_addr().unwrap();
     let client = monoio::spawn(async move { TcpStream::connect(addr).await.unwrap() });
     let (server, _) = listener.accept().await.unwrap();
-    let mut client = client.await;
+    let mut client = client.await.unwrap();
 
     let Some(ring) = ring(46, 4, 128, BufRingOptions::default()) else {
         return;

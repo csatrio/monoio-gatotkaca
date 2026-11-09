@@ -15,7 +15,7 @@ async fn tcp_pair() -> (TcpStream, TcpStream) {
     let addr = listener.local_addr().unwrap();
     let cli = monoio::spawn(async move { TcpStream::connect(addr).await.unwrap() });
     let (srv, _) = listener.accept().await.unwrap();
-    (cli.await, srv)
+    (cli.await.unwrap(), srv)
 }
 
 #[monoio::test]

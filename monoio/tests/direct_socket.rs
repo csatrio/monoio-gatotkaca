@@ -189,7 +189,7 @@ async fn shutdown_from_supervisor(client: TcpStream, server: TcpStream) {
     // `&self`, and the future borrows nothing: `server` is free again at once.
     let shutdown = owned(server.shutdown_both());
     shutdown.await.unwrap();
-    let (received, sent) = conn.await;
+    let (received, sent) = conn.await.unwrap();
     assert_eq!(received, 0);
     assert_eq!(sent, Err(Some(libc::EPIPE)));
     // The other calls return such futures too. Their results do not matter on a socket that
@@ -278,7 +278,7 @@ async fn unix_shutdown_and_sockopt() {
     settle().await;
     assert!(!conn.is_finished());
     a.shutdown_both().await.unwrap();
-    assert_eq!(conn.await.unwrap(), 0);
+    assert_eq!(conn.await.unwrap().unwrap(), 0);
     let (res, _) = b.read(vec![0u8; 4]).await;
     assert_eq!(res.unwrap(), 0);
 
@@ -592,7 +592,7 @@ fn accept_batch_direct_one_task_at_a_time() {
             monoio::spawn(async move { listener.accept_batch_direct(16, AcceptFlags::EMPTY).await })
         };
         // Let `first` arm and park.
-        monoio::spawn(async {}).await;
+        monoio::spawn(async {}).await.unwrap();
         let err = listener
             .accept_batch_direct(16, AcceptFlags::EMPTY)
             .await
@@ -600,7 +600,7 @@ fn accept_batch_direct_one_task_at_a_time() {
         assert_eq!(err.kind(), io::ErrorKind::ResourceBusy);
         // The fd flavour has its own accept and is not blocked by the direct one.
         let mut client = std::net::TcpStream::connect(addr).unwrap();
-        let got = match first.await {
+        let got = match first.await.unwrap() {
             Err(e) if no_multishot(&e) => return,
             r => r.unwrap(),
         };
@@ -760,7 +760,7 @@ fn direct_server_with_supervisor() {
             conn.shutdown_both().await.unwrap();
         }
         for task in tasks {
-            assert_eq!(task.await, 7);
+            assert_eq!(task.await.unwrap(), 7);
         }
         for client in &mut clients {
             let (res, _) = client.read(vec![0u8; 1]).await;

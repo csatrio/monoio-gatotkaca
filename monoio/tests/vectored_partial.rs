@@ -168,5 +168,5 @@ async fn write_vectored_all_over_socket_with_small_sndbuf() {
     let (res, buf) = s.read_exact(vec![0u8; total]).await;
     res.unwrap();
     assert!(buf == expected, "bytes out of order");
-    writer.await;
+    writer.await.unwrap();
 }

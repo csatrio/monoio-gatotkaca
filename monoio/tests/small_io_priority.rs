@@ -64,7 +64,7 @@ fn gaps(builder: RuntimeBuilder<IoUringDriver>, bulk_read: bool, nops: usize) ->
             }));
         }
         for h in handles {
-            h.await;
+            h.await.unwrap();
         }
         let v = gaps.borrow().clone();
         v
@@ -129,7 +129,7 @@ fn prio_polls_counted() {
                     nop().await;
                 }
             });
-            h.await;
+            h.await.unwrap();
         });
         rt.stats().prio_polls
     };

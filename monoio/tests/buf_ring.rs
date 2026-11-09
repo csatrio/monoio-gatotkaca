@@ -209,7 +209,7 @@ fn attach_wq_shares_the_worker_pool_with_timers() {
                 listener.local_addr().unwrap(),
             ));
             listener.accept().await.unwrap();
-            connect.await.unwrap();
+            connect.await.unwrap().unwrap();
         });
     });
     worker.join().unwrap();

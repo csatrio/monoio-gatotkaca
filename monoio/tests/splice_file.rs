@@ -111,7 +111,7 @@ async fn file_to_pipe_to_tcp() {
         }
         done += n as u64;
     }
-    let got = reader.await;
+    let got = reader.await.unwrap();
     assert_eq!(&got[..], &data[off as usize..(off + len) as usize]);
 }
 
@@ -129,7 +129,7 @@ async fn pipe_splice_from_socket() {
     });
     let mut sock = TcpStream::connect(addr).await.unwrap();
     let (mut rx, tx) = new_pipe().unwrap();
-    writer.await;
+    writer.await.unwrap();
     let mut got = 0;
     while got < 16 {
         let n = tx.splice_from(&mut sock, 16 - got).await.unwrap();

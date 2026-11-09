@@ -125,7 +125,7 @@ fn server(
                 }));
             }
             for t in tasks {
-                t.await;
+                t.await.unwrap();
             }
             assert_eq!(ring.stats().in_use, 0, "buffers still held at the end");
         });
@@ -195,7 +195,7 @@ fn client(addr: SocketAddr, stop: Arc<AtomicBool>, counts: Arc<Vec<AtomicU64>>) 
             }));
         }
         for t in tasks {
-            t.await;
+            t.await.unwrap();
         }
     });
 }

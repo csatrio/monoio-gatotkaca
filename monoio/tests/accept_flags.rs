@@ -39,7 +39,7 @@ async fn tcp_accept_with_flags() {
         .accept_with(AcceptFlags::NONBLOCK | AcceptFlags::CLOEXEC)
         .await
         .unwrap();
-    let cli = cli.await;
+    let cli = cli.await.unwrap();
     assert_eq!(peer, cli.local_addr().unwrap());
     assert!(nonblock(srv.as_raw_fd()));
     assert!(cloexec(srv.as_raw_fd()));

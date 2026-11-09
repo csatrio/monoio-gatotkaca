@@ -71,7 +71,7 @@ async fn tcp_echo_moves_counters() {
     let (res, buf) = client.read_exact(vec![0u8; 5]).await;
     res.unwrap();
     assert_eq!(&buf, b"hello");
-    server.await;
+    server.await.unwrap();
 
     let s = monoio::driver_stats();
     assert!(s.cqes_reaped >= 4, "{s:?}");
@@ -173,7 +173,7 @@ fn ready_burst(rt: &mut monoio::Runtime<IoUringDriver>) -> monoio::DriverStats {
         }
         // The first await parks with nothing to submit and `BURST` completions pending.
         for reader in readers {
-            reader.await;
+            reader.await.unwrap();
         }
         monoio::driver_stats()
     })

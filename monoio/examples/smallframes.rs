@@ -356,7 +356,7 @@ fn client(
             }));
         }
         for t in tasks {
-            t.await;
+            t.await.unwrap();
         }
     });
 }

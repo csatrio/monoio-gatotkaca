@@ -174,7 +174,7 @@ where
     });
     let (res, got) = reader.read_exact(vec![0; len]).await;
     res.unwrap();
-    write_task.await;
+    write_task.await.unwrap();
     assert!(got == expected, "echoed payload differs");
     stats.writes.get()
 }

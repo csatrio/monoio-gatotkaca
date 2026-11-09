@@ -201,7 +201,7 @@ where
     let ((), got) = monoio::join!(sender, receiver);
     assert_eq!(got.len(), ECHO_LEN);
     assert!(got == data, "echoed bytes differ");
-    assert_eq!(server.await, ECHO_LEN);
+    assert_eq!(server.await.unwrap(), ECHO_LEN);
 }
 
 #[monoio::test(timer_enabled = true)]

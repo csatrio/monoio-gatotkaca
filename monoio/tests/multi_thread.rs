@@ -203,7 +203,7 @@ fn worker_futures_run_their_spawned_tasks() {
     let mut rt = runtime(3);
     let r = ok(rt.block_on(|w| async move {
         let t = monoio::spawn(async move { worker_index().unwrap() * 100 });
-        t.await + w.index
+        t.await.unwrap() + w.index
     }));
     assert_eq!(r, vec![0, 101, 202]);
 }
@@ -1013,7 +1013,7 @@ mod sync {
         drop(rt);
         assert!(matches!(
             futures::executor::block_on(queued),
-            Err(JoinError::Canceled)
+            Err(e) if e.is_cancelled()
         ));
     }
 
@@ -1066,7 +1066,7 @@ mod sync {
         });
         assert!(!j.is_finished());
         drop(rt);
-        assert!(matches!(finished(j), Some(Err(JoinError::Canceled))));
+        assert!(matches!(finished(j), Some(Err(e)) if e.is_cancelled()));
     }
 
     /// A remote task parked on its worker's timer when the runtime is dropped. Its handle must
@@ -1087,9 +1087,9 @@ mod sync {
         drop(rt);
         let r = finished(j);
         assert!(
-            matches!(r, Some(Err(JoinError::Canceled))),
+            matches!(r, Some(Err(ref e)) if e.is_cancelled()),
             "handle of a parked remote task did not resolve after the runtime was dropped: {:?}",
-            r.map(|r| r.map_err(|e| e.is_canceled()))
+            r.map(|r| r.map_err(|e| e.is_cancelled()))
         );
     }
 

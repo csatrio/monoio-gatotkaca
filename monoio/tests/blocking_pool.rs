@@ -15,7 +15,7 @@ use std::{
 use monoio::{
     blocking::{
         spawn_blocking_mandatory, BlockingPoolBuilder, BlockingQueue, BlockingStrategy,
-        DefaultThreadPool, JoinError,
+        DefaultThreadPool,
     },
     spawn_blocking, IoUringDriver, RuntimeBuilder,
 };
@@ -189,15 +189,15 @@ macro_rules! suite {
                 let stopper =
                     thread::spawn(move || control.shutdown_timeout(Duration::from_secs(5)));
                 busy.await.unwrap();
-                assert!(matches!(ordinary.await, Err(JoinError::Canceled)));
+                assert!(matches!(ordinary.await, Err(e) if e.is_cancelled()));
                 assert_eq!(mandatory.await.unwrap(), 2);
                 assert!(stopper.join().unwrap(), "workers exited in time");
                 // After the shutdown, new tasks are canceled at once, mandatory or not.
-                assert!(spawn_blocking(|| 3).await.unwrap_err().is_canceled());
+                assert!(spawn_blocking(|| 3).await.unwrap_err().is_cancelled());
                 assert!(spawn_blocking_mandatory(|| 4)
                     .await
                     .unwrap_err()
-                    .is_canceled());
+                    .is_cancelled());
             });
             assert_eq!(pool.stats().threads, 0);
         }

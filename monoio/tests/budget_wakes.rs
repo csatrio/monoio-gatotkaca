@@ -42,10 +42,10 @@ fn foreign_wake_with_busy_queue() {
                 d.set(true);
                 v
             });
-            assert_eq!(recv.await, 7);
+            assert_eq!(recv.await.unwrap(), 7);
             let elapsed = start.elapsed();
             for f in fillers {
-                f.await;
+                f.await.unwrap();
             }
             sender.join().unwrap();
             elapsed

@@ -307,7 +307,7 @@ fn run_client(o: &Opts, addr: SocketAddr, cpus: Option<Vec<usize>>) -> (Vec<u32>
                 stop.set(true);
                 let mut lat = Vec::new();
                 for t in tasks {
-                    lat.extend(t.await);
+                    lat.extend(t.await.unwrap());
                 }
                 lat
             }
@@ -444,7 +444,7 @@ fn remote_round() {
         let mut local = Vec::with_capacity(N);
         for _ in 0..N {
             let t = Instant::now();
-            monoio::spawn(async {}).await;
+            monoio::spawn(async {}).await.unwrap();
             local.push(t.elapsed().as_nanos() as u32);
         }
         Some((rtt, call, local))

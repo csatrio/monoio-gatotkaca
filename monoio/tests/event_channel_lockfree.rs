@@ -174,7 +174,7 @@ async fn same_ring_sender_rings_directly() {
     for i in 0..3 {
         assert_eq!(rx.recv().await, Some(i));
     }
-    task.await;
+    task.await.unwrap();
     assert_eq!(rx.recv().await, None);
     #[cfg(feature = "metrics")]
     let stats = rx.stats();

@@ -214,7 +214,7 @@ async fn large_buffer_over_tcp() {
     assert_eq!(res.unwrap(), LEN);
     s.shutdown().await.unwrap();
     drop(s);
-    let got = reader.await;
+    let got = reader.await.unwrap();
     assert_eq!(got.len(), LEN);
     assert!(got == buf);
 }

@@ -52,7 +52,7 @@ fn spawn_yield_complete() {
             })
             .collect();
         for h in handles {
-            h.await;
+            h.await.unwrap();
         }
         let s = monoio::runtime_stats();
         assert!(s.tasks_spawned >= N, "{s:?}");
@@ -75,7 +75,7 @@ fn spawn_yield_complete() {
         assert_eq!(r.polls_per_round, [0; 11], "{r:?}");
     });
     // Same counters through the runtime handle.
-    rt.block_on(async { monoio::spawn(yield_now()).await });
+    rt.block_on(async { monoio::spawn(yield_now()).await.unwrap() });
     let s = rt.stats();
     assert!(
         s.tasks_spawned >= 1 && s.tasks_completed >= 1 && s.rounds > 0,
@@ -103,7 +103,7 @@ fn budget_exhausted() {
             })
             .collect();
         for h in handles {
-            h.await;
+            h.await.unwrap();
         }
         let s = monoio::runtime_stats();
         assert!(s.budget_exhausted_rounds > 0, "{s:?}");
@@ -159,8 +159,8 @@ fn ops_completed_counts_waiting_ops() {
                 assert_eq!(buf, [i as u8]);
             }
         });
-        echo.await;
-        client.await;
+        echo.await.unwrap();
+        client.await.unwrap();
     });
     // Read after `block_on`: the polls of a round are added when the round ends.
     let s = rt.stats();
@@ -197,7 +197,8 @@ fn ops_completed_needs_a_waiting_waker() {
             let s = monoio::runtime_stats();
             assert_eq!(s.ops_completed, 1, "{s:?}");
         })
-        .await;
+        .await
+        .unwrap();
     });
 }
 
