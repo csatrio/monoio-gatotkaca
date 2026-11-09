@@ -58,8 +58,12 @@ fn main() {
         .map(|s| s.parse().expect("workers"))
         .unwrap_or(4);
 
-    let one = Builder::new_multi_thread().worker_threads(1).build().unwrap();
-    let on_worker = |f: fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = f64> + Send>>| {
+    let one = Builder::new_multi_thread()
+        .worker_threads(1)
+        .build()
+        .unwrap();
+    let on_worker = |f: fn()
+        -> std::pin::Pin<Box<dyn std::future::Future<Output = f64> + Send>>| {
         best_of(|| one.block_on(async { spawn(f()).await.unwrap() }))
     };
     let ns = on_worker(|| Box::pin(join_one::<false>()));
