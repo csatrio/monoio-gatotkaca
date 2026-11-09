@@ -102,6 +102,21 @@ gk_lock_release() {
   fi
 }
 
+# Remove a lock whose owner (pid $1, same host) is dead, without a check-then-rm race: the file is
+# first renamed (atomic) to a private name, and only deleted if it still names the dead pid we saw.
+# If we grabbed a fresh lock instead (someone replaced the stale one meanwhile), it is put back with
+# ln, which fails rather than overwrite a newer lock. Serialised between check.sh instances by flock.
+_gk_remove_stale() {
+  local seen="$1" tmp="$GK_LOCK_FILE.stale.$$"
+  (
+    command -v flock >/dev/null 2>&1 && flock 9
+    [ "$(_gk_lock_field pid)" = "$seen" ] || exit 0   # already replaced: not stale any more
+    mv "$GK_LOCK_FILE" "$tmp" 2>/dev/null || exit 0
+    if [ "$(sed -n 's/^pid=//p' "$tmp" | head -n1)" != "$seen" ]; then ln "$tmp" "$GK_LOCK_FILE" 2>/dev/null; fi
+    rm -f "$tmp"
+  ) 9>>"$GK_LOCK_FILE.guard"
+}
+
 # gk_lock_acquire <owner> <command description>; waits while a live process holds it.
 gk_lock_acquire() {
   local owner="${1:-check.sh}" cmd="${2:-}" host pid
@@ -113,15 +128,17 @@ gk_lock_acquire() {
         gk_info "test lock already held by our caller (pid $pid)"; return 0
       fi
       if [ -n "$pid" ] && [ "$(_gk_lock_field host)" = "$host" ] && ! kill -0 "$pid" 2>/dev/null; then
-        gk_warn "removing stale test lock (pid $pid gone)"; rm -f "$GK_LOCK_FILE"
+        gk_warn "removing stale test lock (pid $pid gone)"; _gk_remove_stale "$pid"
       else
         gk_info "[test-lock] held by $(_gk_lock_field owner) (pid $pid, since $(_gk_lock_field started)); waiting..."
         sleep 5; continue
       fi
     fi
-    if ( set -o noclobber
+    # created under the same flock as the stale removal, so a removal never meets a fresh lock
+    if ( if command -v flock >/dev/null 2>&1; then flock 9; fi
+         set -o noclobber
          printf 'owner=%s\nhost=%s\npid=%s\nstarted=%s\ncommand=%s\n' \
-           "$owner" "$host" "$$" "$(date -Is)" "$cmd" > "$GK_LOCK_FILE" ) 2>/dev/null; then
+           "$owner" "$host" "$$" "$(date -Is)" "$cmd" > "$GK_LOCK_FILE" ) 9>>"$GK_LOCK_FILE.guard" 2>/dev/null; then
       GK_LOCK_TAKEN=1; trap gk_lock_release EXIT; trap 'gk_lock_release; exit 130' INT TERM
       return 0
     fi

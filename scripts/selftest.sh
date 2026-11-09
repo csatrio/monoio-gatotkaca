@@ -46,6 +46,50 @@ printf 'tower-service # test\nnative-tls # stale\n' > "$tmp/known"
 GK_TREE_KNOWN_FILE_OVERRIDE="$tmp/known" expect pass "listed violation is tolerated" "$tmp/tower" "stale entry 'native-tls'"
 GK_TREE_STRICT=1 GK_TREE_KNOWN_FILE_OVERRIDE="$tmp/known" expect fail "GK_TREE_STRICT ignores the list" "$tmp/tower"
 
+# --- check.sh rejects unknown step names (a typo must not end in "all checks passed")
+for a in "--only nosuch" "--skip nosuch" "--only fmt,nosuch"; do
+  rc=0; out="$("$GK_SCRIPTS_DIR/check.sh" $a 2>&1)" || rc=$?
+  if [ $rc = 2 ] && printf '%s' "$out" | grep -q "unknown step 'nosuch'" && ! printf '%s' "$out" | grep -q "all checks passed"; then
+    gk_ok "check.sh $a is rejected"
+  else gk_fail "check.sh $a: wanted rc=2 and an 'unknown step' error, got rc=$rc"; fails=$((fails + 1)); fi
+done
+
+# --- stale test lock: removed atomically, N parallel waiters never overlap
+lk="$tmp/lock"
+stale_pid=2147483000   # not a live pid
+printf 'owner=x\nhost=%s\npid=%s\nstarted=0\ncommand=stale\n' "$(hostname)" "$stale_pid" > "$lk"
+(
+  export GK_LOCK_FILE="$lk"; rm -f "$tmp/crit" "$tmp/overlap" "$tmp/done"
+  for i in 1 2 3 4 5 6; do
+    GK_TMP="$tmp" bash -c '. "$1/lib/common.sh"; GK_LOCK_FILE="$2"
+      gk_lock_acquire "selftest" "stale race" >/dev/null 2>&1 || exit 1
+      if [ -e "$GK_TMP/crit" ]; then : > "$GK_TMP/overlap"; fi
+      : > "$GK_TMP/crit"; sleep 0.3; rm -f "$GK_TMP/crit"; echo x >> "$GK_TMP/done"
+      gk_lock_release' _ "$GK_SCRIPTS_DIR" "$lk" &
+  done
+  wait
+)
+if [ "$(wc -l < "$tmp/done" 2>/dev/null)" = 6 ] && [ ! -e "$tmp/overlap" ] && [ ! -e "$lk" ]; then
+  gk_ok "stale lock: removed, 6 parallel acquirers never overlapped, lock released"
+else gk_fail "stale lock: overlap=$([ -e "$tmp/overlap" ] && echo yes || echo no) lock-left=$([ -e "$lk" ] && echo yes || echo no)"; fails=$((fails + 1)); fi
+# a fresh lock must survive _gk_remove_stale when it names another pid than the one seen
+printf 'owner=x\nhost=%s\npid=%s\nstarted=0\ncommand=live\n' "$(hostname)" "$$" > "$lk"
+( GK_LOCK_FILE="$lk"; _gk_remove_stale "$stale_pid" )
+if [ "$(sed -n 's/^pid=//p' "$lk" 2>/dev/null)" = "$$" ]; then gk_ok "stale lock: a live lock replacing the stale one is kept"
+else gk_fail "stale lock: a live lock was removed"; fails=$((fails + 1)); fi
+rm -f "$lk" "$lk.guard"
+
+# --- zc_serve_and_fetch leaves no process behind even if the server forks a child that ignores the timeout
+. "$GK_SCRIPTS_DIR/zc/assert.sh"; . "$GK_SCRIPTS_DIR/zc/run.sh"
+if gk_need strace "apt install strace" >/dev/null 2>&1; then
+  mkdir -p "$tmp/www"; zport="$(zc_free_port)"
+  rc=0
+  ZC_SERVER_LIFETIME=2 timeout 60 bash -c '. "$1/lib/common.sh"; . "$1/zc/run.sh"
+    zc_serve_and_fetch "$2/out" "$3" "cd $2/www && (sleep 3141 &) ; exec python3 -I -m http.server $3 --bind 127.0.0.1" "http://127.0.0.1:$3/"' _ "$GK_SCRIPTS_DIR" "$tmp" "$zport" >/dev/null 2>&1 || rc=$?
+  if [ $rc != 124 ] && ! pgrep -f 'sleep 3141' >/dev/null; then gk_ok "zc_serve_and_fetch kills the server's leftover children (rc=$rc, no hang)"
+  else gk_fail "zc_serve_and_fetch left children or hung (rc=$rc)"; pkill -f 'sleep 3141'; fails=$((fails + 1)); fi
+else gk_warn "strace missing: zc_serve_and_fetch kill case not exercised"; fi
+
 "$GK_SCRIPTS_DIR/zc-check.sh" --selftest || fails=$((fails + 1))
 [ $fails = 0 ] && gk_info "selftest: all good" || gk_info "selftest: $fails failure(s)"
 exit $((fails > 0))

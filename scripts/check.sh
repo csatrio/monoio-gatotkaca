@@ -21,6 +21,11 @@ while [ $# -gt 0 ]; do
     *) gk_fail "unknown argument: $1"; exit 2 ;;
   esac
 done
+# Reject unknown step names (a typo in --only must not end in "all checks passed" with nothing run).
+for s in ${only//,/ } ${skip//,/ }; do
+  case " ${ALL[*]} zc " in *" $s "*) ;; *) gk_fail "unknown step '$s' (steps: ${ALL[*]} zc)"; exit 2 ;; esac
+done
+case ",$only," in *,zc,*) zc=1 ;; esac
 [ $zc = 1 ] && ALL+=(zc)
 
 selected() {

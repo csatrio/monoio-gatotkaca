@@ -30,13 +30,31 @@ zc_free_port() { python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0
 # server to end and leaves the merged trace in <outdir>/all.txt.
 zc_serve_and_fetch() {
   local out="$1" port="$2" cmd="$3" url="$4" spid rc=0
-  ZC_PORT="$port" zc_trace "$out" timeout "${ZC_SERVER_LIFETIME:-6}" bash -c "$cmd" >"$out.server.log" 2>&1 &
+  # Own session: `timeout` stops only the server's top process; children it left behind would keep
+  # `strace -ff` (and us) waiting, so the whole session is SIGKILLed when we are done.
+  mkdir -p "$out"
+  ZC_PORT="$port" setsid strace -ff -yy -s 8 -o "$out/trace" -e "trace=$ZC_STRACE_SYSCALLS" -- \
+    timeout "${ZC_SERVER_LIFETIME:-6}" bash -c "$cmd" >"$out.server.log" 2>&1 &
   spid=$!
-  zc_wait_port "$port" 10 || { echo "server did not listen on $port (log: $out.server.log)" >&2; wait "$spid"; return 1; }
+  if ! zc_wait_port "$port" 10; then
+    echo "server did not listen on $port (log: $out.server.log)" >&2
+    zc_kill_session "$spid"; wait "$spid" 2>/dev/null; return 1
+  fi
   # shellcheck disable=SC2086
   curl -sS --max-time 10 ${ZC_CURL_ARGS:-} -o /dev/null "$url" || rc=$?
   wait "$spid" 2>/dev/null
+  zc_kill_session "$spid"
   zc_merge "$out" > "$out/all.txt"
   [ $rc = 0 ] || echo "client failed (curl rc=$rc)" >&2
   return $rc
+}
+
+# zc_kill_session <sid>: SIGKILL every process still in the session started by setsid (pid = sid).
+zc_kill_session() { pkill -KILL -s "$1" 2>/dev/null || true; }
+
+# zc_build_example <dir> <cargo-args...>: build an example binary for a case (run in <dir>, relative to
+# GK_ROOT); prints nothing on success, the cargo output on failure.
+zc_build_example() {
+  local dir="$1" log; shift
+  log="$(cd "$GK_ROOT/$dir" && cargo build "$@" 2>&1)" || { printf '%s\n' "$log" | tail -n 30 >&2; return 1; }
 }
