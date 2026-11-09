@@ -170,3 +170,75 @@ fn concurrent_aborts() {
         assert!(owner.cancelled.load(SeqCst));
     });
 }
+
+/// A task placed on another worker (`multi_thread::compat`): created unowned and notified on
+/// the spawning thread, adopted by the worker (owner set, then its first run), while its
+/// `JoinHandle` aborts it from the spawning thread. The abort reads the owner with a relaxed load,
+/// as `Harness::abort` does: unset means no wake (the queued first run sees the bit), set means
+/// a forwarded wake. The task must end cancelled, never polled after that, and the abort's wake
+/// must never be needed for that.
+#[test]
+fn abort_races_adoption() {
+    use loom::sync::atomic::Ordering::Relaxed;
+    const UNOWNED: usize = 0;
+    const WORKER: usize = 1;
+
+    loom::model(|| {
+        let state = Arc::new(State::new());
+        let owner_id = Arc::new(AtomicUsize::new(UNOWNED));
+        let owner = Arc::new(Owner::default());
+        let fwd = Arc::new(AtomicBool::new(false));
+
+        let joiner = {
+            let (state, owner_id, fwd) = (state.clone(), owner_id.clone(), fwd.clone());
+            thread::spawn(move || {
+                if !state.transition_to_cancelled() {
+                    return;
+                }
+                if owner_id.load(Relaxed) == UNOWNED {
+                    return;
+                }
+                if !state.transition_to_notified_without_submit() {
+                    fwd.store(true, SeqCst);
+                }
+            })
+        };
+
+        // The worker adopts it: owner first, then the run its initial notification stands for.
+        owner_id.store(WORKER, Relaxed);
+        run(&state, &owner, usize::MAX);
+        take_forwarded(&fwd, &state, &owner, usize::MAX);
+
+        joiner.join().unwrap();
+        take_forwarded(&fwd, &state, &owner, usize::MAX);
+
+        let snap = state.load();
+        assert!(snap.is_complete(), "abort lost: {snap:?}");
+        assert!(owner.cancelled.load(SeqCst));
+    });
+}
+
+/// A placed task dropped before adoption (worker gone: `Placed::drop` -> `cancel_unpolled`) while
+/// its `JoinHandle` aborts it: it completes exactly once, cancelled, and is never polled.
+#[test]
+fn abort_races_unadopted_drop() {
+    loom::model(|| {
+        let state = Arc::new(State::new());
+        let owner = Arc::new(Owner::default());
+
+        let joiner = {
+            let state = state.clone();
+            // Unowned: an abort never forwards a wake.
+            thread::spawn(move || state.transition_to_cancelled())
+        };
+
+        // `Harness::cancel_unpolled`: take the notification's run, drop the future, complete.
+        let _ = state.transition_to_running();
+        owner.cancelled.store(true, SeqCst);
+        state.transition_to_complete();
+
+        joiner.join().unwrap();
+        assert!(state.load().is_complete());
+        assert_eq!(owner.polls.load(SeqCst), 0);
+    });
+}
