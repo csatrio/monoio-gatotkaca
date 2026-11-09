@@ -1,7 +1,10 @@
 //! Filesystem manipulation operations.
 
+mod asyncify;
 mod file;
 use std::{io, path::Path};
+
+pub(crate) use asyncify::asyncify;
 
 pub use file::{advise::Advice, File};
 
