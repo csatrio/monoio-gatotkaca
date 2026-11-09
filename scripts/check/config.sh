@@ -3,7 +3,7 @@
 
 # Cargo features used by clippy, tests and the tree guard (every feature except nightly-only
 # `unstable`, which does not compile on stable, and the alternative `tls-rustls-aws-lc-rs` provider).
-GK_FEATURES="${GK_FEATURES-metrics,sync,splice,mkdirat,unlinkat,renameat,symlinkat,signal,tls-rustls-ring,tls-native}"
+GK_FEATURES="${GK_FEATURES-metrics,sync,splice,mkdirat,unlinkat,renameat,symlinkat,signal,tls-rustls-ring}"
 GK_FEATURE_ARGS=(); [ -n "$GK_FEATURES" ] && GK_FEATURE_ARGS=(--features "$GK_FEATURES")
 
 # Extra arguments for `cargo test` (after the workspace flags).

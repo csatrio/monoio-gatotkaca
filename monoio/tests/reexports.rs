@@ -1,5 +1,5 @@
 //! Everything needed to use the raw ring, buffer rings and TLS is reachable through this crate,
-//! so dependents need no `io_uring`, `libc`, `rustls` or `native-tls` dependency of their own.
+//! so dependents need no `io_uring`, `libc` or `rustls` dependency of their own.
 
 #[test]
 fn io_uring_and_libc() {
@@ -54,16 +54,4 @@ fn rustls_ring_provider_comes_with_the_feature() {
         .with_root_certificates(RootCertStore::empty())
         .with_no_client_auth();
     let _ = monoio::tls::rustls::TlsConnector::from(config);
-}
-
-#[cfg(feature = "tls-native")]
-#[test]
-fn native_tls() {
-    use monoio::tls::native::{
-        native_tls::{Certificate, Identity, TlsAcceptor as NativeAcceptor},
-        TlsAcceptor, TlsConnector,
-    };
-
-    let _: Option<(Certificate, Identity, NativeAcceptor)> = None;
-    let _: Option<(TlsAcceptor, TlsConnector)> = None;
 }

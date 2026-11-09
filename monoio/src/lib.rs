@@ -33,7 +33,7 @@ pub mod fs;
 pub mod io;
 pub mod net;
 pub mod task;
-#[cfg(any(feature = "tls-rustls", feature = "tls-native"))]
+#[cfg(feature = "tls-rustls")]
 pub mod tls;
 pub mod utils;
 

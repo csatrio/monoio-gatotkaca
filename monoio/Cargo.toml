@@ -14,14 +14,14 @@ version = "0.10.0"
 [lib]
 name = "monoio"
 
-# docs.rs: every API-bearing feature (not `unstable`, `debug`, the vendored OpenSSL build or the
+# docs.rs: every API-bearing feature (not `unstable`, `debug` or the
 # `min-kernel-*` floors), and `--cfg docsrs` for the `doc(cfg(..))` badges. docs.rs builds on
 # x86_64 Linux only: the crate is Linux-only.
 [package.metadata.docs.rs]
 features = [
     "async-cancel", "bytes", "macros", "utils", "sync", "signal", "signal-termination",
     "metrics", "zero-copy", "splice", "mkdirat", "unlinkat", "renameat", "symlinkat",
-    "tls-rustls-ring", "tls-native-alpn",
+    "tls-rustls-ring",
 ]
 rustdoc-args = ["--cfg", "docsrs"]
 targets = ["x86_64-unknown-linux-gnu"]
@@ -46,7 +46,6 @@ tracing = { version = "0.1.44", default-features = false, features = [
 ctrlc = { version = "3.5.2", optional = true }
 once_cell = { version = "1.21.4", optional = true }
 rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "logging"], optional = true }
-native-tls = { version = "0.2.18", optional = true }
 thiserror = { version = "2.0.21", optional = true }
 
 # linux dependencies
@@ -105,16 +104,11 @@ debug = ["tracing"]
 # signal enables setting ctrl_c handler
 signal = ["ctrlc", "sync"]
 signal-termination = ["signal", "ctrlc/termination"]
-# TLS backends (monoio::tls::rustls / monoio::tls::native)
+# TLS backend (monoio::tls::rustls); native-tls/openssl are not supported (rustls + kTLS only)
 tls-rustls = ["rustls", "thiserror"]
-tls-native = ["native-tls", "thiserror"]
 # rustls crypto providers: pick one (or enable your own on `rustls`); no extra dependency needed
 tls-rustls-ring = ["tls-rustls", "rustls/ring"]
 tls-rustls-aws-lc-rs = ["tls-rustls", "rustls/aws_lc_rs"]
-# native-tls: expose the negotiated ALPN protocol
-tls-native-alpn = ["tls-native", "native-tls/alpn"]
-# native-tls: build OpenSSL from source
-tls-native-vendored = ["tls-native", "native-tls/vendored"]
 default = ["async-cancel", "bytes", "macros", "utils"]
 
 # load reproducer for round 2 (docs/performance-improvement/round2/W0-repro.md)

@@ -1,5 +1,5 @@
-#![cfg(all(feature = "tls-rustls", feature = "tls-native"))]
-//! Bulk transfer, vectored writes, write coalescing and buffer options of both TLS backends,
+#![cfg(feature = "tls-rustls")]
+//! Bulk transfer, vectored writes, write coalescing and buffer options of the rustls backend,
 //! plus the number of socket writes the TLS layer makes.
 
 mod tls_common;
@@ -10,7 +10,7 @@ use monoio::{
     buf::{IoBuf, IoBufMut, IoVecBuf, IoVecBufMut, VecBuf},
     io::{AsyncReadRent, AsyncReadRentExt, AsyncWriteRent, AsyncWriteRentExt, Split, Splitable},
     net::TcpStream,
-    tls::{native, rustls as monoio_rustls},
+    tls::rustls as monoio_rustls,
     BufResult,
 };
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName};
@@ -80,22 +80,6 @@ fn rustls_client_config() -> rustls::ClientConfig {
         .with_no_client_auth()
 }
 
-fn native_acceptor() -> native::TlsAcceptor {
-    let mut chain = SERVER_CERT.to_vec();
-    chain.extend_from_slice(ROOT_CA);
-    let identity = native_tls::Identity::from_pkcs8(&chain, SERVER_KEY_PKCS8).unwrap();
-    native::TlsAcceptor::from(native_tls::TlsAcceptor::new(identity).unwrap())
-}
-
-fn native_connector() -> native::TlsConnector {
-    native::TlsConnector::from(
-        native_tls::TlsConnector::builder()
-            .add_root_certificate(native_tls::Certificate::from_pem(ROOT_CA).unwrap())
-            .build()
-            .unwrap(),
-    )
-}
-
 /// Echo until EOF; with `flush` (for write-coalescing streams) flush after every write.
 async fn echo_flush<S: AsyncReadRent + AsyncWriteRent>(mut stream: S) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(32 * 1024);
@@ -114,17 +98,6 @@ async fn echo_flush<S: AsyncReadRent + AsyncWriteRent>(mut stream: S) -> std::io
 }
 
 fn rustls_echo_server(acceptor: monoio_rustls::TlsAcceptor) -> std::net::SocketAddr {
-    spawn_server(move |stream| {
-        let acceptor = acceptor.clone();
-        async move {
-            if let Ok(tls) = acceptor.accept(stream).await {
-                let _ = echo_flush(tls).await;
-            }
-        }
-    })
-}
-
-fn native_echo_server(acceptor: native::TlsAcceptor) -> std::net::SocketAddr {
     spawn_server(move |stream| {
         let acceptor = acceptor.clone();
         async move {
@@ -164,15 +137,6 @@ async fn rustls_client(
         .connect(ServerName::try_from(DOMAIN).unwrap(), tcp)
         .await
         .unwrap();
-    (stream, stats)
-}
-
-async fn native_client(
-    connector: native::TlsConnector,
-    addr: std::net::SocketAddr,
-) -> (native::TlsStream<Counting>, Rc<Stats>) {
-    let (tcp, stats) = counting_tcp(addr).await;
-    let stream = connector.connect(DOMAIN, tcp).await.unwrap();
     (stream, stats)
 }
 
@@ -217,8 +181,7 @@ where
 
 const MIB: usize = 1 << 20;
 
-// 64 KiB used to take 8 writes with rustls (16,384 + ~22 bytes per record) and 5 with
-// native-tls; 1 MiB took 128 and 65.
+// 64 KiB used to take 8 writes with rustls (16,384 + ~22 bytes per record) ; 1 MiB took 128.
 
 #[monoio::test]
 async fn rustls_write_counts() {
@@ -227,17 +190,6 @@ async fn rustls_write_counts() {
     let w64k = measure(&mut stream, &stats, 64 * 1024).await;
     let w1m = transfer(stream, &stats, MIB).await;
     println!("rustls: 64 KiB write_all -> {w64k} writes, 1 MiB -> {w1m} writes");
-    assert!(w64k <= 2, "64 KiB took {w64k} writes");
-    assert!(w1m <= 20, "1 MiB took {w1m} writes");
-}
-
-#[monoio::test]
-async fn native_write_counts() {
-    let addr = native_echo_server(native_acceptor());
-    let (mut stream, stats) = native_client(native_connector(), addr).await;
-    let w64k = measure(&mut stream, &stats, 64 * 1024).await;
-    let w1m = transfer(stream, &stats, MIB).await;
-    println!("native: 64 KiB write_all -> {w64k} writes, 1 MiB -> {w1m} writes");
     assert!(w64k <= 2, "64 KiB took {w64k} writes");
     assert!(w1m <= 20, "1 MiB took {w1m} writes");
 }
@@ -257,33 +209,6 @@ async fn rustls_1mib_both_directions() {
     let writes = transfer(stream, &stats, MIB).await;
     println!("rustls 256 KiB buffer: 1 MiB -> {writes} writes");
     assert!(writes <= 8, "1 MiB took {writes} writes");
-}
-
-#[monoio::test]
-async fn native_1mib_both_directions() {
-    let acceptor = native_acceptor()
-        .read_buffer(Some(20 * 1024))
-        .write_buffer(Some(20 * 1024))
-        .write_coalescing(true);
-    let addr = native_echo_server(acceptor);
-    let connector = native_connector()
-        .read_buffer(Some(256 * 1024))
-        .write_buffer(Some(256 * 1024));
-    let (stream, stats) = native_client(connector, addr).await;
-    let writes = transfer(stream, &stats, MIB).await;
-    println!("native 256 KiB buffer: 1 MiB -> {writes} writes");
-    assert!(writes <= 8, "1 MiB took {writes} writes");
-}
-
-#[monoio::test]
-async fn interop_1mib_both_directions() {
-    let addr = native_echo_server(native_acceptor());
-    let (stream, stats) = rustls_client(rustls_connector(), addr).await;
-    transfer(stream, &stats, MIB).await;
-
-    let addr = rustls_echo_server(rustls_acceptor());
-    let (stream, stats) = native_client(native_connector(), addr).await;
-    transfer(stream, &stats, MIB).await;
 }
 
 fn slices() -> (Vec<Vec<u8>>, Vec<u8>) {
@@ -325,15 +250,6 @@ async fn rustls_writev_all_slices() {
     let writes = check_writev(&mut stream, &stats).await;
     println!("rustls writev 71,010 bytes in 6 slices -> {writes} writes");
     assert!(writes <= 2, "{writes} writes");
-}
-
-#[monoio::test]
-async fn native_writev_all_slices() {
-    let addr = native_echo_server(native_acceptor());
-    let (mut stream, stats) = native_client(native_connector(), addr).await;
-    let writes = check_writev(&mut stream, &stats).await;
-    println!("native writev 71,010 bytes in 6 slices -> {writes} writes");
-    assert!(writes <= 3, "{writes} writes");
 }
 
 /// 1000 small writes are buffered; nothing is sent before `flush`.
@@ -393,16 +309,6 @@ async fn rustls_write_coalescing() {
 }
 
 #[monoio::test]
-async fn native_write_coalescing() {
-    let addr = native_echo_server(native_acceptor());
-    let (mut stream, stats) = native_client(native_connector().write_coalescing(true), addr).await;
-    assert!(stream.write_coalescing());
-    // native-tls makes one record per write (~30 bytes on the wire each here), which still fits
-    // the 64 KiB write buffer.
-    check_coalescing(&mut stream, &stats, 2).await;
-}
-
-#[monoio::test]
 async fn rustls_coalescing_shutdown_sends_pending() {
     let acceptor = rustls_acceptor();
     let (tx, rx) = local_sync::oneshot::channel::<Vec<u8>>();
@@ -442,16 +348,5 @@ async fn tiny_buffers_clamp_up() {
     let writes = measure(&mut stream, &stats, 64 * 1024).await;
     println!("rustls 18 KiB buffer: 64 KiB -> {writes} writes");
     assert_eq!(writes, 4);
-    transfer(stream, &stats, MIB).await;
-
-    let acceptor = native_acceptor().read_buffer(Some(1)).write_buffer(Some(1));
-    let addr = native_echo_server(acceptor);
-    let connector = native_connector()
-        .read_buffer(Some(1))
-        .write_buffer(Some(0));
-    let (mut stream, stats) = native_client(connector, addr).await;
-    let writes = measure(&mut stream, &stats, 64 * 1024).await;
-    println!("native 18 KiB buffer: 64 KiB -> {writes} writes");
-    assert!((4..=5).contains(&writes), "{writes} writes");
     transfer(stream, &stats, MIB).await;
 }

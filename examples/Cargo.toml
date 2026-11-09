@@ -20,7 +20,6 @@ monoio = { workspace = true, features = [
     "macros",
     "utils",
     "tls-rustls-ring",
-    "tls-native",
 ] }
 
 # Enable tracing and tracing-subscriber for print out runtime debug
@@ -89,10 +88,3 @@ path = "tls_rustls_server.rs"
 name = "tls-rustls-client"
 path = "tls_rustls_client.rs"
 
-[[example]]
-name = "tls-native-server"
-path = "tls_native_server.rs"
-
-[[example]]
-name = "tls-native-client"
-path = "tls_native_client.rs"
