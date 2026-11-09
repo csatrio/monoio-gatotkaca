@@ -670,6 +670,41 @@ mod tests {
         assert!(other.eager_send());
     }
 
+    /// Handles and op guards on four threads at once; the last handle, dropped on a thread
+    /// without a ring, closes the fd. Run under miri for the data-race check of the counters
+    /// and the shared state (`cargo +nightly miri test --features sync --lib driver::shared_fd`).
+    #[cfg(feature = "sync")]
+    #[test]
+    fn handles_and_guards_on_many_threads() {
+        let fd = devnull();
+        let rounds = if cfg!(miri) { 20 } else { 1_000 };
+        let threads: Vec<_> = (0..4)
+            .map(|i| {
+                let fd = fd.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..rounds {
+                        let tx = (i % 2 == 0).then(|| TxFd::new(fd.clone()));
+                        let rx = (i % 2 == 1).then(|| RxFd::new(fd.clone()));
+                        fd.set_eager_send(i % 2 == 0);
+                        let _ = (fd.can_send_now(), fd.can_recv_now(), fd.eager_send());
+                        drop((tx, rx));
+                    }
+                    fd
+                })
+            })
+            .collect();
+        let back: Vec<SharedFd> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert!(
+            fd.can_send_now() && fd.can_recv_now(),
+            "every guard is gone"
+        );
+        drop(fd);
+        // The last handle goes on another plain thread and closes the fd there (that it is
+        // closed exactly once is checked with real sockets in `tests/send_handles.rs`; tests
+        // here run in parallel and reuse fd numbers).
+        std::thread::spawn(move || drop(back)).join().unwrap();
+    }
+
     #[test]
     fn nothing_direct_without_an_fd() {
         // A direct-only file has fd -1; the checks only look at the fd.
