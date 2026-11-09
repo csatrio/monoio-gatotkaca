@@ -40,12 +40,20 @@ pub use crate::runtime::spawn;
 
 /// The task API under tokio's names, for the `tokio` shim (`tokio::task` re-exports it).
 pub mod compat {
+    /// Without `sync` nothing crosses threads: the local [`spawn`](crate::spawn).
+    #[cfg(not(feature = "sync"))]
+    pub use super::spawn;
     #[cfg(feature = "sync")]
     pub use super::spawn_blocking;
     pub use super::{
-        block_in_place, consume_budget, id, spawn, spawn_local, try_id, unconstrained, yield_now,
+        block_in_place, consume_budget, id, spawn_local, try_id, unconstrained, yield_now,
         AbortHandle, Id, JoinError, JoinHandle, JoinSet, LocalSet, Unconstrained,
     };
+    /// tokio's `spawn`: a `Send` future, placed on the least-loaded worker of the current
+    /// [`compat::Runtime`](crate::multi_thread::compat::Runtime); see
+    /// [`multi_thread::compat::spawn`](crate::multi_thread::compat::spawn).
+    #[cfg(feature = "sync")]
+    pub use crate::multi_thread::compat::spawn;
 }
 
 mod raw;
@@ -82,6 +90,13 @@ impl<S: 'static> Task<S> {
     /// Set the owner of a task that was never polled; see [`Header::set_owner_id`].
     pub(crate) fn set_owner_id(&self, id: usize) {
         self.header().set_owner_id(id);
+    }
+
+    /// An [`AbortHandle`] of this task (one more ref-count, owned by the handle).
+    #[cfg(feature = "sync")]
+    pub(crate) fn abort_handle(&self) -> AbortHandle {
+        self.header().state.ref_inc();
+        AbortHandle::new(self.raw)
     }
 
     /// See [`Header::bulk`].

@@ -1,0 +1,1310 @@
+//! tokio's runtime API (`tokio::runtime`, `tokio::spawn`) over the per-core launcher: the set the
+//! `tokio` shim re-exports. Needs `sync`.
+//!
+//! ```no_run
+//! use monoio::multi_thread::compat::{spawn, Builder};
+//!
+//! let rt = Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+//! rt.block_on(async {
+//!     // Placed on the least-loaded worker; `Send` futures only, as in tokio.
+//!     let h = spawn(async { 1 + 1 });
+//!     assert_eq!(h.await.unwrap(), 2);
+//! });
+//! ```
+//!
+//! # Model
+//!
+//! - **Multi-thread** ([`Builder::new_multi_thread`]): `worker_threads` rings (default: the CPUs
+//!   this process may use), one thread each, all background threads that run their tasks from
+//!   `build` until shutdown (a [`MultiThreadBuilder::launch`](super::MultiThreadBuilder::launch)
+//!   runtime). [`spawn`] places a task on one worker when it is spawned and it stays there
+//!   (no work stealing, no migration): from a worker of the runtime on that worker unless its
+//!   load exceeds the least-loaded worker's by more than an eighth plus [`LOCAL_SLACK`], from
+//!   anywhere else on the least-loaded worker (ties rotate). A worker's load is the number of
+//!   tasks placed on it that have not finished, counted from the moment they are placed (so
+//!   spawns still queued in its control channel count).
+//! - **`block_on`** runs its future on the calling thread, on a ring of its own (built at the
+//!   first `block_on` of the runtime on that thread and kept for the next one), never on a
+//!   worker: the future need not be `Send`, so it cannot move. Tasks it spawns go to the
+//!   workers. The same holds for [`Handle::block_on`] from any thread that is not a worker.
+//! - **Current-thread** ([`Builder::new_current_thread`]): no worker threads. Tasks run on the
+//!   ring of the thread inside `block_on`, only while it is inside; spawns from other threads
+//!   (or from this one outside `block_on`) wait in a queue that `block_on` drains. Tasks stay on
+//!   the thread that first ran them.
+//! - **Shutdown** (dropping the [`Runtime`], [`Runtime::shutdown_timeout`],
+//!   [`Runtime::shutdown_background`]): every task placed by [`spawn`] is cancelled (its future
+//!   dropped on its worker; its `JoinHandle` gives a cancelled `JoinError`), and so is every
+//!   later spawn. Tasks spawned with the local [`crate::spawn`] on a worker are dropped with the
+//!   worker's runtime, not cancelled. `spawn_blocking` closures keep running; the drop does not
+//!   wait for them.
+//! - **Context**: workers, `block_on` and [`Handle::enter`] make the runtime current for
+//!   [`Handle::current`], [`spawn`], [`spawn_blocking`]; `spawn_blocking` closures run with it
+//!   entered. On a plain monoio runtime (no compat runtime current) [`spawn`] is the local
+//!   [`crate::spawn`].
+//! - Timers are always enabled (`enable_io`/`enable_time` are accepted and ignored); each ring
+//!   is `RuntimeBuilder::<IoUringDriver>::new().enable_timer()`.
+
+use std::{
+    cell::{Cell, RefCell},
+    fmt,
+    future::{poll_fn, Future},
+    io,
+    marker::PhantomData,
+    panic::{catch_unwind, AssertUnwindSafe},
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex, MutexGuard, OnceLock, Weak,
+    },
+    task::{Context, Poll, Waker},
+    thread,
+    time::{Duration, Instant},
+};
+
+use super::{Handle as Workers, Launched, Msg};
+use crate::{
+    blocking::DefaultThreadPool,
+    runtime::{ParkHooks, CURRENT},
+    scheduler::LocalScheduler,
+    task::{new_task, AbortHandle, JoinHandle, Task},
+    time::TimeDriver,
+    utils::thread_id::DEFAULT_THREAD_ID,
+    IoUringDriver, RuntimeBuilder,
+};
+
+/// The driver of every ring of a compat runtime.
+type Drv = TimeDriver<IoUringDriver>;
+type Ring = crate::Runtime<Drv>;
+type Hook = Arc<dyn Fn() + Send + Sync>;
+
+/// A worker keeps a task it spawns itself while its load is at most the least-loaded worker's
+/// plus an eighth plus this many tasks.
+pub const LOCAL_SLACK: usize = 4;
+
+/// Grace the per-core runtime gives the workers to cancel their tasks after a shutdown.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(60);
+
+/// Task polls a shutdown waits for aborted tasks to finish before it gives up on them.
+const SWEEP_ROUNDS: usize = 1024;
+
+const NO_CONTEXT: &str =
+    "there is no reactor running, must be called from the context of a Tokio 1.x runtime";
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// ===== builder =====
+
+/// tokio's `runtime::RuntimeFlavor`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RuntimeFlavor {
+    /// [`Builder::new_current_thread`].
+    CurrentThread,
+    /// [`Builder::new_multi_thread`].
+    MultiThread,
+}
+
+/// tokio's `runtime::Builder`.
+pub struct Builder {
+    flavor: RuntimeFlavor,
+    worker_threads: Option<usize>,
+    thread_name: Arc<dyn Fn() -> String + Send + Sync>,
+    stack_size: Option<usize>,
+    on_start: Option<Hook>,
+    on_stop: Option<Hook>,
+    on_park: Option<Hook>,
+    on_unpark: Option<Hook>,
+    max_blocking_threads: usize,
+    keep_alive: Option<Duration>,
+}
+
+impl fmt::Debug for Builder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Builder")
+            .field("flavor", &self.flavor)
+            .field("worker_threads", &self.worker_threads)
+            .field("stack_size", &self.stack_size)
+            .field("max_blocking_threads", &self.max_blocking_threads)
+            .field("keep_alive", &self.keep_alive)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Builder {
+    fn new(flavor: RuntimeFlavor) -> Builder {
+        Builder {
+            flavor,
+            worker_threads: None,
+            thread_name: Arc::new(|| "tokio-runtime-worker".into()),
+            stack_size: None,
+            on_start: None,
+            on_stop: None,
+            on_park: None,
+            on_unpark: None,
+            max_blocking_threads: 512,
+            keep_alive: None,
+        }
+    }
+
+    /// A runtime that runs its tasks on the thread inside `block_on`.
+    pub fn new_current_thread() -> Builder {
+        Builder::new(RuntimeFlavor::CurrentThread)
+    }
+
+    /// A per-core runtime: `worker_threads` rings, one thread each.
+    pub fn new_multi_thread() -> Builder {
+        Builder::new(RuntimeFlavor::MultiThread)
+    }
+
+    /// Accepted; IO and timers are always on.
+    pub fn enable_all(&mut self) -> &mut Self {
+        self
+    }
+
+    /// Accepted; IO is always on.
+    pub fn enable_io(&mut self) -> &mut Self {
+        self
+    }
+
+    /// Accepted; timers are always on.
+    pub fn enable_time(&mut self) -> &mut Self {
+        self
+    }
+
+    /// Number of worker rings (multi-thread only; ignored for current-thread). Default: the
+    /// CPUs this process may run on.
+    ///
+    /// # Panics
+    /// If `val` is 0.
+    #[track_caller]
+    pub fn worker_threads(&mut self, val: usize) -> &mut Self {
+        assert!(val > 0, "Worker threads cannot be set to 0");
+        self.worker_threads = Some(val);
+        self
+    }
+
+    /// Most threads of the blocking pool (default 512).
+    ///
+    /// # Panics
+    /// If `val` is 0.
+    #[track_caller]
+    pub fn max_blocking_threads(&mut self, val: usize) -> &mut Self {
+        assert!(val > 0, "Max blocking threads cannot be set to 0");
+        self.max_blocking_threads = val;
+        self
+    }
+
+    /// Name of the worker and blocking threads (default `tokio-runtime-worker`).
+    pub fn thread_name(&mut self, val: impl Into<String>) -> &mut Self {
+        let val = val.into();
+        self.thread_name = Arc::new(move || val.clone());
+        self
+    }
+
+    /// Names the worker and blocking threads with `f()`.
+    pub fn thread_name_fn<F>(&mut self, f: F) -> &mut Self
+    where
+        F: Fn() -> String + Send + Sync + 'static,
+    {
+        self.thread_name = Arc::new(f);
+        self
+    }
+
+    /// Stack size of the worker and blocking threads.
+    pub fn thread_stack_size(&mut self, val: usize) -> &mut Self {
+        self.stack_size = Some(val);
+        self
+    }
+
+    /// Run `f` on every worker thread when it starts (with its ring current) and on every
+    /// blocking thread.
+    pub fn on_thread_start<F>(&mut self, f: F) -> &mut Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.on_start = Some(Arc::new(f));
+        self
+    }
+
+    /// Run `f` on every worker and blocking thread before it stops.
+    pub fn on_thread_stop<F>(&mut self, f: F) -> &mut Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.on_stop = Some(Arc::new(f));
+        self
+    }
+
+    /// Run `f` before a ring of the runtime parks.
+    pub fn on_thread_park<F>(&mut self, f: F) -> &mut Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.on_park = Some(Arc::new(f));
+        self
+    }
+
+    /// Run `f` after a ring of the runtime unparks.
+    pub fn on_thread_unpark<F>(&mut self, f: F) -> &mut Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.on_unpark = Some(Arc::new(f));
+        self
+    }
+
+    /// How long an idle blocking thread lives (default 10 s).
+    pub fn thread_keep_alive(&mut self, duration: Duration) -> &mut Self {
+        self.keep_alive = Some(duration);
+        self
+    }
+
+    /// Accepted and ignored: a worker handles at most
+    /// [`INBOX_BATCH`](super::INBOX_BATCH) control messages (spawns) before its other tasks.
+    pub fn event_interval(&mut self, _val: u32) -> &mut Self {
+        self
+    }
+
+    /// Accepted and ignored: there is no global queue.
+    pub fn global_queue_interval(&mut self, _val: u32) -> &mut Self {
+        self
+    }
+
+    /// Accepted and ignored: a ring reaps all its completions per park.
+    pub fn max_io_events_per_tick(&mut self, _val: usize) -> &mut Self {
+        self
+    }
+
+    /// Start the runtime: the multi-thread flavor starts its workers here.
+    pub fn build(&mut self) -> io::Result<Runtime> {
+        match self.flavor {
+            RuntimeFlavor::CurrentThread => self.build_current(),
+            RuntimeFlavor::MultiThread => self.build_multi(),
+        }
+    }
+
+    fn pool(&self) -> io::Result<DefaultThreadPool> {
+        let mut b = DefaultThreadPool::builder()
+            .max_threads(self.max_blocking_threads)
+            .thread_name((self.thread_name)());
+        if let Some(k) = self.keep_alive {
+            b = b.keep_alive(Some(k));
+        }
+        if let Some(s) = self.stack_size {
+            b = b.stack_size(s);
+        }
+        if let Some(f) = self.on_start.clone() {
+            b = b.on_thread_start(move || f());
+        }
+        if let Some(f) = self.on_stop.clone() {
+            b = b.on_thread_stop(move || f());
+        }
+        b.build()
+    }
+
+    fn park_hooks(&self) -> ParkHooks {
+        ParkHooks {
+            on_park: self.on_park.clone(),
+            on_unpark: self.on_unpark.clone(),
+        }
+    }
+
+    fn shared(&self, kind: Kind, pool: DefaultThreadPool) -> Arc<Shared> {
+        Arc::new(Shared {
+            flavor: self.flavor,
+            closed: AtomicBool::new(false),
+            pool: Mutex::new(pool),
+            template: Mutex::new(template()),
+            park: self.park_hooks(),
+            kind,
+        })
+    }
+
+    fn build_current(&self) -> io::Result<Runtime> {
+        let pool = self.pool()?;
+        let shared = self.shared(
+            Kind::Current {
+                inject: Mutex::new(Inject::default()),
+            },
+            pool,
+        );
+        Ok(Runtime {
+            handle: Handle { inner: shared },
+            launched: None,
+        })
+    }
+
+    fn build_multi(&self) -> io::Result<Runtime> {
+        let n = self.worker_threads.unwrap_or_else(|| {
+            thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+        });
+        let pool = self.pool()?;
+        let loads: Arc<[Load]> = (0..n).map(|_| Load::default()).collect();
+        let shared = self.shared(
+            Kind::Multi {
+                workers: OnceLock::new(),
+                loads,
+            },
+            pool.clone(),
+        );
+
+        let name = self.thread_name.clone();
+        let mut b = template()
+            .multi_thread()
+            .worker_threads(n)
+            .thread_name_fn(move |_| name())
+            .remote_spawn(true)
+            .blocking_pool(pool)
+            .shutdown_grace(SHUTDOWN_GRACE);
+        if let Some(s) = self.stack_size {
+            b = b.thread_stack_size(s);
+        }
+        if let Some(f) = self.on_park.clone() {
+            b = b.on_thread_park(move || f());
+        }
+        if let Some(f) = self.on_unpark.clone() {
+            b = b.on_thread_unpark(move || f());
+        }
+        // The worker's context for its whole life, set before the user's hook so the hook can
+        // use `Handle::current()` and `spawn`.
+        let weak = Arc::downgrade(&shared);
+        let user = self.on_start.clone();
+        b = b.on_thread_start(move || {
+            if let (Some(inner), Some(i)) = (weak.upgrade(), super::worker_index()) {
+                CONTEXT.with(|c| *c.borrow_mut() = Some((Handle { inner }, Role::Worker(i))));
+            }
+            if let Some(f) = &user {
+                f();
+            }
+        });
+        let user = self.on_stop.clone();
+        b = b.on_thread_stop(move || {
+            if let Some(f) = &user {
+                f();
+            }
+            let _ = CONTEXT.try_with(|c| c.borrow_mut().take());
+        });
+
+        let launched = b.launch(|_| worker_root())?;
+        if let Kind::Multi { workers, .. } = &shared.kind {
+            let _ = workers.set(launched.handle().clone());
+        }
+        Ok(Runtime {
+            handle: Handle { inner: shared },
+            launched: Some(launched),
+        })
+    }
+}
+
+/// Every ring of a compat runtime: the default ring with the timer.
+fn template() -> RuntimeBuilder<Drv> {
+    RuntimeBuilder::<IoUringDriver>::new().enable_timer()
+}
+
+// ===== shared state =====
+
+struct Shared {
+    flavor: RuntimeFlavor,
+    /// Shut down: spawns are cancelled, adopted tasks too.
+    closed: AtomicBool,
+    /// One producer handle (`!Sync`), used under the lock by threads without a ring of this
+    /// runtime; every ring has its own clone attached.
+    pool: Mutex<DefaultThreadPool>,
+    /// For the `block_on` rings (`clone_template` under the lock).
+    template: Mutex<RuntimeBuilder<Drv>>,
+    /// The park hooks of the current-thread ring.
+    park: ParkHooks,
+    kind: Kind,
+}
+
+enum Kind {
+    Multi {
+        /// The per-core runtime; set once `launch` returned (on a worker before that, use
+        /// `super::Handle::current()`).
+        workers: OnceLock<Workers>,
+        loads: Arc<[Load]>,
+    },
+    Current {
+        inject: Mutex<Inject>,
+    },
+}
+
+/// Tasks spawned onto a current-thread runtime from outside its `block_on`.
+#[derive(Default)]
+struct Inject {
+    tasks: Vec<Placed>,
+    /// The waker of the `block_on` that drains this queue, while one runs.
+    waker: Option<Waker>,
+}
+
+/// Placed tasks of a worker that have not finished; one cache line each.
+#[derive(Default)]
+#[repr(align(128))]
+struct Load(AtomicUsize);
+
+/// The least-loaded worker, or `here` (the calling worker) while its load is within the slack.
+fn place(loads: &[Load], here: Option<usize>) -> usize {
+    let n = loads.len();
+    if n == 1 {
+        return 0;
+    }
+    let start = match here {
+        Some(i) => i,
+        None => NEXT.with(|c| {
+            let v = c.get();
+            c.set(v.wrapping_add(1));
+            v % n
+        }),
+    };
+    let mut best = start;
+    let mut min = loads[start].0.load(Ordering::Relaxed);
+    for k in 1..n {
+        let i = if start + k >= n {
+            start + k - n
+        } else {
+            start + k
+        };
+        let l = loads[i].0.load(Ordering::Relaxed);
+        if l < min {
+            min = l;
+            best = i;
+        }
+    }
+    if let Some(h) = here {
+        if loads[h].0.load(Ordering::Relaxed) <= min + min / 8 + LOCAL_SLACK {
+            return h;
+        }
+    }
+    best
+}
+
+pin_project_lite::pin_project! {
+    /// A placed task's future: counts in its worker's load until it is dropped (finished,
+    /// cancelled, or never started).
+    struct Counted<F> {
+        #[pin]
+        inner: F,
+        loads: Arc<[Load]>,
+        index: usize,
+    }
+
+    impl<F> PinnedDrop for Counted<F> {
+        fn drop(this: Pin<&mut Self>) {
+            let this = this.project();
+            this.loads[*this.index].0.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl<F: Future> Future for Counted<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        self.project().inner.poll(cx)
+    }
+}
+
+// ===== a task on its way to its thread =====
+
+/// A task created on one thread to be run by another: its future and output are `Send`, it was
+/// never polled and has no owner yet. The receiving runtime [`adopt`](Self::adopt)s it; dropping
+/// it instead cancels it (its `JoinHandle` resolves to a cancelled `JoinError`).
+pub(crate) struct Placed {
+    task: Option<Task<LocalScheduler>>,
+}
+
+// SAFETY: `Placed::new` is the only constructor and requires `F: Send` and `F::Output: Send`,
+// so the task's future and output may be touched from any thread. The task was never polled
+// and has no owner (`DEFAULT_THREAD_ID`), so nothing in it is tied to a thread yet: no waker of
+// it exists, `Header::bulk` is unused until the owner polls, `LocalScheduler` is a unit struct,
+// and the ref-count and state are atomic (the `JoinHandle`, already `Send`, works on them from
+// any thread). The two things done with it are `adopt` (sets the owner, then queues it on the
+// adopting thread's runtime, before any poll) and `Drop` (`cancel_unpolled`: drops the `Send`
+// future and stores a cancelled output, as `BlockingTask` does on pool threads).
+unsafe impl Send for Placed {}
+
+impl Placed {
+    fn new<F>(future: F) -> (Placed, JoinHandle<F::Output>)
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let (task, join) = new_task(DEFAULT_THREAD_ID, future, LocalScheduler);
+        (Placed { task: Some(task) }, join)
+    }
+
+    /// Run the task on this thread's runtime (inside its `block_on`), or cancel it if the compat
+    /// runtime current here is shut down.
+    pub(crate) fn adopt(mut self) {
+        let task = self.task.take().expect("a placed task is adopted once");
+        let closed = CONTEXT
+            .try_with(|c| {
+                c.borrow()
+                    .as_ref()
+                    .is_some_and(|(h, _)| h.inner.closed.load(Ordering::Acquire))
+            })
+            .unwrap_or(true);
+        if closed {
+            task.cancel_unpolled();
+            return;
+        }
+        track(task.abort_handle());
+        CURRENT.with(|ctx| {
+            // No waker of the task exists yet (never polled), so the owner is set before any
+            // wake can read it.
+            task.set_owner_id(ctx.thread_id);
+            ctx.tasks.push(task);
+        });
+    }
+}
+
+impl Drop for Placed {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.cancel_unpolled();
+        }
+    }
+}
+
+/// A `JoinHandle` that resolves to a cancelled `JoinError` (spawn after shutdown).
+fn cancelled<F>(future: F) -> JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let (placed, join) = Placed::new(future);
+    drop(placed);
+    join
+}
+
+// ===== per-thread state =====
+
+/// What this thread is to the current compat runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    /// [`Handle::enter`] on a thread without a ring of the runtime.
+    Entered,
+    /// Inside the runtime's `block_on` on this thread.
+    BlockOn,
+    /// Worker `i` of a multi-thread runtime (for the thread's whole life).
+    Worker(usize),
+}
+
+thread_local! {
+    /// The compat runtime current on this thread.
+    static CONTEXT: RefCell<Option<(Handle, Role)>> = const { RefCell::new(None) };
+    /// Tasks placed or spawned onto this thread's ring by a compat runtime and not known to be
+    /// finished: a worker's (for its life), or a current-thread runtime's while this thread is
+    /// inside its `block_on`. Cancelled at shutdown.
+    static TRACKED: RefCell<Vec<AbortHandle>> = const { RefCell::new(Vec::new()) };
+    /// The `block_on` rings of this thread, one per compat runtime.
+    static RINGS: RefCell<Vec<LocalRing>> = const { RefCell::new(Vec::new()) };
+    /// Rotating start of `place` for threads that are not workers.
+    static NEXT: Cell<usize> = const { Cell::new(0) };
+}
+
+fn track(task: AbortHandle) {
+    TRACKED.with(|t| {
+        let mut t = t.borrow_mut();
+        // Forget finished tasks once the list doubled, so it stays O(live tasks).
+        if t.len() >= 64 && t.len() == t.capacity() {
+            t.retain(|h| !h.is_finished());
+        }
+        t.push(task);
+    });
+}
+
+/// Sets this thread's compat context; restores the previous one on drop.
+struct ContextGuard {
+    prev: Option<(Handle, Role)>,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl ContextGuard {
+    fn set(handle: Handle, role: Role) -> ContextGuard {
+        let prev = CONTEXT.with(|c| c.borrow_mut().replace((handle, role)));
+        ContextGuard {
+            prev,
+            _not_send: PhantomData,
+        }
+    }
+}
+
+impl Drop for ContextGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        let _ = CONTEXT.try_with(|c| *c.borrow_mut() = prev);
+    }
+}
+
+/// A `block_on` ring of this thread.
+struct LocalRing {
+    shared: Weak<Shared>,
+    /// `None` while a `block_on` uses it.
+    ring: Option<Ring>,
+    /// Current-thread runtime: its tasks on this ring (in `TRACKED` while inside `block_on`).
+    tracked: Vec<AbortHandle>,
+}
+
+impl LocalRing {
+    fn is_dead(&self) -> bool {
+        self.shared
+            .upgrade()
+            .is_none_or(|s| s.closed.load(Ordering::Acquire))
+    }
+}
+
+impl Drop for LocalRing {
+    fn drop(&mut self) {
+        if let Some(ring) = self.ring.take() {
+            // May run in this thread's TLS destructors, where the ring's own thread-locals can
+            // be gone already: a failed drop leaks what is left of the ring.
+            let _ = catch_unwind(AssertUnwindSafe(move || drop(ring)));
+        }
+    }
+}
+
+/// This thread's ring of a runtime, taken for one `block_on`; put back on drop.
+struct RingLease {
+    shared: Arc<Shared>,
+    ring: Option<Ring>,
+    /// `TRACKED` before a current-thread `block_on` swapped the runtime's list in.
+    tracked_prev: Option<Vec<AbortHandle>>,
+}
+
+impl RingLease {
+    fn take(shared: &Arc<Shared>) -> io::Result<RingLease> {
+        let (dead, ring, tracked) = RINGS.with(|r| {
+            let mut r = r.borrow_mut();
+            let mut dead = Vec::new();
+            let mut i = 0;
+            while i < r.len() {
+                if r[i].is_dead() {
+                    dead.push(r.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            match r
+                .iter_mut()
+                .find(|e| std::ptr::eq(e.shared.as_ptr(), Arc::as_ptr(shared)))
+            {
+                Some(e) => (dead, e.ring.take(), std::mem::take(&mut e.tracked)),
+                None => {
+                    r.push(LocalRing {
+                        shared: Arc::downgrade(shared),
+                        ring: None,
+                        tracked: Vec::new(),
+                    });
+                    (dead, None, Vec::new())
+                }
+            }
+        });
+        drop(dead);
+        let mut lease = RingLease {
+            shared: shared.clone(),
+            ring: None,
+            tracked_prev: None,
+        };
+        if shared.flavor == RuntimeFlavor::CurrentThread {
+            lease.tracked_prev =
+                Some(TRACKED.with(|t| std::mem::replace(&mut *t.borrow_mut(), tracked)));
+        }
+        lease.ring = Some(match ring {
+            Some(ring) => ring,
+            None => shared.build_ring()?,
+        });
+        Ok(lease)
+    }
+
+    fn ring(&mut self) -> &mut Ring {
+        self.ring.as_mut().expect("leased ring")
+    }
+}
+
+impl Drop for RingLease {
+    fn drop(&mut self) {
+        let tracked = self
+            .tracked_prev
+            .take()
+            .map(|prev| TRACKED.with(|t| std::mem::replace(&mut *t.borrow_mut(), prev)));
+        let ring = self.ring.take();
+        let mut back = Some((ring, tracked));
+        let _ = RINGS.try_with(|r| {
+            let mut r = r.borrow_mut();
+            if let Some(e) = r
+                .iter_mut()
+                .find(|e| std::ptr::eq(e.shared.as_ptr(), Arc::as_ptr(&self.shared)))
+            {
+                let (ring, tracked) = back.take().expect("once");
+                e.ring = ring;
+                if let Some(t) = tracked {
+                    e.tracked = t;
+                }
+            }
+        });
+        // Not found (the runtime shut down meanwhile, or TLS is going away): dropped here.
+        drop(back);
+    }
+}
+
+impl Shared {
+    fn build_ring(&self) -> io::Result<Ring> {
+        let b = lock(&self.template).clone_template();
+        let pool = lock(&self.pool).clone();
+        let mut b = b.attach_thread_pool(Box::new(pool));
+        if self.flavor == RuntimeFlavor::CurrentThread {
+            b = b.with_park_hooks(&self.park);
+        }
+        b.build()
+    }
+}
+
+/// Abort `tasks` (inside their runtime: the abort wakes them locally) and wait until they
+/// finished, at most [`SWEEP_ROUNDS`] polls of this future.
+async fn abort_all(tasks: Vec<AbortHandle>) {
+    for t in &tasks {
+        t.abort();
+    }
+    let mut rounds = 0;
+    poll_fn(|cx| {
+        if rounds >= SWEEP_ROUNDS || tasks.iter().all(|t| t.is_finished()) {
+            return Poll::Ready(());
+        }
+        rounds += 1;
+        // Behind the aborted tasks, which are queued already.
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await;
+}
+
+/// A multi-thread worker's top-level future: idle until shutdown, then cancel the placed tasks.
+async fn worker_root() {
+    super::stopping().await;
+    // From here on `adopt` cancels (it sees `closed`, set before the shutdown this worker saw).
+    let tasks = TRACKED.with(|t| std::mem::take(&mut *t.borrow_mut()));
+    abort_all(tasks).await;
+}
+
+// ===== handle =====
+
+/// tokio's `runtime::Handle`: `Send + Sync`, cheap to clone, usable from any thread.
+#[derive(Clone)]
+pub struct Handle {
+    inner: Arc<Shared>,
+}
+
+impl fmt::Debug for Handle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Handle")
+            .field("flavor", &self.inner.flavor)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Handle {
+    /// The runtime current on this thread (a worker, inside `block_on`, or entered).
+    ///
+    /// # Panics
+    /// Without one; see [`try_current`](Self::try_current).
+    #[track_caller]
+    pub fn current() -> Handle {
+        match Handle::try_current() {
+            Ok(h) => h,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// The runtime current on this thread, if any.
+    pub fn try_current() -> Result<Handle, TryCurrentError> {
+        match CONTEXT.try_with(|c| c.borrow().as_ref().map(|(h, _)| h.clone())) {
+            Ok(Some(h)) => Ok(h),
+            Ok(None) => Err(TryCurrentError(TryCurrentErrorKind::NoContext)),
+            Err(_) => Err(TryCurrentError(TryCurrentErrorKind::ThreadLocalDestroyed)),
+        }
+    }
+
+    /// This runtime's role on this thread, if it is the current one.
+    fn role(&self) -> Option<Role> {
+        CONTEXT
+            .try_with(|c| match &*c.borrow() {
+                Some((h, role)) if Arc::ptr_eq(&h.inner, &self.inner) => Some(*role),
+                _ => None,
+            })
+            .ok()
+            .flatten()
+    }
+
+    /// Make this runtime current on this thread until the guard is dropped (on a worker or
+    /// inside `block_on` of this runtime, that role is kept).
+    pub fn enter(&self) -> EnterGuard<'_> {
+        let role = match self.role() {
+            Some(r) => r,
+            None => Role::Entered,
+        };
+        EnterGuard {
+            _guard: ContextGuard::set(self.clone(), role),
+            _handle: PhantomData,
+        }
+    }
+
+    /// The flavor of the runtime.
+    pub fn runtime_flavor(&self) -> RuntimeFlavor {
+        self.inner.flavor
+    }
+
+    /// The per-core runtime under a multi-thread runtime (worker rings for `msg_ring`,
+    /// `spawn_on` of `!Send` futures, `stopping()`); `None` for current-thread.
+    pub fn workers(&self) -> Option<Workers> {
+        match &self.inner.kind {
+            Kind::Multi { workers, .. } => workers.get().cloned().or_else(Workers::try_current),
+            Kind::Current { .. } => None,
+        }
+    }
+
+    /// Spawn `future` on this runtime: see the [module docs](self) for where it runs.
+    #[track_caller]
+    pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.spawn_inner(future, self.role(), None)
+    }
+
+    /// Spawn `future` on worker `i` of a multi-thread runtime (no placement); on a
+    /// current-thread runtime the same as [`spawn`](Self::spawn).
+    ///
+    /// # Panics
+    /// If `i` is not a worker index.
+    #[track_caller]
+    pub fn spawn_on<F>(&self, i: usize, future: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.spawn_inner(future, self.role(), Some(i))
+    }
+
+    fn spawn_inner<F>(
+        &self,
+        future: F,
+        role: Option<Role>,
+        on: Option<usize>,
+    ) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        if self.inner.closed.load(Ordering::Acquire) {
+            return cancelled(future);
+        }
+        match &self.inner.kind {
+            Kind::Multi { workers, loads } => {
+                let here = match role {
+                    Some(Role::Worker(i)) => Some(i),
+                    _ => None,
+                };
+                let i = match on {
+                    Some(i) => {
+                        assert!(i < loads.len(), "no worker {i}: {} workers", loads.len());
+                        i
+                    }
+                    None => place(loads, here),
+                };
+                loads[i].0.fetch_add(1, Ordering::Relaxed);
+                let future = Counted {
+                    inner: future,
+                    loads: loads.clone(),
+                    index: i,
+                };
+                if here == Some(i) && CURRENT.is_set() {
+                    let join = crate::spawn(future);
+                    track(join.abort_handle());
+                    return join;
+                }
+                let (placed, join) = Placed::new(future);
+                let msg = Msg::Task(placed);
+                match workers.get() {
+                    Some(w) => w.post(i, msg),
+                    // On a worker before `build` returned (a start hook).
+                    None => match Workers::try_current() {
+                        Some(w) => w.post(i, msg),
+                        None => drop(msg),
+                    },
+                }
+                join
+            }
+            Kind::Current { inject } => {
+                if role == Some(Role::BlockOn) && CURRENT.is_set() {
+                    let join = crate::spawn(future);
+                    track(join.abort_handle());
+                    return join;
+                }
+                let (placed, join) = Placed::new(future);
+                let waker = {
+                    let mut inj = lock(inject);
+                    // Under the lock: the shutdown drains the queue after setting `closed`.
+                    if self.inner.closed.load(Ordering::Acquire) {
+                        drop(inj);
+                        drop(placed);
+                        return join;
+                    }
+                    inj.tasks.push(placed);
+                    inj.waker.take()
+                };
+                if let Some(w) = waker {
+                    w.wake();
+                }
+                join
+            }
+        }
+    }
+
+    /// Run `f` on the runtime's blocking pool, with this runtime entered.
+    pub fn spawn_blocking<F, R>(&self, f: F) -> JoinHandle<R>
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        let h = self.clone();
+        let f = move || {
+            let _g = h.enter();
+            f()
+        };
+        if matches!(self.role(), Some(Role::Worker(_) | Role::BlockOn)) && CURRENT.is_set() {
+            // This thread's ring has its own producer handle of the pool.
+            crate::spawn_blocking(f)
+        } else {
+            crate::blocking::spawn_blocking_on(&*lock(&self.inner.pool), f)
+        }
+    }
+
+    /// Run `future` to completion on this thread (see the [module docs](self)).
+    ///
+    /// # Panics
+    /// Inside a runtime (a worker, a task, another `block_on`); if the ring of this thread
+    /// cannot be built; or if `future` panics.
+    #[track_caller]
+    pub fn block_on<F: Future>(&self, future: F) -> F::Output {
+        if CURRENT.is_set() {
+            panic!(
+                "Cannot start a runtime from within a runtime. This happens because a function \
+                 (like `block_on`) attempted to block the current thread while the thread is \
+                 being used to drive asynchronous tasks."
+            );
+        }
+        let mut lease = match RingLease::take(&self.inner) {
+            Ok(l) => l,
+            Err(e) => panic!("failed to build the block_on ring: {e}"),
+        };
+        let _ctx = ContextGuard::set(self.clone(), Role::BlockOn);
+        match &self.inner.kind {
+            Kind::Multi { .. } => lease.ring().block_on(future),
+            Kind::Current { inject } => {
+                let mut future = std::pin::pin!(future);
+                let out = lease.ring().block_on(poll_fn(|cx| {
+                    drain(inject, cx);
+                    future.as_mut().poll(cx)
+                }));
+                lock(inject).waker = None;
+                out
+            }
+        }
+    }
+}
+
+/// Start the tasks queued for a current-thread runtime and register for more.
+fn drain(inject: &Mutex<Inject>, cx: &Context<'_>) {
+    let tasks = {
+        let mut inj = lock(inject);
+        if !inj.waker.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+            inj.waker = Some(cx.waker().clone());
+        }
+        if inj.tasks.is_empty() {
+            return;
+        }
+        std::mem::take(&mut inj.tasks)
+    };
+    for t in tasks {
+        t.adopt();
+    }
+}
+
+/// tokio's `runtime::EnterGuard`, from [`Handle::enter`]; `!Send`.
+pub struct EnterGuard<'a> {
+    _guard: ContextGuard,
+    _handle: PhantomData<&'a Handle>,
+}
+
+impl fmt::Debug for EnterGuard<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnterGuard").finish_non_exhaustive()
+    }
+}
+
+/// tokio's `runtime::TryCurrentError`, from [`Handle::try_current`].
+pub struct TryCurrentError(TryCurrentErrorKind);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TryCurrentErrorKind {
+    NoContext,
+    ThreadLocalDestroyed,
+}
+
+impl TryCurrentError {
+    /// No runtime is current on this thread.
+    pub fn is_missing_context(&self) -> bool {
+        self.0 == TryCurrentErrorKind::NoContext
+    }
+
+    /// The thread is exiting and its runtime context is gone.
+    pub fn is_thread_local_destroyed(&self) -> bool {
+        self.0 == TryCurrentErrorKind::ThreadLocalDestroyed
+    }
+}
+
+impl fmt::Debug for TryCurrentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl fmt::Display for TryCurrentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            TryCurrentErrorKind::NoContext => f.write_str(NO_CONTEXT),
+            TryCurrentErrorKind::ThreadLocalDestroyed => {
+                f.write_str("The Tokio context thread-local variable has been destroyed.")
+            }
+        }
+    }
+}
+
+impl std::error::Error for TryCurrentError {}
+
+// ===== free functions =====
+
+/// tokio's `spawn`: [`Handle::spawn`] on the current compat runtime; on a plain monoio runtime,
+/// the local [`crate::spawn`].
+///
+/// # Panics
+/// Outside any runtime.
+#[track_caller]
+pub fn spawn<F>(future: F) -> JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    match CONTEXT.try_with(|c| c.borrow().as_ref().map(|(h, role)| (h.clone(), *role))) {
+        Ok(Some((h, role))) => h.spawn_inner(future, Some(role), None),
+        _ if CURRENT.is_set() => crate::spawn(future),
+        _ => panic!("{NO_CONTEXT}"),
+    }
+}
+
+/// tokio's `task::spawn_blocking`: [`Handle::spawn_blocking`] on the current compat runtime;
+/// on a plain monoio runtime, [`crate::spawn_blocking`].
+///
+/// # Panics
+/// Outside any runtime.
+#[track_caller]
+pub fn spawn_blocking<F, R>(f: F) -> JoinHandle<R>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    match Handle::try_current() {
+        Ok(h) => h.spawn_blocking(f),
+        Err(_) if CURRENT.is_set() => crate::spawn_blocking(f),
+        Err(e) => panic!("{e}"),
+    }
+}
+
+// ===== runtime =====
+
+/// tokio's `runtime::Runtime`: `Send + Sync`. Dropping it shuts it down (see the
+/// [module docs](self)) and waits for the worker threads.
+pub struct Runtime {
+    handle: Handle,
+    launched: Option<Launched<()>>,
+}
+
+impl fmt::Debug for Runtime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Runtime")
+            .field("flavor", &self.handle.inner.flavor)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Runtime {
+    /// A multi-thread runtime with the default settings.
+    pub fn new() -> io::Result<Runtime> {
+        Builder::new_multi_thread().enable_all().build()
+    }
+
+    /// The runtime's handle.
+    pub fn handle(&self) -> &Handle {
+        &self.handle
+    }
+
+    /// [`Handle::spawn`].
+    #[track_caller]
+    pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.handle.spawn(future)
+    }
+
+    /// [`Handle::spawn_blocking`].
+    pub fn spawn_blocking<F, R>(&self, f: F) -> JoinHandle<R>
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        self.handle.spawn_blocking(f)
+    }
+
+    /// [`Handle::block_on`].
+    #[track_caller]
+    pub fn block_on<F: Future>(&self, future: F) -> F::Output {
+        self.handle.block_on(future)
+    }
+
+    /// [`Handle::enter`].
+    pub fn enter(&self) -> EnterGuard<'_> {
+        self.handle.enter()
+    }
+
+    /// Shut down and wait at most `duration` for the worker threads and the blocking pool;
+    /// threads still running after that are detached.
+    pub fn shutdown_timeout(mut self, duration: Duration) {
+        let deadline = Instant::now().checked_add(duration);
+        self.shutdown(Some(deadline.unwrap_or_else(far_future)));
+    }
+
+    /// Shut down without waiting for the worker threads.
+    pub fn shutdown_background(mut self) {
+        self.shutdown(Some(Instant::now()));
+    }
+
+    /// `deadline`: `None` waits for the workers (not for the blocking pool).
+    fn shutdown(&mut self, deadline: Option<Instant>) {
+        let inner = self.handle.inner.clone();
+        if inner.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        match &inner.kind {
+            Kind::Multi { workers, .. } => {
+                // `closed` is visible to a worker that saw this shutdown (`stopping()`).
+                if let Some(w) = workers.get() {
+                    w.shutdown();
+                }
+            }
+            Kind::Current { inject } => {
+                let queued = {
+                    let mut inj = lock(inject);
+                    inj.waker = None;
+                    std::mem::take(&mut inj.tasks)
+                };
+                // Cancelled: their `JoinHandle`s resolve.
+                drop(queued);
+            }
+        }
+        sweep_this_thread(&inner);
+        if let Some(launched) = self.launched.take() {
+            if matches!(self.handle.role(), Some(Role::Worker(_))) {
+                // Waiting for the workers here would wait for this thread: detach.
+                drop(launched);
+            } else {
+                match deadline {
+                    None => {
+                        let _ = launched.join();
+                    }
+                    Some(d) => {
+                        if launched.wait_until(d) {
+                            let _ = launched.join();
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(d) = deadline {
+            let pool = lock(&inner.pool).clone();
+            pool.shutdown_timeout(d.saturating_duration_since(Instant::now()));
+        }
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        self.shutdown(None);
+    }
+}
+
+fn far_future() -> Instant {
+    Instant::now() + Duration::from_secs(86400 * 365 * 30)
+}
+
+/// Drop this thread's `block_on` ring of `inner` (closed). A current-thread runtime's tasks on
+/// it are cancelled first, which needs a `block_on` of the ring: not possible inside another
+/// runtime, where they are only dropped with the ring.
+fn sweep_this_thread(inner: &Arc<Shared>) {
+    let entry = RINGS.try_with(|r| {
+        let mut r = r.borrow_mut();
+        r.iter()
+            .position(|e| std::ptr::eq(e.shared.as_ptr(), Arc::as_ptr(inner)))
+            .map(|i| r.swap_remove(i))
+    });
+    let Ok(Some(mut entry)) = entry else {
+        return;
+    };
+    let tasks = std::mem::take(&mut entry.tracked);
+    if tasks.is_empty() || CURRENT.is_set() {
+        return;
+    }
+    if let Some(ring) = entry.ring.as_mut() {
+        ring.block_on(abort_all(tasks));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn loads(v: &[usize]) -> Vec<Load> {
+        v.iter().map(|&l| Load(AtomicUsize::new(l))).collect()
+    }
+
+    #[test]
+    fn place_least_loaded() {
+        assert_eq!(place(&loads(&[5, 2, 7]), None), 1);
+        assert_eq!(place(&loads(&[3]), None), 0);
+    }
+
+    #[test]
+    fn place_rotates_ties() {
+        let l = loads(&[0, 0, 0, 0]);
+        let mut seen = [0; 4];
+        for _ in 0..8 {
+            seen[place(&l, None)] += 1;
+        }
+        assert_eq!(seen, [2, 2, 2, 2]);
+    }
+
+    #[test]
+    fn place_keeps_local_within_slack() {
+        // min 8: local kept up to 8 + 1 + LOCAL_SLACK.
+        assert_eq!(place(&loads(&[8, 8 + 1 + LOCAL_SLACK, 9]), Some(1)), 1);
+        assert_eq!(place(&loads(&[8, 8 + 2 + LOCAL_SLACK, 9]), Some(1)), 0);
+        assert_eq!(place(&loads(&[0, 0]), Some(1)), 1);
+    }
+}

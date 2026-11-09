@@ -165,6 +165,21 @@ where
     join
 }
 
+/// [`spawn_blocking`] on `pool` directly, from any thread (no runtime needed).
+pub(crate) fn spawn_blocking_on<F, R>(pool: &dyn ThreadPool, func: F) -> JoinHandle<R>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let fut = BlockingFuture(Some(func));
+    let (task, join) = new_task(DEFAULT_THREAD_ID, fut, NoopScheduler);
+    pool.schedule_task(BlockingTask {
+        task: Some(task),
+        mandatory: false,
+    });
+    join
+}
+
 // ===== DefaultThreadPool =====
 
 /// The queue a [`DefaultThreadPool`] runs on, set with [`BlockingPoolBuilder::queue`].

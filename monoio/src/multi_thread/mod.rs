@@ -87,6 +87,8 @@ use std::{
 };
 
 #[cfg(feature = "sync")]
+pub mod compat;
+#[cfg(feature = "sync")]
 mod remote;
 #[cfg(feature = "utils")]
 mod steer;
@@ -123,6 +125,9 @@ pub(crate) enum Msg {
     /// Run a closure on the worker (remote spawn).
     #[cfg(feature = "sync")]
     Run(Box<dyn FnOnce() + Send>),
+    /// Start a task placed on this worker by [`compat::spawn`].
+    #[cfg(feature = "sync")]
+    Task(compat::Placed),
 }
 
 // ===== builder =====
@@ -713,7 +718,11 @@ where
             tb = tb.stack_size(size);
         }
         let (tx, rx) = mpsc::channel::<io::Result<Handle>>();
+        let done = Arc::new(Done::default());
+        let done2 = done.clone();
         let thread = tb.spawn(move || {
+            // Set when this thread ends, after the runtime (and so every worker) is gone.
+            let _done = DoneGuard(done2);
             let mut rt = match self.build() {
                 Ok(rt) => {
                     let _ = tx.send(Ok(rt.handle().clone()));
@@ -727,7 +736,11 @@ where
             rt.block_on(f)
         })?;
         match rx.recv() {
-            Ok(Ok(handle)) => Ok(Launched { thread, handle }),
+            Ok(Ok(handle)) => Ok(Launched {
+                thread,
+                handle,
+                done,
+            }),
             Ok(Err(e)) => {
                 let _ = thread.join();
                 Err(e)
@@ -1180,6 +1193,8 @@ async fn control_loop(ctl: &mut EventReceiver<Msg>) {
             Some(Msg::Wake) => {}
             #[cfg(feature = "sync")]
             Some(Msg::Run(job)) => job(),
+            #[cfg(feature = "sync")]
+            Some(Msg::Task(task)) => task.adopt(),
             // Not while the receiver keeps its own sender.
             None => std::future::pending::<()>().await,
         }
@@ -1480,6 +1495,24 @@ impl<D: Driver> Drop for MultiThreadRuntime<D> {
 pub struct Launched<T> {
     thread: JoinHandle<Vec<Result<T, WorkerError>>>,
     handle: Handle,
+    #[cfg_attr(not(feature = "sync"), allow(dead_code))]
+    done: Arc<Done>,
+}
+
+/// Set when a [`Launched`] runtime's thread ends.
+#[derive(Default)]
+struct Done {
+    done: Mutex<bool>,
+    cond: Condvar,
+}
+
+struct DoneGuard(Arc<Done>);
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        *self.0.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.0.cond.notify_all();
+    }
 }
 
 impl<T> fmt::Debug for Launched<T> {
@@ -1499,6 +1532,25 @@ impl<T> Launched<T> {
     /// Whether every worker returned and the runtime is gone.
     pub fn is_finished(&self) -> bool {
         self.thread.is_finished()
+    }
+
+    /// Wait at most until `deadline` for the runtime's thread to end; whether it did.
+    #[cfg(feature = "sync")]
+    pub(crate) fn wait_until(&self, deadline: Instant) -> bool {
+        let mut d = self.done.done.lock().unwrap_or_else(|e| e.into_inner());
+        while !*d {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            d = self
+                .done
+                .cond
+                .wait_timeout(d, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        true
     }
 
     /// Wait until every worker returned and the runtime is dropped; results in worker order.

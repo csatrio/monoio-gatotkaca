@@ -1,0 +1,345 @@
+//! The tokio-shaped runtime (`multi_thread::compat`): placement, context, shutdown.
+#![cfg(feature = "sync")]
+
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc, Barrier,
+    },
+    thread,
+    time::Duration,
+};
+
+use monoio::multi_thread::{
+    compat::{spawn, spawn_blocking, Builder, Handle, RuntimeFlavor},
+    worker_index,
+};
+
+fn multi(n: usize) -> monoio::multi_thread::compat::Runtime {
+    Builder::new_multi_thread()
+        .worker_threads(n)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn block_on_and_spawn_multi() {
+    let rt = multi(2);
+    assert_eq!(rt.handle().runtime_flavor(), RuntimeFlavor::MultiThread);
+    let out = rt.block_on(async {
+        // `block_on` runs on this thread, not on a worker.
+        assert_eq!(worker_index(), None);
+        let h = spawn(async { worker_index() });
+        h.await.unwrap()
+    });
+    assert!(matches!(out, Some(0 | 1)));
+}
+
+#[test]
+fn spawn_from_outside_any_context_runs_on_workers() {
+    let rt = multi(2);
+    let (tx, rx) = mpsc::channel();
+    // No `block_on` running: the workers run the task anyway.
+    rt.spawn(async move {
+        tx.send(worker_index()).unwrap();
+    });
+    let w = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(w.is_some());
+}
+
+/// 10k tasks spawned from `block_on` (not a worker) spread over the workers within ±10 %.
+#[test]
+fn placement_spreads_from_block_on() {
+    let n = 4;
+    let rt = multi(n);
+    let per = rt.block_on(async move {
+        let gate = Arc::new(Barrier::new(1));
+        let counts: Arc<Vec<AtomicUsize>> = Arc::new((0..n).map(|_| AtomicUsize::new(0)).collect());
+        let mut hs = Vec::new();
+        for _ in 0..10_000 {
+            let c = counts.clone();
+            let _g = gate.clone();
+            hs.push(spawn(async move {
+                c[worker_index().unwrap()].fetch_add(1, Ordering::Relaxed);
+                // Stay alive a while so the loads stay counted.
+                monoio::time::sleep(Duration::from_millis(50)).await;
+            }));
+        }
+        for h in hs {
+            h.await.unwrap();
+        }
+        counts
+            .iter()
+            .map(|c| c.load(Ordering::Relaxed))
+            .collect::<Vec<_>>()
+    });
+    let mean = 10_000 / n;
+    for (i, c) in per.iter().enumerate() {
+        assert!(
+            c.abs_diff(mean) * 10 <= mean,
+            "worker {i}: {c} tasks, mean {mean}: {per:?}"
+        );
+    }
+}
+
+/// From a worker, tasks stay local within the slack and then spread.
+#[test]
+fn placement_from_a_worker_prefers_it_then_spreads() {
+    let n = 4;
+    let rt = multi(n);
+    let per = rt.block_on(async move {
+        spawn(async move {
+            let me = worker_index().unwrap();
+            let counts: Arc<Vec<AtomicUsize>> =
+                Arc::new((0..n).map(|_| AtomicUsize::new(0)).collect());
+            let mut hs = Vec::new();
+            // A few stay local.
+            for _ in 0..4 {
+                hs.push(spawn(async move { worker_index().unwrap() }));
+            }
+            let first: Vec<usize> = {
+                let mut v = Vec::new();
+                for h in hs.drain(..) {
+                    v.push(h.await.unwrap());
+                }
+                v
+            };
+            assert!(first.iter().all(|&w| w == me), "{first:?} vs {me}");
+            let mut hs = Vec::new();
+            for _ in 0..10_000 {
+                let c = counts.clone();
+                hs.push(spawn(async move {
+                    c[worker_index().unwrap()].fetch_add(1, Ordering::Relaxed);
+                    monoio::time::sleep(Duration::from_millis(50)).await;
+                }));
+            }
+            for h in hs {
+                h.await.unwrap();
+            }
+            counts
+                .iter()
+                .map(|c| c.load(Ordering::Relaxed))
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap()
+    });
+    let mean = 10_000 / n;
+    for (i, c) in per.iter().enumerate() {
+        // The spawning worker keeps up to an eighth (plus the slack) more.
+        assert!(
+            c.abs_diff(mean) * 100 <= mean * 15,
+            "worker {i}: {c} tasks, mean {mean}: {per:?}"
+        );
+    }
+}
+
+struct DropCount(Arc<AtomicUsize>);
+impl Drop for DropCount {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Dropping the runtime cancels the tasks parked on every worker: futures dropped, handles
+/// cancelled.
+#[test]
+fn shutdown_cancels_per_core_tasks() {
+    let rt = multi(3);
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let handles: Vec<_> = (0..300)
+        .map(|_| {
+            let d = DropCount(dropped.clone());
+            rt.spawn(async move {
+                let _d = d;
+                std::future::pending::<()>().await;
+            })
+        })
+        .collect();
+    // Let them start.
+    thread::sleep(Duration::from_millis(100));
+    drop(rt);
+    assert_eq!(dropped.load(Ordering::SeqCst), 300);
+    let other = multi(1);
+    other.block_on(async move {
+        for h in handles {
+            assert!(h.await.unwrap_err().is_cancelled());
+        }
+    });
+}
+
+#[test]
+fn spawn_after_shutdown_is_cancelled() {
+    let rt = multi(2);
+    let handle = rt.handle().clone();
+    rt.shutdown_timeout(Duration::from_secs(5));
+    let h = handle.spawn(async { 1 });
+    let other = Builder::new_current_thread().build().unwrap();
+    assert!(other.block_on(h).unwrap_err().is_cancelled());
+}
+
+#[test]
+fn current_thread_runs_tasks_inside_block_on() {
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    assert_eq!(rt.handle().runtime_flavor(), RuntimeFlavor::CurrentThread);
+    let me = thread::current().id();
+    // Spawned outside `block_on`: queued until it runs.
+    let early = rt.spawn(async move { thread::current().id() });
+    let out = rt.block_on(async move {
+        let inner = spawn(async move { thread::current().id() });
+        (early.await.unwrap(), inner.await.unwrap())
+    });
+    assert_eq!(out, (me, me));
+}
+
+#[test]
+fn current_thread_spawn_from_another_thread_wakes_block_on() {
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    let handle = rt.handle().clone();
+    let me = thread::current().id();
+    let out = rt.block_on(async move {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            let h = handle.spawn(async move { thread::current().id() });
+            tx.send(h).unwrap();
+        });
+        rx.await.unwrap().await.unwrap()
+    });
+    assert_eq!(out, me);
+}
+
+#[test]
+fn current_thread_drop_cancels_tasks() {
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let d = DropCount(dropped.clone());
+    let h = rt.block_on(async move {
+        let h = spawn(async move {
+            let _d = d;
+            std::future::pending::<()>().await;
+        });
+        monoio::task::yield_now().await;
+        h
+    });
+    let queued = {
+        let d = DropCount(dropped.clone());
+        rt.spawn(async move {
+            let _d = d;
+        })
+    };
+    drop(rt);
+    assert_eq!(dropped.load(Ordering::SeqCst), 2);
+    let other = Builder::new_current_thread().build().unwrap();
+    other.block_on(async move {
+        assert!(h.await.unwrap_err().is_cancelled());
+        assert!(queued.await.unwrap_err().is_cancelled());
+    });
+}
+
+#[test]
+fn handle_current_and_enter() {
+    assert!(Handle::try_current().unwrap_err().is_missing_context());
+    let rt = multi(1);
+    {
+        let _g = rt.enter();
+        let h = Handle::current();
+        assert_eq!(h.runtime_flavor(), RuntimeFlavor::MultiThread);
+        // `spawn` works from an entered plain thread.
+        let (tx, rx) = mpsc::channel();
+        spawn(async move { tx.send(1).unwrap() });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+    }
+    assert!(Handle::try_current().is_err());
+    // On a worker.
+    let ok = rt.block_on(async {
+        spawn(async { Handle::try_current().is_ok() })
+            .await
+            .unwrap()
+    });
+    assert!(ok);
+}
+
+#[test]
+fn block_on_from_foreign_threads() {
+    let rt = multi(2);
+    let handle = rt.handle().clone();
+    let ts: Vec<_> = (0..4)
+        .map(|i| {
+            let h = handle.clone();
+            thread::spawn(move || {
+                h.block_on(async move { spawn(async move { i * 2 }).await.unwrap() })
+            })
+        })
+        .collect();
+    let mut out: Vec<_> = ts.into_iter().map(|t| t.join().unwrap()).collect();
+    out.sort();
+    assert_eq!(out, vec![0, 2, 4, 6]);
+}
+
+#[test]
+fn spawn_blocking_has_the_runtime_entered() {
+    let rt = multi(1);
+    let flavor = rt.block_on(async {
+        spawn_blocking(|| {
+            // tokio's pattern: back into async from a blocking thread.
+            Handle::current().block_on(async { spawn(async { 7 }).await.unwrap() })
+        })
+        .await
+        .unwrap()
+    });
+    assert_eq!(flavor, 7);
+    // From outside any context.
+    assert_eq!(rt.block_on(rt.spawn_blocking(|| 3)).unwrap(), 3);
+}
+
+#[test]
+#[should_panic(expected = "Cannot start a runtime from within a runtime")]
+fn block_on_inside_block_on_panics() {
+    let rt = multi(1);
+    let h = rt.handle().clone();
+    rt.block_on(async move { h.block_on(async {}) });
+}
+
+#[test]
+fn abort_a_placed_task() {
+    let rt = multi(2);
+    rt.block_on(async {
+        let h = spawn(std::future::pending::<()>());
+        h.abort();
+        assert!(h.await.unwrap_err().is_cancelled());
+    });
+}
+
+#[test]
+fn panic_in_a_placed_task_reaches_its_handle() {
+    let rt = multi(2);
+    rt.block_on(async {
+        let h = spawn(async { panic!("boom") });
+        assert!(h.await.unwrap_err().is_panic());
+        // The worker is still alive.
+        assert_eq!(spawn(async { 5 }).await.unwrap(), 5);
+    });
+}
+
+#[test]
+fn thread_hooks_and_names() {
+    let started = Arc::new(AtomicUsize::new(0));
+    let s = started.clone();
+    let rt = Builder::new_multi_thread()
+        .worker_threads(3)
+        .thread_name("compat-w")
+        .on_thread_start(move || {
+            s.fetch_add(1, Ordering::SeqCst);
+        })
+        .build()
+        .unwrap();
+    let name = rt.block_on(async {
+        spawn(async { thread::current().name().map(str::to_owned) })
+            .await
+            .unwrap()
+    });
+    assert_eq!(name.as_deref(), Some("compat-w"));
+    assert!(started.load(Ordering::SeqCst) >= 3);
+}

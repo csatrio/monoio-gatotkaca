@@ -86,7 +86,12 @@ impl Handle {
             .collect()
     }
 
-    fn is_current_worker(&self, i: usize) -> bool {
+    /// Queue `msg` on worker `i`'s control channel (see [`send`]).
+    pub(super) fn post(&self, i: usize, msg: Msg) {
+        send(&self.shared.workers[i].ctl, msg);
+    }
+
+    pub(super) fn is_current_worker(&self, i: usize) -> bool {
         WORKER.with(|w| {
             matches!(&*w.borrow(), Some((h, index)) if *index == i && Arc::ptr_eq(&h.shared, &self.shared))
         })

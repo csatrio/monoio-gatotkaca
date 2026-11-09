@@ -55,6 +55,15 @@ const _: () = {
     send::<crate::io::AsyncFdReadyMutGuard<'static, std::os::fd::OwnedFd>>();
     let () = <crate::io::AsyncFd<LocalFd> as NotSend<_>>::OK;
     let () = <crate::io::AsyncFd<UnsyncFd> as NotSync<_>>::OK;
+
+    // The tokio-shaped runtime (`multi_thread::compat`); `EnterGuard` stays on its thread (it
+    // restores that thread's context), as tokio's.
+    send_sync::<crate::multi_thread::compat::Runtime>();
+    send_sync::<crate::multi_thread::compat::Handle>();
+    send_sync::<crate::multi_thread::compat::Builder>();
+    send_sync::<crate::multi_thread::compat::TryCurrentError>();
+    send::<crate::multi_thread::compat::Placed>();
+    let () = <crate::multi_thread::compat::EnterGuard<'static> as NotSend<_>>::OK;
 };
 
 /// `<T as NotSend<_>>::OK` is ambiguous (a compile error) exactly when `T` is `Send`: the
