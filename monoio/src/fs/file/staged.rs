@@ -334,6 +334,8 @@ pub(crate) struct Inner {
     /// (`owned.rs`). The kernel may still write them, so every op that waits for the staged op
     /// also waits for these: a `set_len` rollback after a cancelled write is not overtaken by it.
     orphans: Vec<Arc<Completion>>,
+    /// Borrowed reads try `preadv2(RWF_NOWAIT)` first; off once the file said it can't.
+    nowait: bool,
 }
 
 impl Inner {
@@ -343,6 +345,7 @@ impl Inner {
             pos: 0,
             last_write_err: None,
             orphans: Vec::new(),
+            nowait: true,
         }
     }
 
@@ -441,6 +444,45 @@ fn lseek(fd: &SharedFd, pos: SeekFrom) -> io::Result<u64> {
         Err(io::Error::last_os_error())
     } else {
         Ok(r as u64)
+    }
+}
+
+/// What the non-blocking read at the cursor did.
+enum NoWait {
+    /// Read `n > 0` bytes into the caller's buffer; the cursor moved by `n`.
+    Read(usize),
+    /// Nothing read and the cursor did not move: the data is not in the page cache (`EAGAIN`),
+    /// end of file, or another error. The ring read decides (and reports the error).
+    Miss,
+    /// The file or kernel does not take `RWF_NOWAIT` (`EOPNOTSUPP`, `EINVAL`, `ENOSYS`); the
+    /// cursor did not move. Stop trying on this file.
+    Unsupported,
+}
+
+/// `preadv2(fd, dst, -1, RWF_NOWAIT)`: reads at the cursor (offset `-1` uses and advances the
+/// file position) and fails with `EAGAIN` instead of waiting for IO. Synchronous, so `dst` is
+/// only used while borrowed. `fd` is not direct-only.
+fn read_nowait(fd: &SharedFd, dst: &mut [MaybeUninit<u8>]) -> NoWait {
+    let iov = libc::iovec {
+        iov_base: dst.as_mut_ptr().cast(),
+        iov_len: dst.len(),
+    };
+    // SAFETY: `iov` describes `dst`, which is valid for writes of `dst.len()` bytes and borrowed
+    // mutably for the whole call; the kernel writes at most that many bytes and keeps no
+    // reference after `preadv2` returns. Writing bytes into `MaybeUninit<u8>` is always valid.
+    // The fd is kept open by the `SharedFd` for the duration of the call.
+    let r = unsafe { libc::preadv2(fd.raw_fd(), &iov, 1, -1, libc::RWF_NOWAIT) };
+    if r > 0 {
+        return NoWait::Read(r as usize);
+    }
+    if r == 0 {
+        // End of file. Let the ring read confirm it, so a kernel that ever reports 0 for "would
+        // block" cannot end a stream early; it costs one op, once per stream.
+        return NoWait::Miss;
+    }
+    match io::Error::last_os_error().raw_os_error() {
+        Some(libc::EOPNOTSUPP | libc::EINVAL | libc::ENOSYS) => NoWait::Unsupported,
+        _ => NoWait::Miss,
     }
 }
 
@@ -578,10 +620,12 @@ impl File {
     /// `AsyncRead::poll_read`); `Ready(Ok(n))` with `n` bytes written to `buf[..n]`, `0` at end
     /// of file or for an empty `buf`.
     ///
-    /// The bytes come from the file's staging buffer: an empty one is refilled by a ring read
-    /// of up to `min(buf.len(), max_buf_size())` bytes (the kernel never sees `buf`), so each
-    /// read costs one copy. Unread staged bytes are served first. A staged write in flight is
-    /// waited for first.
+    /// Unread staged bytes are served first, and a staged write in flight is waited for first.
+    /// Then, on an idle file, a non-blocking `preadv2(RWF_NOWAIT)` at the cursor reads straight
+    /// into `buf` (data in the page cache: no copy; it never sleeps, so it does not stall the
+    /// thread). If that would block, the bytes come from the file's staging buffer: it is
+    /// refilled by a ring read of up to `min(buf.len(), max_buf_size())` bytes (the kernel
+    /// never sees `buf` asynchronously), so such a read costs one copy.
     pub fn poll_read(
         &mut self,
         cx: &mut Context<'_>,
@@ -600,6 +644,16 @@ impl File {
                         return Poll::Ready(Ok(n));
                     }
                     let want = cmp::min(dst.len(), max_buf_size);
+                    if inner.nowait && !fd.is_direct() {
+                        match read_nowait(fd, &mut dst[..want]) {
+                            NoWait::Read(n) => {
+                                inner.state = State::Idle(Some(buf));
+                                return Poll::Ready(Ok(n));
+                            }
+                            NoWait::Miss => {}
+                            NoWait::Unsupported => inner.nowait = false,
+                        }
+                    }
                     let (state, res) = start_read(fd, buf, want);
                     inner.state = state;
                     res?;

@@ -40,8 +40,10 @@ use crate::io::{AsyncReadRentAt, AsyncWriteRentAt};
 /// - **Borrowed mode, at the cursor** ([`poll_read`](File::poll_read),
 ///   [`poll_write`](File::poll_write), [`start_seek`](File::start_seek), the rent
 ///   `AsyncReadRent`/`AsyncWriteRent` methods): tokio's `File` semantics on caller memory,
-///   through a staging buffer the file owns (one copy per read or write). A borrowed write
-///   returns before it completes; [`poll_flush`](File::poll_flush) waits for it.
+///   through a staging buffer the file owns (one copy per read or write; a read of data in the
+///   page cache goes straight into the caller's buffer instead, through a non-blocking
+///   `preadv2(RWF_NOWAIT)`). A borrowed write returns before it completes;
+///   [`poll_flush`](File::poll_flush) waits for it.
 ///
 /// While files are automatically closed when they go out of scope, the
 /// operation happens asynchronously in the background. It is recommended to
