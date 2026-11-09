@@ -23,9 +23,16 @@ use crate::io::{AsyncReadRentAt, AsyncWriteRentAt};
 /// A reference to an open file on the filesystem.
 ///
 /// An instance of a `File` can be read and/or written depending on what options
-/// it was opened with. The `File` type provides **positional** read and write
-/// operations. The file does not maintain an internal cursor. The caller is
-/// required to specify an offset when issuing an operation.
+/// it was opened with. It has two kinds of IO:
+///
+/// - **Positional, owned buffers** (`read_at`, `write_at`, `write_all_at`, ...): the caller
+///   gives an offset and a buffer it owns; the kernel reads or writes that buffer directly (no
+///   copy). These do not use or move the cursor.
+/// - **Borrowed mode, at the cursor** ([`poll_read`](File::poll_read),
+///   [`poll_write`](File::poll_write), [`start_seek`](File::start_seek), the rent
+///   `AsyncReadRent`/`AsyncWriteRent` methods): tokio's `File` semantics on caller memory,
+///   through a staging buffer the file owns (one copy per read or write). A borrowed write
+///   returns before it completes; [`poll_flush`](File::poll_flush) waits for it.
 ///
 /// While files are automatically closed when they go out of scope, the
 /// operation happens asynchronously in the background. It is recommended to
