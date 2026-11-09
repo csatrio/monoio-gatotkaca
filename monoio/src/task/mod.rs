@@ -79,6 +79,11 @@ impl<S: 'static> Task<S> {
         self.raw.header()
     }
 
+    /// Set the owner of a task that was never polled; see [`Header::set_owner_id`].
+    pub(crate) fn set_owner_id(&self, id: usize) {
+        self.header().set_owner_id(id);
+    }
+
     /// See [`Header::bulk`].
     pub(crate) fn bulk(&self) -> &std::cell::Cell<u8> {
         &self.header().bulk

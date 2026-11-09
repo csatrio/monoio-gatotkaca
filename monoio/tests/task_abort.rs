@@ -10,8 +10,7 @@
 //! - test_abort_without_panic_3662, remote_abort_local_set_3929: need `sync` (cross-thread wake).
 //! - remote_abort_local_set_3929: `rt.block_on(local)` (drive the set until its tasks finish)
 //!   becomes `local.block_on(&mut rt, join_handle)`; monoio's `LocalSet` is not a future.
-//!   `#[ignore]`d: `LocalSet::spawn_local` outside a runtime panics (library bug, reported);
-//!   `remote_abort_local_set_3929_in_runtime` covers it with the spawn inside the runtime.
+//!   `remote_abort_local_set_3929_in_runtime` is the same with the spawn inside the runtime.
 
 use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
 
@@ -136,7 +135,6 @@ impl Drop for DropCheck {
 /// The task is spawned on the set before the runtime runs, as in tokio.
 #[cfg(feature = "sync")]
 #[test]
-#[ignore = "library bug: LocalSet::spawn_local outside a runtime panics in get_current_thread_id"]
 fn remote_abort_local_set_3929() {
     let mut rt = rt();
     let local = task::LocalSet::new();

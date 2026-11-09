@@ -8,7 +8,7 @@
 use std::{cell::RefCell, fmt, future::Future, marker::PhantomData};
 
 use super::{new_task, AbortHandle, JoinHandle, Task};
-use crate::{scheduler::LocalScheduler, Driver, Runtime};
+use crate::{scheduler::LocalScheduler, utils::thread_id::DEFAULT_THREAD_ID, Driver, Runtime};
 
 /// Spawn a `!Send` future on the current thread; the same as [`spawn`](crate::spawn).
 ///
@@ -69,11 +69,9 @@ impl LocalSet {
             self.track(handle.abort_handle());
             handle
         } else {
-            let (task, handle) = new_task(
-                crate::utils::thread_id::get_current_thread_id(),
-                future,
-                LocalScheduler,
-            );
+            // The owner is the runtime that will run the set, unknown until then: no owner
+            // (no waker exists before the first poll); `start_pending` sets it.
+            let (task, handle) = new_task(DEFAULT_THREAD_ID, future, LocalScheduler);
             self.track(handle.abort_handle());
             self.pending.borrow_mut().push(task);
             handle
@@ -97,6 +95,7 @@ impl LocalSet {
         }
         crate::runtime::CURRENT.with(|ctx| {
             for task in pending {
+                task.set_owner_id(ctx.thread_id);
                 ctx.tasks.push(task);
             }
         });

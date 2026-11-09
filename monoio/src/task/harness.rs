@@ -137,7 +137,7 @@ where
             // Complete, or aborted (and woken) already.
             return;
         }
-        let owner_id = self.header().owner_id;
+        let owner_id = self.header().owner_id();
         if owner_id == DEFAULT_THREAD_ID {
             // A blocking task: it is not woken but run by its pool, which sees the bit then.
             return;
@@ -211,7 +211,7 @@ where
     /// passed to this call.
     pub(super) fn wake_by_val(self) {
         trace!("MONOIO DEBUG[Harness]:: wake_by_val");
-        let owner_id = self.header().owner_id;
+        let owner_id = self.header().owner_id();
         if is_remote_task(owner_id) {
             if self.header().state.transition_to_notified_without_submit() {
                 self.drop_reference();
@@ -265,7 +265,7 @@ where
     /// submit it if necessary.
     pub(super) fn wake_by_ref(&self) {
         trace!("MONOIO DEBUG[Harness]:: wake_by_ref");
-        let owner_id = self.header().owner_id;
+        let owner_id = self.header().owner_id();
         if is_remote_task(owner_id) {
             if self.header().state.transition_to_notified_without_submit() {
                 return;

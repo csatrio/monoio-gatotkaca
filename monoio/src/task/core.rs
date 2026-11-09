@@ -42,12 +42,27 @@ pub(crate) struct Header {
     /// Table of function pointers for executing actions on the task.
     pub(crate) vtable: &'static Vtable,
     /// Thread ID(sync: used for wake task on its thread; sync disabled: do checking)
-    pub(crate) owner_id: usize,
+    /// Atomic only so a `LocalSet` can set it when it starts a task created outside a runtime
+    /// (`DEFAULT_THREAD_ID` until then); never changes after the first poll. Relaxed loads.
+    owner_id: std::sync::atomic::AtomicUsize,
     /// The task id; immutable, read from any thread.
     pub(crate) id: Id,
     /// `small_io_priority`: small completions still needed before this task's completion
     /// wakes count as priority wakes again (0: they do). Only touched on the owner thread.
     pub(crate) bulk: std::cell::Cell<u8>,
+}
+
+impl Header {
+    #[inline]
+    pub(crate) fn owner_id(&self) -> usize {
+        self.owner_id.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Set the owner of a task that was never polled (no waker of it exists yet).
+    pub(crate) fn set_owner_id(&self, id: usize) {
+        self.owner_id
+            .store(id, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 pub(crate) struct Trailer {
@@ -63,7 +78,7 @@ impl<T: Future, S: Schedule> Cell<T, S> {
             header: Header {
                 state: State::new(),
                 vtable: raw::vtable::<T, S>(),
-                owner_id,
+                owner_id: std::sync::atomic::AtomicUsize::new(owner_id),
                 id: Id::next(),
                 bulk: std::cell::Cell::new(0),
             },

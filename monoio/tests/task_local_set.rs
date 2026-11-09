@@ -537,7 +537,6 @@ fn store_local_set_in_thread_local_with_runtime() {
 /// Tasks spawned on a set before any runtime runs start when the set first runs (the
 /// documented behaviour of `LocalSet::spawn_local` outside a runtime).
 #[test]
-#[ignore = "library bug: LocalSet::spawn_local outside a runtime panics in get_current_thread_id"]
 fn spawn_local_before_runtime_starts_on_run() {
     let local = LocalSet::new();
     let h = local.spawn_local(async { 7u32 });
