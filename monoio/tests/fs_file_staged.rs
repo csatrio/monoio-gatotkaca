@@ -108,6 +108,8 @@ async fn flush(file: &mut File) -> io::Result<()> {
 
 /// Polls `poll_read` once with `dst`, which must stay pending (a staged read is now in flight).
 async fn start_staged_read(file: &mut File, dst: &mut [MaybeUninit<u8>]) {
+    // A hot file would be read inline by the `RWF_NOWAIT` fast path.
+    file.set_read_nowait(false);
     poll_fn(|cx| {
         assert!(
             file.poll_read(cx, dst).is_pending(),

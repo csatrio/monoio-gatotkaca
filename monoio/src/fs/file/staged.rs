@@ -838,6 +838,14 @@ impl File {
         self.max_buf_size = max_buf_size;
     }
 
+    /// Turns the `preadv2(RWF_NOWAIT)` first attempt of [`poll_read`](Self::poll_read) on or off
+    /// (default on). Off, every borrowed read that finds no unread staged bytes goes through
+    /// the staging buffer and a ring read: useful when the data is known to be cold (it saves
+    /// the `EAGAIN` syscall per read), and for tests of the staged path.
+    pub fn set_read_nowait(&mut self, on: bool) {
+        self.inner_mut().nowait = on;
+    }
+
     /// The largest staged read or write.
     pub fn max_buf_size(&self) -> usize {
         self.max_buf_size
