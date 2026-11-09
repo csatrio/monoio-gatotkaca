@@ -1,0 +1,6 @@
+# Violations of the tree guard that are tolerated until the task that removes them lands.
+# One violation id per line (`# reason`). Delete a line as soon as it stops being reported.
+# GK_TREE_STRICT=1 scripts/check/tree-guard.sh ignores this file.
+native-tls      # monoio `tls-native` backend + examples; to be removed (TLS = rustls + kTLS only)
+openssl         # via native-tls
+openssl-sys     # via native-tls

@@ -1,0 +1,5 @@
+accept4(3<TCP:[127.0.0.1:8443]>, NULL, NULL, SOCK_CLOEXEC|SOCK_NONBLOCK) = 7<TCP:[127.0.0.1:8443->127.0.0.1:50622]>
+setsockopt(7<TCP:[127.0.0.1:8443->127.0.0.1:50622]>, SOL_TCP, TCP_ULP, "tls", 3) = 0
+setsockopt(7<TCP:[127.0.0.1:8443->127.0.0.1:50622]>, SOL_TLS, TLS_TX, "\4\0033\0\0\0\0\0"..., 40) = 0
+setsockopt(7<TCP:[127.0.0.1:8443->127.0.0.1:50622]>, SOL_TLS, TLS_RX, "\4\0033\0\0\0\0\0"..., 40) = 0
+sendmsg(7<TCP:[127.0.0.1:8443->127.0.0.1:50622]>, {msg_name=NULL, msg_namelen=0, msg_iov=[...], msg_iovlen=2, msg_controllen=24, msg_flags=0}, 0) = 20042

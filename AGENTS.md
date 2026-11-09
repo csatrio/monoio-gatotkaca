@@ -18,6 +18,7 @@ Monoio (published as `adaptif-gatotkaca-monoio`, library name `monoio`): a strip
 - Check: `cargo check --workspace`
 - Test: `cargo test -p adaptif-gatotkaca-monoio` (add `--features splice,mkdirat,...` for the optional ops; they need a new enough kernel)
 - Format and lint: `cargo fmt`, `cargo clippy --workspace` (style is in `rustfmt.toml`; some options are nightly-only)
+- Local checks before a merge to `main` (no CI): `scripts/check.sh` (kernel, fmt, clippy `-D warnings`, tests under `/tmp/test.lock`, tree guard); `scripts/check.sh --zc` adds the zero-copy proof for IO-path changes. Details: `scripts/README.md`.
 - Stable Rust 1.85+ (the `adaptif-gatotkaca-utils` dependency uses edition 2024). Only the `unstable` feature needs nightly.
 
 ## Core concepts
