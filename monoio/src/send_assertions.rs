@@ -48,20 +48,60 @@ const _: () = {
     send_sync::<task::JoinError>();
     send_sync::<task::JoinSet<()>>();
     send_sync::<task::Id>();
+
+    // `AsyncFd<T>` follows `T`.
+    send_sync::<crate::io::AsyncFd<std::os::fd::OwnedFd>>();
+    send_sync::<crate::io::AsyncFdReadyGuard<'static, std::os::fd::OwnedFd>>();
+    send::<crate::io::AsyncFdReadyMutGuard<'static, std::os::fd::OwnedFd>>();
+    let () = <crate::io::AsyncFd<LocalFd> as NotSend<_>>::OK;
+    let () = <crate::io::AsyncFd<UnsyncFd> as NotSync<_>>::OK;
 };
 
-/// Without `sync` the IO types are `!Send`: this trait has two impls for `T: Send`, so naming
-/// `<T as NotSend<_>>::OK` is ambiguous (a compile error) exactly when `T` is `Send`.
+/// `<T as NotSend<_>>::OK` is ambiguous (a compile error) exactly when `T` is `Send`: the
+/// trait has a second impl for `T: Send`. `NotSync` likewise.
+trait NotSend<A> {
+    const OK: () = ();
+}
+impl<T: ?Sized> NotSend<()> for T {}
+struct IsSend;
+impl<T: ?Sized + Send> NotSend<IsSend> for T {}
+
+#[cfg(feature = "sync")]
+trait NotSync<A> {
+    const OK: () = ();
+}
+#[cfg(feature = "sync")]
+impl<T: ?Sized> NotSync<()> for T {}
+#[cfg(feature = "sync")]
+struct IsSync;
+#[cfg(feature = "sync")]
+impl<T: ?Sized + Sync> NotSync<IsSync> for T {}
+
+/// An fd owner that is `!Send` (and `!Sync`).
+#[cfg(feature = "sync")]
+struct LocalFd(std::marker::PhantomData<*const ()>);
+#[cfg(feature = "sync")]
+impl std::os::fd::AsRawFd for LocalFd {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        -1
+    }
+}
+
+/// An fd owner that is `Send` but `!Sync`.
+#[cfg(feature = "sync")]
+struct UnsyncFd(std::marker::PhantomData<std::cell::Cell<()>>);
+#[cfg(feature = "sync")]
+impl std::os::fd::AsRawFd for UnsyncFd {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        -1
+    }
+}
+
+/// Without `sync` the IO types are `!Send` (see [`NotSend`]).
 #[cfg(not(feature = "sync"))]
 const _: () = {
-    trait NotSend<A> {
-        const OK: () = ();
-    }
-    impl<T: ?Sized> NotSend<()> for T {}
-    struct IsSend;
-    impl<T: ?Sized + Send> NotSend<IsSend> for T {}
-
     let () = <crate::net::TcpStream as NotSend<_>>::OK;
+    let () = <crate::io::AsyncFd<std::os::fd::OwnedFd> as NotSend<_>>::OK;
     let () = <crate::fs::File as NotSend<_>>::OK;
     let () = <crate::time::Sleep as NotSend<_>>::OK;
 };

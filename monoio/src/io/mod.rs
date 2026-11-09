@@ -13,6 +13,7 @@ pub mod sink;
 pub mod stream;
 
 pub mod as_fd;
+mod async_fd;
 pub mod futures;
 mod interest;
 pub(crate) mod ready;
@@ -21,6 +22,9 @@ pub mod splice;
 
 pub use async_buf_read::AsyncBufRead;
 pub use async_buf_read_ext::AsyncBufReadExt;
+pub use async_fd::{
+    AsyncFd, AsyncFdReadyGuard, AsyncFdReadyMutGuard, AsyncFdTryNewError, TryIoError,
+};
 pub use async_read_rent::{AsyncReadRent, AsyncReadRentAt};
 pub use async_read_rent_ext::AsyncReadRentExt;
 pub use async_rent_cancelable::{CancelableAsyncReadRent, CancelableAsyncWriteRent};
