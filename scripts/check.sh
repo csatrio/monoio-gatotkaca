@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Local checks required before every merge to main (no CI in this fork). See AGENTS.md.
 #   scripts/check.sh [--only a,b] [--skip a,b] [--fail-fast] [--zc] [-- <extra cargo test args>]
-# Steps: kernel fmt clippy test tree [zc]. Needs Linux >= 6.13 with the `tls` module (kTLS) and
+# Steps: kernel fmt clippy test tree shim [zc]. Needs Linux >= 6.13 with the `tls` module (kTLS) and
 # io_uring. `test` takes /tmp/test.lock (waits while another run holds it).
 # `--zc` also runs the zero-copy proof (scripts/zc-check.sh --require); required for IO-path changes.
 set -uo pipefail
 . "$(dirname "$0")/lib/common.sh"
 cd "$GK_ROOT" || exit 1
 
-ALL=(kernel fmt clippy test tree)
+ALL=(kernel fmt clippy test tree shim)
 only=""; skip=""; fail_fast=0; zc=0; passthru=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -55,5 +55,6 @@ step fmt    "$GK_SCRIPTS_DIR/check/fmt.sh"
 step clippy "$GK_SCRIPTS_DIR/check/clippy.sh"
 step test   "$GK_SCRIPTS_DIR/check/test.sh" "${passthru[@]}"
 step tree   "$GK_SCRIPTS_DIR/check/tree-guard.sh"
+step shim   "$GK_SCRIPTS_DIR/check/shim-build.sh"
 [ $zc = 1 ] && step zc "$GK_SCRIPTS_DIR/zc-check.sh" --require
 summary_and_exit

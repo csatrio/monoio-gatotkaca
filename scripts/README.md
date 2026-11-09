@@ -3,7 +3,7 @@
 Run on Linux >= 6.13 with the `tls` kernel module (`sudo modprobe tls`) and io_uring enabled.
 
 ```
-scripts/check.sh                 # kernel fmt clippy test tree  (what must pass before a merge to main)
+scripts/check.sh                 # kernel fmt clippy test tree shim  (what must pass before a merge to main)
 scripts/check.sh --zc            # + the zero-copy proof (required for socket/TLS/file/body/codec/QUIC changes)
 scripts/check.sh --only tree     # one step; --skip a,b; --fail-fast; extra cargo test args after `--`
 scripts/selftest.sh              # tests the tooling itself (tree guard + zero-copy assertions)
@@ -16,6 +16,7 @@ scripts/selftest.sh              # tests the tooling itself (tree guard + zero-c
 | clippy | `check/clippy.sh` | `cargo clippy --workspace --all-targets <features> -- -D warnings` |
 | test | `check/test.sh` | `cargo test --workspace --no-fail-fast <features>` under `/tmp/test.lock` |
 | tree | `check/tree-guard.sh` | `tower-service`, native-tls/openssl/boring, a second async runtime, a non-shim or second `tokio` must be absent from the whole tree (normal+build+dev, all targets, the repo feature set) |
+| shim | `check/shim-build.sh` | the `tokio` shim (tokio-shim/, tokio-shim-macros/): every feature builds alone, fmt, clippy, doc, cargo deny (licenses, bans), vendored files match `vendor-tokio.toml`, one tokio = the shim and it pulls no mio/tokio-util/openssl |
 | zc | `zc-check.sh` | zero-copy proof, see below |
 
 Repo-specific settings (feature set, forbidden crates): `check/config.sh`. Violations tolerated until the task that
