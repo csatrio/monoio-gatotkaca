@@ -103,13 +103,15 @@ impl TcpOwnedReadHalf {
     /// See [`TcpStream::ready`]. Shares the stream's readiness; every waiter is woken.
     #[inline]
     pub async fn ready(&self, interest: crate::io::Interest) -> io::Result<crate::io::Ready> {
-        // Safety: halves of one stream share a thread; the call only reads the fd handle.
+        // SAFETY: as for the other half methods: the halves only ever take shared references
+        // to the stream, and the call only reads the fd handle.
         unsafe { &*self.0.get() }.ready(interest).await
     }
 
     /// See [`TcpStream::readable`].
     #[inline]
     pub async fn readable(&self) -> io::Result<()> {
+        // SAFETY: as in `ready` above.
         unsafe { &*self.0.get() }.readable().await
     }
 
@@ -120,6 +122,7 @@ impl TcpOwnedReadHalf {
         interest: crate::io::Interest,
         f: impl FnOnce() -> io::Result<R>,
     ) -> io::Result<R> {
+        // SAFETY: as in `ready` above.
         unsafe { &*self.0.get() }.try_io(interest, f)
     }
 
@@ -240,13 +243,15 @@ impl TcpOwnedWriteHalf {
     /// See [`TcpStream::ready`]. Shares the stream's readiness; every waiter is woken.
     #[inline]
     pub async fn ready(&self, interest: crate::io::Interest) -> io::Result<crate::io::Ready> {
-        // Safety: halves of one stream share a thread; the call only reads the fd handle.
+        // SAFETY: as for the other half methods: the halves only ever take shared references
+        // to the stream, and the call only reads the fd handle.
         unsafe { &*self.0.get() }.ready(interest).await
     }
 
     /// See [`TcpStream::writable`].
     #[inline]
     pub async fn writable(&self) -> io::Result<()> {
+        // SAFETY: as in `ready` above.
         unsafe { &*self.0.get() }.writable().await
     }
 
@@ -257,6 +262,7 @@ impl TcpOwnedWriteHalf {
         interest: crate::io::Interest,
         f: impl FnOnce() -> io::Result<R>,
     ) -> io::Result<R> {
+        // SAFETY: as in `ready` above.
         unsafe { &*self.0.get() }.try_io(interest, f)
     }
 

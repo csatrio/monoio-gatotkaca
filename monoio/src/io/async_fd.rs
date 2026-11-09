@@ -28,8 +28,11 @@ use crate::driver::readiness::{Direction, FdSource, ScheduledIo};
 ///   a monoio runtime.
 /// - The fd is read once, at construction (`T::as_raw_fd`): it must stay open and the same
 ///   while the `AsyncFd` lives (tokio's rule). Dropping the `AsyncFd` or
-///   [`into_inner`](Self::into_inner) cancels the polls before `T` is dropped or returned,
-///   so the fd may then be closed and its number reused.
+///   [`into_inner`](Self::into_inner) releases the polls before `T` is dropped or returned:
+///   their cancel is queued on their ring (pushed to its SQ, or posted to its thread), and
+///   the kernel holds its own file reference until that ring runs it, so the peer may see the
+///   close a ring round later. The fd may be closed and its number reused at once: the cancel
+///   names the op, not the fd.
 /// - A fresh `AsyncFd` reports `READABLE | WRITABLE` to
 ///   [`poll_read_ready`](Self::poll_read_ready) / [`poll_write_ready`](Self::poll_write_ready)
 ///   (the first syscall is tried at once), while [`ready`](Self::ready),

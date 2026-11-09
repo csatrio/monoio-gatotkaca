@@ -10,6 +10,17 @@
 //!   `POLLPRI`, so priority readiness cannot be told apart from normal data.
 //! - The interest given at construction restricts nothing: each direction's poll is armed on
 //!   its first wait.
+//! - `READABLE` and `WRITABLE` waits (and `poll_read_ready`/`poll_write_ready`) also end on
+//!   `ERROR`, so a guard can report `is_error()`; tokio needs `Interest::ERROR` for that.
+//! - A fresh `AsyncFd` reports `READABLE | WRITABLE` to `poll_read_ready`/`poll_write_ready`
+//!   and `try_io` (the first syscall is tried at once); `ready`/`readable`/`writable` wait for
+//!   the kernel, as tokio.
+//! - There is no background reactor: events are folded into the cache when a task waits.
+//!   `try_io` reads the cache only, so after an event that no waiter has picked up yet it can
+//!   return `WouldBlock` without calling the closure (tokio's reactor would have set the bit);
+//!   wait (`readable()`, `async_io`) instead of retrying `try_io`.
+//! - A waiter woken after another task already cleared the readiness waits for the next event
+//!   instead of returning an empty guard.
 //!
 //! The guards keep the engine `Ready` their poll returned (it carries when it was observed) and
 //! clear with it, so a clear never erases an event reported since; see `io/engine.rs`.
