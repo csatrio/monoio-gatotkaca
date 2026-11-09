@@ -1,7 +1,7 @@
 use std::{
     fs::File as StdFile,
     io,
-    os::fd::{AsRawFd, IntoRawFd, RawFd},
+    os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, RawFd},
 };
 
 pub(crate) use iouring::*;
@@ -25,9 +25,74 @@ impl File {
     /// let file = monoio::fs::File::from_std(std_file);
     /// ```
     pub fn from_std(std: StdFile) -> std::io::Result<File> {
-        Ok(File {
-            fd: SharedFd::new_without_register(std.into_raw_fd()),
-        })
+        Ok(File::from_shared_fd(SharedFd::new_without_register(
+            std.into_raw_fd(),
+        )))
+    }
+
+    /// Creates a new `File` on the same open file (`dup(2)`): both share the kernel cursor
+    /// and flags. Waits for a staged op in flight first, and gives unread staged bytes back to
+    /// the cursor, so the clone starts at this file's logical position.
+    pub async fn try_clone(&self) -> io::Result<File> {
+        self.complete_inflight().await;
+        self.discard_staged_shared()?;
+        let std = self.dup_std()?;
+        File::from_std(std)
+    }
+
+    /// Converts into a [`std::fs::File`] after waiting for a staged op in flight; unread staged
+    /// bytes are given back to the cursor, so the std file continues at the logical position.
+    /// A staged write's error is lost (call [`poll_flush`](File::poll_flush) first to see it).
+    ///
+    /// # Panics
+    ///
+    /// For a direct-only file ([`is_direct`](File::is_direct)), which has no fd, or if `dup(2)`
+    /// fails (only when another handle on the fd is still alive, e.g. a dropped op still in
+    /// flight, and the process is out of fds).
+    pub async fn into_std(mut self) -> StdFile {
+        // A failed cursor fix-up leaves the cursor ahead by the unread bytes; nothing to report
+        // it to (tokio's `into_std` is infallible too).
+        let _ = self.settle().await;
+        self.into_std_now()
+            .unwrap_or_else(|e| panic!("File::into_std: {e}"))
+    }
+
+    /// Converts into a [`std::fs::File`] if no staged op is in flight; otherwise gives the file
+    /// back. Unread staged bytes are given back to the cursor.
+    pub fn try_into_std(mut self) -> Result<StdFile, Self> {
+        if self.is_busy() || self.discard_staged_shared().is_err() {
+            return Err(self);
+        }
+        let fd = self.fd.clone();
+        match self.into_std_now() {
+            Ok(std) => Ok(std),
+            // Only reached when `dup` failed: `self` is gone, rebuild the handle on the fd.
+            Err(_) => Err(File::from_shared_fd(fd)),
+        }
+    }
+
+    /// Takes the fd out (the only handle), else `dup`s it. Idle file only.
+    fn into_std_now(self) -> io::Result<StdFile> {
+        if self.fd.is_direct() {
+            return Err(crate::driver::shared_fd::direct_only_error());
+        }
+        let File { fd, .. } = self;
+        match fd.try_unwrap() {
+            // SAFETY: `try_unwrap` handed over the only handle's fd without closing it; we own
+            // it from here on.
+            Ok(raw) => Ok(unsafe { StdFile::from_raw_fd(raw) }),
+            Err(fd) => File::from_shared_fd(fd).dup_std(),
+        }
+    }
+
+    fn dup_std(&self) -> io::Result<StdFile> {
+        if self.fd.is_direct() {
+            return Err(crate::driver::shared_fd::direct_only_error());
+        }
+        // SAFETY: the fd stays open while `self` (its `SharedFd`) is borrowed; `try_clone_to_owned`
+        // dups it (`F_DUPFD_CLOEXEC`) into a new fd we own.
+        let borrowed = unsafe { BorrowedFd::borrow_raw(self.fd.raw_fd()) };
+        Ok(StdFile::from(borrowed.try_clone_to_owned()?))
     }
 
     /// Queries metadata about the underlying file.

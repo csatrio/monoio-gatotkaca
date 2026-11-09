@@ -1,4 +1,4 @@
-use std::{future::Future, io, path::Path};
+use std::{fmt, future::Future, io, path::Path, sync::Mutex};
 
 use crate::{
     buf::{IoBuf, IoBufMut, IoVecBuf, IoVecBufMut},
@@ -14,6 +14,7 @@ use crate::{
 pub(crate) mod advise;
 mod chain;
 mod fixed;
+mod staged;
 mod unix;
 use unix as file_impl;
 
@@ -62,10 +63,21 @@ use crate::io::{AsyncReadRentAt, AsyncWriteRentAt};
 ///     Ok(())
 /// }
 /// ```
-#[derive(Debug)]
 pub struct File {
     /// Open file descriptor
     fd: SharedFd,
+    /// Borrowed-mode state (cursor IO through a staging buffer, `staged.rs`).
+    inner: Mutex<staged::Inner>,
+    max_buf_size: usize,
+}
+
+impl fmt::Debug for File {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("File")
+            .field("fd", &self.fd)
+            .field("max_buf_size", &self.max_buf_size)
+            .finish()
+    }
 }
 
 impl File {
@@ -126,15 +138,40 @@ impl File {
             .await
     }
 
+    /// Opens a new file in read-write mode; fails if it already exists (`O_CREAT | O_EXCL`).
+    pub async fn create_new(path: impl AsRef<Path>) -> io::Result<File> {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .await
+    }
+
+    /// The [`OpenOptions`] builder, same as [`OpenOptions::new`].
+    pub fn options() -> OpenOptions {
+        OpenOptions::new()
+    }
+
     pub(crate) fn from_shared_fd(fd: SharedFd) -> File {
-        File { fd }
+        File {
+            fd,
+            inner: Mutex::new(staged::Inner::new()),
+            max_buf_size: staged::DEFAULT_MAX_BUF_SIZE,
+        }
     }
 
     async fn read<T: IoBufMut>(&mut self, buf: T) -> crate::BufResult<usize, T> {
+        if let Err(e) = self.settle().await {
+            return (Err(e), buf);
+        }
         file_impl::read(self.fd.clone(), buf).await
     }
 
     async fn read_vectored<T: IoVecBufMut>(&mut self, buf_vec: T) -> crate::BufResult<usize, T> {
+        if let Err(e) = self.settle().await {
+            return (Err(e), buf_vec);
+        }
         file_impl::read_vectored(self.fd.clone(), buf_vec).await
     }
 
@@ -283,10 +320,16 @@ impl File {
     }
 
     async fn write<T: IoBuf>(&mut self, buf: T) -> crate::BufResult<usize, T> {
+        if let Err(e) = self.settle().await.and_then(|()| self.take_write_err()) {
+            return (Err(e), buf);
+        }
         file_impl::write(self.fd.clone(), buf).await
     }
 
     async fn write_vectored<T: IoVecBuf>(&mut self, buf_vec: T) -> crate::BufResult<usize, T> {
+        if let Err(e) = self.settle().await.and_then(|()| self.take_write_err()) {
+            return (Err(e), buf_vec);
+        }
         file_impl::write_vectored(self.fd.clone(), buf_vec).await
     }
 
@@ -449,6 +492,7 @@ impl File {
     /// }
     /// ```
     pub async fn sync_all(&self) -> io::Result<()> {
+        self.complete_inflight().await;
         let op = Op::fsync(&self.fd)?;
         let completion = op.await;
 
@@ -489,6 +533,7 @@ impl File {
     /// }
     /// ```
     pub async fn sync_data(&self) -> io::Result<()> {
+        self.complete_inflight().await;
         let op = Op::datasync(&self.fd)?;
         let completion = op.await;
 
@@ -496,9 +541,8 @@ impl File {
         Ok(())
     }
 
-    #[inline]
-    fn flush(&mut self) -> impl Future<Output = io::Result<()>> {
-        std::future::ready(Ok(()))
+    async fn flush(&mut self) -> io::Result<()> {
+        std::future::poll_fn(|cx| self.poll_flush(cx)).await
     }
 
     /// Closes the file.
@@ -530,9 +574,11 @@ impl File {
     ///     Ok(())
     /// }
     /// ```
-    pub async fn close(self) -> io::Result<()> {
+    pub async fn close(mut self) -> io::Result<()> {
+        // A staged write still in flight finishes first; its error is returned.
+        let res = self.flush().await;
         self.fd.close().await;
-        Ok(())
+        res
     }
 }
 
@@ -612,10 +658,8 @@ impl AsyncWriteRent for File {
         self.write_vectored(buf_vec).await
     }
 
-    /// Flushes the file, ensuring that all buffered contents are written to their destination.
-    ///
-    /// Since the `File` structure doesn't contain any internal buffers, this function is currently
-    /// a no-op.
+    /// Waits for a staged write (borrowed mode, [`File::poll_write`]) still in flight and returns
+    /// its error. Rent writes are not buffered, so without one this returns at once.
     async fn flush(&mut self) -> std::io::Result<()> {
         self.flush().await
     }
