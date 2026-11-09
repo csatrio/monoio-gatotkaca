@@ -21,7 +21,10 @@ pub struct JoinHandle<T> {
 // SAFETY: the handle reaches the task only through its atomic state word, its immutable id and
 // the join protocol (`JOIN_INTEREST`/`JOIN_WAKER`), all designed for another thread. The output
 // `T` may be taken (`poll`) or dropped (`drop`) on the handle's thread, hence `T: Send`. The
-// task's future never moves: it is polled and dropped on its owner thread only.
+// task's future is polled on its owner thread only, and dropped there whenever the task
+// completes or is cancelled. A task that never finishes (its runtime dropped first) is freed by
+// whoever drops the last reference, possibly this handle on another thread: a known gap shared
+// with wakers (the runtime does not cancel its tasks at shutdown).
 unsafe impl<T: Send> Send for JoinHandle<T> {}
 // SAFETY: `&JoinHandle` only allows `is_finished`, `abort`, `abort_handle` and `id`, which use
 // the atomic state, a ref-count increment or the immutable id; the output is reachable only

@@ -142,17 +142,11 @@ where
             // A blocking task: it is not woken but run by its pool, which sees the bit then.
             return;
         }
-        let remote = is_remote_task(owner_id);
-        // Without `sync` a waker can't reach another thread: the bit takes effect at the
-        // task's next poll.
+        // Not inside the owner runtime's `block_on` (another thread, another runtime, or none:
+        // owner ids are per runtime) the wake is forwarded to the owner's remote-waker queue,
+        // which needs `sync`. Without it the bit takes effect at the task's next poll.
         #[cfg(not(feature = "sync"))]
-        if remote {
-            return;
-        }
-        if !remote && !crate::runtime::CURRENT.is_set() {
-            // On the owner thread outside its `block_on` (e.g. a `LocalSet` dropped after
-            // `block_on` returned) there is no queue to push to: the bit takes effect at the
-            // task's next poll.
+        if is_remote_task(owner_id) {
             return;
         }
         self.wake_by_ref();
