@@ -13,6 +13,9 @@ description = "Tokio's proc macros, vendored for the monoio-gatotkaca `tokio` sh
 
 [lib]
 proc-macro = true
+# gk: the vendored doc examples use `#[tokio::main]`, `spawn`, `time`, `net` (SH-RT/SH-NET). Doctests come back
+# with SH-VALIDATE; until then they would only report missing items.
+doctest = false
 
 [dependencies]
 proc-macro2 = "1.0.60"

@@ -13,6 +13,11 @@ license = "MIT"
 publish = false
 description = "tokio-compatible API over the monoio-gatotkaca io_uring runtime (private shim; vendors tokio 1.54.1 io/sync/macros code, MIT)"
 
+[lib]
+# gk: the vendored doc examples use `#[tokio::main]`, `spawn`, `time`, `net` (SH-RT/SH-NET). Doctests come back
+# with SH-VALIDATE; until then they would only report missing items.
+doctest = false
+
 [features]
 # As tokio: nothing by default.
 default = []
