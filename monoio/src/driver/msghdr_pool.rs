@@ -1,5 +1,7 @@
 //! Per-thread state of the vectored stream sends (`send_vectored`, `send_vectored_op`): which
-//! SQE they use, and a free list of `msghdr`s for the `sendmsg` form.
+//! SQE they use; and a free list of `msghdr`s for every op that hands the kernel one
+//! (`sendmsg` of the vectored send, `send_to`/`recv_from` of the UDP and Unix datagram
+//! sockets, `send_vectored_zc`).
 //!
 //! A vectored send points the kernel at an iovec array. Two SQEs can carry one:
 //!
@@ -14,6 +16,13 @@
 //!   list instead of a `Box` per send. It is returned when the op data is dropped, which the
 //!   driver does only after the CQE (or at once if the SQE was never pushed).
 //!
+//! A pooled node is a `msghdr` plus one `iovec` and one `sockaddr_storage` next to it, for the
+//! datagram ops: `recvmsg`/`sendmsg` of one buffer point `msg_iov` at the inline iovec and
+//! `msg_name` at the inline address, so they allocate nothing either (the kernel reads and
+//! writes all three until the CQE, the same lifetime as the `msghdr`). A node goes back on the
+//! list with its `msghdr` zeroed, so a name or control pointer set by one op never reaches the
+//! next.
+//!
 //! Which one a thread uses is decided once per process by a probe ([`vectorized_send`]: a
 //! throwaway ring, since there is no feature bit) and can be overridden per thread
 //! ([`hooks::set_vectored_send`]). Both forms give the same result and flags.
@@ -25,14 +34,17 @@ use std::{cell::Cell, ptr::NonNull, sync::atomic::AtomicU8};
 /// `io-uring` 0.7.15 has no constant for it.
 pub(crate) const IORING_SEND_VECTORIZED: u16 = 1 << 5;
 
-/// Idle `msghdr`s a thread keeps. 256 × 64 bytes; a burst of sends beyond that frees the
-/// surplus on completion instead of pinning it.
+/// Idle nodes a thread keeps. 256 × 208 bytes; a burst of ops beyond that frees the surplus
+/// on completion instead of pinning it.
 const MAX_IDLE: usize = 256;
 
-/// A `msghdr` with a `next` link, so an idle one is its own free-list node.
+/// A `msghdr`, the one iovec and the address a single-buffer `recvmsg`/`sendmsg` points it at,
+/// and a `next` link, so an idle one is its own free-list node.
 #[repr(C)]
 struct Node {
     hdr: libc::msghdr,
+    iov: libc::iovec,
+    name: libc::sockaddr_storage,
     next: *mut Node,
 }
 
@@ -128,20 +140,22 @@ fn probe() -> std::io::Result<bool> {
     Ok(cqe.result() != -libc::EINVAL)
 }
 
-/// A `msghdr` on the heap, taken from the thread's free list and returned to it on drop. Its
-/// address is stable for its lifetime. Only `msg_iov` and `msg_iovlen` are ever set; the rest
-/// stays zero (no name, no control data).
+/// A `msghdr` on the heap (with an inline iovec and address, see [`Node`]), taken from the
+/// thread's free list and returned to it on drop. Its address is stable for its lifetime, and
+/// it is owned by exactly one `PooledMsgHdr` or on the list, never both. A taken `msghdr` is
+/// all zero (no iovecs, no name, no control data); the iovec and the address hold whatever the
+/// last user left there, so an op sets what it points the `msghdr` at.
 pub(crate) struct PooledMsgHdr(NonNull<Node>);
 
 impl PooledMsgHdr {
-    /// A zeroed `msghdr` (but for `msg_iov`/`msg_iovlen`, which the op sets): from the free
-    /// list, or a new box when it is empty.
+    /// A zeroed `msghdr`: from the free list, or a new node when it is empty.
     #[inline]
     pub(crate) fn take() -> Self {
         let p = POOL.with(|s| {
             let p = s.head.get();
             if !p.is_null() {
-                // SAFETY: `p` is a live node on the list (see `Drop for Pool`).
+                // SAFETY: `p` is a live node on the list (see `Drop for Pool`); unlinking it
+                // here makes this `PooledMsgHdr` its only owner.
                 s.head.set(unsafe { (*p).next });
                 s.idle.set(s.idle.get() - 1);
             }
@@ -164,16 +178,93 @@ impl PooledMsgHdr {
         // SAFETY: the node is uniquely owned by `self` while it is not on the free list.
         unsafe { &mut (*self.0.as_ptr()).hdr }
     }
+
+    /// The `msghdr`, to read what the kernel wrote (`msg_namelen`) after the CQE.
+    #[inline]
+    pub(crate) fn hdr(&self) -> &libc::msghdr {
+        // SAFETY: the node is owned by `self`; the caller reads it after the CQE, when the
+        // kernel no longer writes it.
+        unsafe { &(*self.0.as_ptr()).hdr }
+    }
+
+    /// The inline iovec. A raw pointer, derived from the node and not from a reference, so
+    /// the `msghdr` can hold it while `get_mut` hands out the `msghdr` field.
+    #[inline]
+    pub(crate) fn iov_ptr(&mut self) -> *mut libc::iovec {
+        // SAFETY: a field projection inside the live node `self` owns; nothing is read.
+        unsafe { &raw mut (*self.0.as_ptr()).iov }
+    }
+
+    /// The inline address storage, a raw pointer like [`iov_ptr`](Self::iov_ptr).
+    #[inline]
+    pub(crate) fn name_ptr(&mut self) -> *mut libc::sockaddr_storage {
+        // SAFETY: a field projection inside the live node `self` owns; nothing is read.
+        unsafe { &raw mut (*self.0.as_ptr()).name }
+    }
+
+    /// The inline address, to read what the kernel wrote after the CQE.
+    #[inline]
+    pub(crate) fn name(&self) -> &libc::sockaddr_storage {
+        // SAFETY: the node is owned by `self` and its storage is always initialized (zeroed
+        // at allocation, then only overwritten); the caller reads it after the CQE, when the
+        // kernel no longer writes it.
+        unsafe { &(*self.0.as_ptr()).name }
+    }
+
+    /// Point the `msghdr` at the inline iovec, set to one buffer of `len` bytes at `base`.
+    #[inline]
+    pub(crate) fn set_single_iov(&mut self, base: *mut libc::c_void, len: usize) {
+        let iov = self.iov_ptr();
+        // SAFETY: `iov` points into the node `self` owns, and no reference to it is alive.
+        unsafe {
+            iov.write(libc::iovec {
+                iov_base: base,
+                iov_len: len,
+            })
+        };
+        let hdr = self.get_mut();
+        hdr.msg_iov = iov;
+        hdr.msg_iovlen = 1;
+    }
+
+    /// Point `msg_name` at the inline storage, all of it, for the kernel to write the sender's
+    /// address into (`recvmsg`).
+    #[inline]
+    pub(crate) fn set_name_buffer(&mut self) {
+        let name = self.name_ptr();
+        let hdr = self.get_mut();
+        hdr.msg_name = name.cast();
+        hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    }
+
+    /// Copy the `len`-byte socket address at `addr` into the inline storage and point
+    /// `msg_name` at it (`sendmsg`).
+    ///
+    /// # Safety
+    /// `addr` must be readable for `len` bytes.
+    #[inline]
+    pub(crate) unsafe fn set_name(&mut self, addr: *const u8, len: libc::socklen_t) {
+        assert!(
+            len as usize <= std::mem::size_of::<libc::sockaddr_storage>(),
+            "socket address longer than sockaddr_storage"
+        );
+        let name = self.name_ptr();
+        // SAFETY: the caller guarantees `addr` is readable for `len` bytes; `name` is
+        // writable for `size_of::<sockaddr_storage>()` >= `len` bytes (asserted) and is inside
+        // the node `self` owns, so it cannot overlap a caller's address.
+        unsafe { std::ptr::copy_nonoverlapping(addr, name.cast::<u8>(), len as usize) };
+        let hdr = self.get_mut();
+        hdr.msg_name = name.cast();
+        hdr.msg_namelen = len;
+    }
 }
 
 #[cold]
 #[inline(never)]
 fn alloc() -> NonNull<Node> {
-    // SAFETY: an all-zero `msghdr` is valid (no name, no control data), and a null `next`.
-    let node = Box::new(Node {
-        hdr: unsafe { std::mem::zeroed() },
-        next: std::ptr::null_mut(),
-    });
+    // SAFETY: all zero is a valid `Node`: a `msghdr` with no iovecs, name or control data, an
+    // empty iovec, an `AF_UNSPEC` address, and a null `next`.
+    let node = unsafe { Box::<Node>::new_zeroed().assume_init() };
     NonNull::from(Box::leak(node))
 }
 
@@ -188,8 +279,15 @@ impl Drop for PooledMsgHdr {
                 if s.idle.get() >= MAX_IDLE {
                     return false;
                 }
-                // SAFETY: `p` is owned by `self` and not on the list.
-                unsafe { (*p).next = s.head.get() };
+                // SAFETY: `p` is owned by `self` and not on the list, and the kernel no
+                // longer touches it: an op's data (which holds `self`) is dropped only after
+                // its CQE, or at once if its SQE was never pushed. Zeroing
+                // the `msghdr` keeps the next `take()` free of this op's name and iovecs;
+                // linking it in hands the node to the list, and `self` is never used again.
+                unsafe {
+                    (*p).hdr = std::mem::zeroed();
+                    (*p).next = s.head.get();
+                }
                 s.head.set(p);
                 s.idle.set(s.idle.get() + 1);
                 true
@@ -259,16 +357,27 @@ mod tests {
         .unwrap();
     }
 
+    /// Whatever the last user set (iovecs, a name, control data, flags), the next `take()`
+    /// gets an all-zero `msghdr`.
     #[test]
-    fn taken_msghdr_is_zeroed_but_for_the_iovecs() {
+    fn taken_msghdr_is_zeroed_after_reuse() {
         std::thread::spawn(|| {
             let mut a = PooledMsgHdr::take();
-            a.get_mut().msg_iov = std::ptr::without_provenance_mut(8);
-            a.get_mut().msg_iovlen = 3;
+            let a_ptr = a.as_ptr();
+            let addr = [0xabu8; 16];
+            a.set_single_iov(std::ptr::without_provenance_mut(8), 3);
+            // SAFETY: `addr` is readable for its 16 bytes.
+            unsafe { a.set_name(addr.as_ptr(), addr.len() as _) };
+            let hdr = a.get_mut();
+            hdr.msg_control = std::ptr::without_provenance_mut(16);
+            hdr.msg_controllen = 32;
+            hdr.msg_flags = libc::MSG_TRUNC;
             drop(a);
             let b = PooledMsgHdr::take();
-            // SAFETY: a valid, owned msghdr.
-            let hdr = unsafe { &*b.as_ptr() };
+            assert_eq!(b.as_ptr(), a_ptr, "the same node is reused");
+            let hdr = b.hdr();
+            assert!(hdr.msg_iov.is_null());
+            assert_eq!(hdr.msg_iovlen, 0);
             assert!(hdr.msg_name.is_null());
             assert_eq!(hdr.msg_namelen, 0);
             assert!(hdr.msg_control.is_null());
@@ -279,7 +388,103 @@ mod tests {
         .unwrap();
     }
 
+    /// A new node is all zero, the inline iovec and address included.
     #[test]
+    fn new_node_is_zeroed() {
+        std::thread::spawn(|| {
+            let mut a = PooledMsgHdr::take();
+            assert!(a.hdr().msg_name.is_null());
+            assert_eq!(a.name().ss_family, 0);
+            // SAFETY: the node is owned by `a` and initialized.
+            let iov = unsafe { *a.iov_ptr() };
+            assert!(iov.iov_base.is_null());
+            assert_eq!(iov.iov_len, 0);
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// The accessors point the `msghdr` at the node's own iovec and address.
+    #[test]
+    fn accessors_point_into_the_node() {
+        std::thread::spawn(|| {
+            let mut buf = [0u8; 10];
+            let bp = buf.as_mut_ptr();
+            let mut a = PooledMsgHdr::take();
+            a.set_single_iov(bp.cast(), buf.len());
+            let iov = a.iov_ptr();
+            let name = a.name_ptr();
+            let base = a.as_ptr() as usize;
+            let size = std::mem::size_of::<Node>();
+            assert!((base..base + size).contains(&(iov as usize)));
+            assert!((base..base + size).contains(&(name as usize)));
+            assert_eq!(a.hdr().msg_iov, iov);
+            assert_eq!(a.hdr().msg_iovlen, 1);
+            // SAFETY: `msg_iov` points at the node's iovec, set above, which points at `buf`.
+            unsafe {
+                let v = *a.hdr().msg_iov;
+                assert_eq!(v.iov_base, bp.cast());
+                assert_eq!(v.iov_len, 10);
+                // Writable through the iovec, as the kernel would.
+                *v.iov_base.cast::<u8>() = 5;
+            }
+
+            a.set_name_buffer();
+            assert_eq!(a.hdr().msg_name, name.cast());
+            assert_eq!(
+                a.hdr().msg_namelen as usize,
+                std::mem::size_of::<libc::sockaddr_storage>()
+            );
+            // A write through `msg_name` (the kernel's recvmsg) is what `name()` reads.
+            // SAFETY: `msg_name` points at the node's storage, which `a` owns.
+            unsafe { (*a.hdr().msg_name.cast::<libc::sockaddr_storage>()).ss_family = 10 };
+            assert_eq!(a.name().ss_family, 10);
+
+            let src = libc::sockaddr_in {
+                sin_family: libc::AF_INET as _,
+                sin_port: 4242u16.to_be(),
+                sin_addr: libc::in_addr {
+                    s_addr: u32::from_ne_bytes([127, 0, 0, 1]),
+                },
+                sin_zero: [0; 8],
+            };
+            let len = std::mem::size_of_val(&src) as libc::socklen_t;
+            // SAFETY: `src` is readable for its size.
+            unsafe { a.set_name((&raw const src).cast(), len) };
+            assert_eq!(a.hdr().msg_name, name.cast());
+            assert_eq!(a.hdr().msg_namelen, len);
+            // SAFETY: the storage holds a `sockaddr_in` now (copied above), and is aligned.
+            let got =
+                unsafe { *(a.name() as *const libc::sockaddr_storage).cast::<libc::sockaddr_in>() };
+            assert_eq!(got.sin_port, src.sin_port);
+            assert_eq!(got.sin_addr.s_addr, src.sin_addr.s_addr);
+            assert_eq!(buf[0], 5);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    #[should_panic(expected = "longer than sockaddr_storage")]
+    fn oversized_name_is_rejected() {
+        let big = [0u8; 200];
+        let mut a = PooledMsgHdr::take();
+        // SAFETY: `big` is readable for its 200 bytes (the length check fires first anyway).
+        unsafe { a.set_name(big.as_ptr(), big.len() as _) };
+    }
+
+    #[test]
+    fn node_layout() {
+        assert_eq!(std::mem::size_of::<Node>(), 56 + 16 + 128 + 8);
+        assert_eq!(
+            std::mem::size_of::<PooledMsgHdr>(),
+            std::mem::size_of::<usize>()
+        );
+    }
+
+    // The probe opens an io_uring, which miri cannot run.
+    #[test]
+    #[cfg_attr(miri, ignore)]
     fn override_is_per_thread_and_probe_is_stable() {
         use super::hooks::{set_vectored_send, vectored_send_is_vectorized};
         std::thread::spawn(|| {

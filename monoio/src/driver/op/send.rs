@@ -10,7 +10,7 @@ use crate::driver::{
 };
 use crate::net::unix::SocketAddr as UnixSocketAddr;
 use crate::{
-    buf::{IoBuf, IoVecBuf, IoVecBufMut, IoVecMeta, MsgMeta},
+    buf::{IoBuf, IoVecBuf},
     io::futures::{BufOp, SendFuture},
     BufResult,
 };
@@ -225,6 +225,33 @@ impl<T: IoBuf> OpAble for Send<T> {
     }
 }
 
+/// A pooled `msghdr` for a `sendmsg` of one buffer: its inline iovec covers the initialized
+/// bytes, and `name` (a `len`-byte socket address), if any, is copied into its inline storage;
+/// without one `msg_name` stays null. The payload is not copied, the iovec points at `buf`.
+///
+/// The kernel reads the `msghdr`, the iovec and the address from the push of the SQE until
+/// the CQE (later than `io_uring_enter` on an SQPOLL ring). The node is on the heap and owned
+/// by the op data, which the driver drops only after the CQE (or at once if the SQE was never
+/// pushed), so those addresses stay valid that long; moving the op only moves the pointer.
+///
+/// # Safety
+/// If `name` is `Some((ptr, len))`, `ptr` must be readable for `len` bytes.
+#[inline]
+unsafe fn send_msghdr<T: IoBuf>(
+    buf: &T,
+    name: Option<(*const u8, libc::socklen_t)>,
+) -> PooledMsgHdr {
+    let mut msg = PooledMsgHdr::take();
+    // The kernel only reads through a send's iovec; `iovec` has no const form.
+    msg.set_single_iov(buf.read_ptr() as *mut _, buf.bytes_init());
+    if let Some((ptr, len)) = name {
+        // SAFETY: the caller guarantees `ptr` is readable for `len` bytes; `set_name` copies
+        // them (it asserts they fit), so the address need not outlive this call.
+        unsafe { msg.set_name(ptr, len) };
+    }
+    msg
+}
+
 /// `sendmsg` with an optional address, for UDP sockets.
 ///
 /// Not counted as a send in flight (`TxFd`): datagram sockets have no `try_send`, and each
@@ -236,8 +263,8 @@ pub(crate) struct SendMsg<T> {
 
     /// Reference to the in-flight buffer.
     pub(crate) buf: T,
-    /// For multiple message send in the future
-    pub(crate) info: Box<(Option<SockAddr>, IoVecMeta, MsgMeta)>,
+    /// The `msghdr`, its iovec and a copy of the address (see [`send_msghdr`]).
+    msg: PooledMsgHdr,
 }
 
 impl<T: IoBuf> Op<SendMsg<T>> {
@@ -246,28 +273,12 @@ impl<T: IoBuf> Op<SendMsg<T>> {
         buf: T,
         socket_addr: Option<SocketAddr>,
     ) -> SubmitResult<Self, T> {
-        let mut info: Box<(Option<SockAddr>, IoVecMeta, MsgMeta)> = Box::new((
-            socket_addr.map(Into::into),
-            IoVecMeta::from(&buf),
-            unsafe { std::mem::zeroed() },
-        ));
-
-        {
-            info.2.msg_iov = info.1.write_iovec_ptr();
-            info.2.msg_iovlen = info.1.write_iovec_len() as _;
-            match info.0.as_ref() {
-                Some(socket_addr) => {
-                    info.2.msg_name = socket_addr.as_ptr() as *mut libc::c_void;
-                    info.2.msg_namelen = socket_addr.len();
-                }
-                None => {
-                    info.2.msg_name = std::ptr::null_mut();
-                    info.2.msg_namelen = 0;
-                }
-            }
-        }
-
-        Op::submit_or_return(SendMsg { fd, buf, info }).map_err(|(e, d)| (e, d.buf))
+        let addr = socket_addr.map(SockAddr::from);
+        let name = addr.as_ref().map(|a| (a.as_ptr().cast::<u8>(), a.len()));
+        // SAFETY: `as_ptr` of a live `SockAddr` is readable for its `len` bytes; `addr` lives
+        // until after the call, which copies them.
+        let msg = unsafe { send_msghdr(&buf, name) };
+        Op::submit_or_return(SendMsg { fd, buf, msg }).map_err(|(e, d)| (e, d.buf))
     }
 
     pub(crate) async fn wait(self) -> BufResult<usize, T> {
@@ -282,7 +293,7 @@ impl<T: IoBuf> OpAble for SendMsg<T> {
     fn uring_op(&mut self) -> io_uring::squeue::Entry {
         #[allow(deprecated)]
         const FLAGS: u32 = libc::MSG_NOSIGNAL as u32;
-        sqe_fd!(self.fd, |fd| opcode::SendMsg::new(fd, &*self.info.2)
+        sqe_fd!(self.fd, |fd| opcode::SendMsg::new(fd, self.msg.as_ptr())
             .flags(FLAGS)
             .build())
     }
@@ -297,8 +308,8 @@ pub(crate) struct SendMsgUnix<T> {
 
     /// Reference to the in-flight buffer.
     pub(crate) buf: T,
-    /// For multiple message send in the future
-    pub(crate) info: Box<(Option<UnixSocketAddr>, IoVecMeta, libc::msghdr)>,
+    /// The `msghdr`, its iovec and a copy of the address (see [`send_msghdr`]).
+    msg: PooledMsgHdr,
 }
 
 impl<T: IoBuf> Op<SendMsgUnix<T>> {
@@ -307,26 +318,13 @@ impl<T: IoBuf> Op<SendMsgUnix<T>> {
         buf: T,
         socket_addr: Option<UnixSocketAddr>,
     ) -> SubmitResult<Self, T> {
-        let mut info: Box<(Option<UnixSocketAddr>, IoVecMeta, libc::msghdr)> =
-            Box::new((socket_addr, IoVecMeta::from(&buf), unsafe {
-                std::mem::zeroed()
-            }));
-
-        info.2.msg_iov = info.1.write_iovec_ptr();
-        info.2.msg_iovlen = info.1.write_iovec_len() as _;
-
-        match info.0.as_ref() {
-            Some(socket_addr) => {
-                info.2.msg_name = socket_addr.as_ptr() as *mut libc::c_void;
-                info.2.msg_namelen = socket_addr.len();
-            }
-            None => {
-                info.2.msg_name = std::ptr::null_mut();
-                info.2.msg_namelen = 0;
-            }
-        }
-
-        Op::submit_or_return(SendMsgUnix { fd, buf, info }).map_err(|(e, d)| (e, d.buf))
+        let name = socket_addr
+            .as_ref()
+            .map(|a| (a.as_ptr().cast::<u8>(), a.len()));
+        // SAFETY: `as_ptr` of a live `UnixSocketAddr` is readable for its `len` bytes (at most
+        // a `sockaddr_un`); `socket_addr` lives until after the call, which copies them.
+        let msg = unsafe { send_msghdr(&buf, name) };
+        Op::submit_or_return(SendMsgUnix { fd, buf, msg }).map_err(|(e, d)| (e, d.buf))
     }
 
     pub(crate) async fn wait(self) -> BufResult<usize, T> {
@@ -341,12 +339,9 @@ impl<T: IoBuf> OpAble for SendMsgUnix<T> {
     fn uring_op(&mut self) -> io_uring::squeue::Entry {
         #[allow(deprecated)]
         const FLAGS: u32 = libc::MSG_NOSIGNAL as u32;
-        sqe_fd!(self.fd, |fd| opcode::SendMsg::new(
-            fd,
-            &mut self.info.2 as *mut _
-        )
-        .flags(FLAGS)
-        .build())
+        sqe_fd!(self.fd, |fd| opcode::SendMsg::new(fd, self.msg.as_ptr())
+            .flags(FLAGS)
+            .build())
     }
 }
 
@@ -498,6 +493,15 @@ mod tests {
             assert_eq!(size_of::<Send<bytes::BytesMut>>(), 48);
         }
         assert_eq!(size_of::<SendZc<Vec<u8>>>(), 32);
+    }
+
+    /// The datagram `sendmsg` data holds one pointer to a pooled node (it held a pointer to a
+    /// per-op box before, plus the box's own iovec `Vec`), so it still fits the 48-byte
+    /// inline storage of the op slot with a `Vec` buffer.
+    #[test]
+    fn send_msg_data_sizes() {
+        assert_eq!(size_of::<SendMsg<Vec<u8>>>(), 40);
+        assert_eq!(size_of::<SendMsgUnix<Vec<u8>>>(), 40);
     }
 
     /// The optional pooled `msghdr` is one pointer (niche), like the box before it. What

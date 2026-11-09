@@ -1,19 +1,21 @@
 use std::{
     io,
-    mem::{transmute, MaybeUninit},
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
 };
 
 use io_uring::opcode;
 use {
     crate::net::unix::SocketAddr as UnixSocketAddr,
-    libc::{sockaddr_in, sockaddr_in6, sockaddr_storage, socklen_t, AF_INET, AF_INET6},
+    libc::{sockaddr_in, sockaddr_in6, sockaddr_storage, AF_INET, AF_INET6},
 };
 
 use super::{super::shared_fd::SharedFd, submit::SubmitResult, Completion, Op, OpAble};
 use crate::{
-    buf::{IoBufMut, IoVecBufMut, IoVecMeta, MsgMeta},
-    driver::shared_fd::{sqe_fd, RxFd},
+    buf::IoBufMut,
+    driver::{
+        msghdr_pool::PooledMsgHdr,
+        shared_fd::{sqe_fd, RxFd},
+    },
     io::futures::BufOp,
     BufResult,
 };
@@ -96,6 +98,37 @@ impl<T: IoBufMut> OpAble for Recv<T> {
     }
 }
 
+/// A pooled `msghdr` for a `recvmsg` into one buffer, with the sender's address: its inline
+/// iovec covers the whole buffer (`bytes_total`, like the plain receive), `msg_name` its inline
+/// storage. One iovec is enough: `T: IoBufMut` is a single contiguous buffer.
+///
+/// The kernel reads the `msghdr` and iovec and writes the buffer, the address and
+/// `msg_namelen` from the push of the SQE until the CQE (later than `io_uring_enter` on an
+/// SQPOLL ring). The node is on the heap and owned by the op data, which the driver drops only
+/// after the CQE (or at once if the SQE was never pushed), so those addresses stay valid that
+/// long; moving the op only moves the pointer.
+#[inline]
+fn recv_msghdr<T: IoBufMut>(buf: &mut T) -> PooledMsgHdr {
+    let mut msg = PooledMsgHdr::take();
+    msg.set_single_iov(buf.write_ptr().cast(), buf.bytes_total());
+    msg.set_name_buffer();
+    msg
+}
+
+/// The address the kernel wrote into `msg`'s storage, as the `T` it is (`sockaddr_in`,
+/// `sockaddr_in6`, `sockaddr_un`): a copy, read after the CQE.
+///
+/// # Safety
+/// `T` must fit in a `sockaddr_storage` and be valid for any bytes (a plain C sockaddr).
+#[inline]
+unsafe fn read_name<T: Copy>(msg: &PooledMsgHdr) -> T {
+    const { assert!(std::mem::size_of::<T>() <= std::mem::size_of::<sockaddr_storage>()) };
+    // SAFETY: the storage is initialized and aligned for every sockaddr type (that is what
+    // `sockaddr_storage` is for), `T` fits in it (checked above) and is valid for any bytes
+    // (the caller's contract).
+    unsafe { std::ptr::read((msg.name() as *const sockaddr_storage).cast::<T>()) }
+}
+
 /// `recvmsg` with the sender's address, for UDP sockets.
 ///
 /// Not counted as a receive in flight (`RxFd`), and neither is [`RecvMsgUnix`]: only datagram
@@ -107,63 +140,50 @@ pub(crate) struct RecvMsg<T> {
 
     /// Reference to the in-flight buffer.
     pub(crate) buf: T,
-    /// For multiple message recv in the future
-    pub(crate) info: Box<(MaybeUninit<sockaddr_storage>, IoVecMeta, MsgMeta)>,
+    /// The `msghdr`, its iovec and the address storage (see [`recv_msghdr`]).
+    msg: PooledMsgHdr,
 }
 
 impl<T: IoBufMut> Op<RecvMsg<T>> {
     pub(crate) fn recv_msg(fd: SharedFd, mut buf: T) -> SubmitResult<Self, T> {
-        let mut info: Box<(MaybeUninit<sockaddr_storage>, IoVecMeta, MsgMeta)> =
-            Box::new((MaybeUninit::uninit(), IoVecMeta::from(&mut buf), unsafe {
-                std::mem::zeroed()
-            }));
-
-        {
-            info.2.msg_iov = info.1.write_iovec_ptr();
-            info.2.msg_iovlen = info.1.write_iovec_len() as _;
-            info.2.msg_name = &mut info.0 as *mut _ as *mut libc::c_void;
-            info.2.msg_namelen = std::mem::size_of::<sockaddr_storage>() as socklen_t;
-        }
-
-        Op::submit_or_return(RecvMsg { fd, buf, info }).map_err(|(e, d)| (e, d.buf))
+        let msg = recv_msghdr(&mut buf);
+        Op::submit_or_return(RecvMsg { fd, buf, msg }).map_err(|(e, d)| (e, d.buf))
     }
 
     pub(crate) async fn wait(self) -> BufResult<(usize, SocketAddr), T> {
         let complete = self.await;
         let res = complete.meta.result.map(|v| v.into_inner() as _);
         let mut buf = complete.data.buf;
+        let msg = complete.data.msg;
 
         let res = res.and_then(|n| {
             // Safety: the kernel wrote `n` bytes to the buffer.
             unsafe { buf.set_init(n) };
 
             // No address was written (e.g. not an inet socket): report it, don't read garbage.
-            if complete.data.info.2.msg_namelen == 0 {
+            if msg.hdr().msg_namelen == 0 {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
-            let storage = unsafe { complete.data.info.0.assume_init() };
 
-            let addr = unsafe {
-                match storage.ss_family as _ {
-                    AF_INET => {
-                        // Safety: if the ss_family field is AF_INET then storage must be a
-                        // sockaddr_in.
-                        let addr: &sockaddr_in = transmute(&storage);
-                        let ip = Ipv4Addr::from(addr.sin_addr.s_addr.to_ne_bytes());
-                        let port = u16::from_be(addr.sin_port);
-                        SocketAddr::V4(SocketAddrV4::new(ip, port))
-                    }
-                    AF_INET6 => {
-                        // Safety: if the ss_family field is AF_INET6 then storage must be a
-                        // sockaddr_in6.
-                        let addr: &sockaddr_in6 = transmute(&storage);
-                        let ip = Ipv6Addr::from(addr.sin6_addr.s6_addr);
-                        let port = u16::from_be(addr.sin6_port);
-                        let scope_id = addr.sin6_scope_id;
-                        SocketAddr::V6(SocketAddrV6::new(ip, port, addr.sin6_flowinfo, scope_id))
-                    }
-                    _ => return Err(io::ErrorKind::InvalidInput.into()),
+            let addr = match msg.name().ss_family as _ {
+                AF_INET => {
+                    // SAFETY: the family says the kernel wrote a `sockaddr_in`, a plain C
+                    // struct that fits the storage.
+                    let addr: sockaddr_in = unsafe { read_name(&msg) };
+                    let ip = Ipv4Addr::from(addr.sin_addr.s_addr.to_ne_bytes());
+                    let port = u16::from_be(addr.sin_port);
+                    SocketAddr::V4(SocketAddrV4::new(ip, port))
                 }
+                AF_INET6 => {
+                    // SAFETY: the family says the kernel wrote a `sockaddr_in6`, a plain C
+                    // struct that fits the storage.
+                    let addr: sockaddr_in6 = unsafe { read_name(&msg) };
+                    let ip = Ipv6Addr::from(addr.sin6_addr.s6_addr);
+                    let port = u16::from_be(addr.sin6_port);
+                    let scope_id = addr.sin6_scope_id;
+                    SocketAddr::V6(SocketAddrV6::new(ip, port, addr.sin6_flowinfo, scope_id))
+                }
+                _ => return Err(io::ErrorKind::InvalidInput.into()),
             };
 
             Ok((n, addr))
@@ -174,11 +194,12 @@ impl<T: IoBufMut> Op<RecvMsg<T>> {
 
 impl<T: IoBufMut> OpAble for RecvMsg<T> {
     fn uring_op(&mut self) -> io_uring::squeue::Entry {
-        sqe_fd!(self.fd, |fd| opcode::RecvMsg::new(fd, &mut *self.info.2)
-            .build())
+        let msg = self.msg.get_mut() as *mut libc::msghdr;
+        sqe_fd!(self.fd, |fd| opcode::RecvMsg::new(fd, msg).build())
     }
 }
 
+/// `recvmsg` with the sender's address, for Unix datagram and seqpacket sockets.
 pub(crate) struct RecvMsgUnix<T> {
     /// Holds a strong ref to the FD, preventing the file from being closed
     /// while the operation is in-flight.
@@ -186,38 +207,27 @@ pub(crate) struct RecvMsgUnix<T> {
 
     /// Reference to the in-flight buffer.
     pub(crate) buf: T,
-    /// For multiple message recv in the future
-    pub(crate) info: Box<(MaybeUninit<sockaddr_storage>, IoVecMeta, libc::msghdr)>,
+    /// The `msghdr`, its iovec and the address storage (see [`recv_msghdr`]).
+    msg: PooledMsgHdr,
 }
 
 impl<T: IoBufMut> Op<RecvMsgUnix<T>> {
     pub(crate) fn recv_msg_unix(fd: SharedFd, mut buf: T) -> SubmitResult<Self, T> {
-        let mut info: Box<(MaybeUninit<sockaddr_storage>, IoVecMeta, libc::msghdr)> =
-            Box::new((MaybeUninit::uninit(), IoVecMeta::from(&mut buf), unsafe {
-                std::mem::zeroed()
-            }));
-
-        info.2.msg_iov = info.1.write_iovec_ptr();
-        info.2.msg_iovlen = info.1.write_iovec_len() as _;
-        info.2.msg_name = &mut info.0 as *mut _ as *mut libc::c_void;
-        info.2.msg_namelen = std::mem::size_of::<sockaddr_storage>() as socklen_t;
-
-        Op::submit_or_return(RecvMsgUnix { fd, buf, info }).map_err(|(e, d)| (e, d.buf))
+        let msg = recv_msghdr(&mut buf);
+        Op::submit_or_return(RecvMsgUnix { fd, buf, msg }).map_err(|(e, d)| (e, d.buf))
     }
 
     pub(crate) async fn wait(self) -> BufResult<(usize, UnixSocketAddr), T> {
         let complete = self.await;
         let res = complete.meta.result.map(|v| v.into_inner() as _);
         let mut buf = complete.data.buf;
+        let msg = complete.data.msg;
 
         let res = res.map(|n| {
-            let storage = unsafe { complete.data.info.0.assume_init() };
-            let name_len = complete.data.info.2.msg_namelen;
-
-            let addr = unsafe {
-                let addr: &libc::sockaddr_un = transmute(&storage);
-                UnixSocketAddr::from_parts(*addr, name_len)
-            };
+            // SAFETY: a `sockaddr_un` is a plain C struct that fits the storage; `from_parts`
+            // only looks at the `name_len` bytes the kernel wrote (none: an unnamed sender).
+            let addr: libc::sockaddr_un = unsafe { read_name(&msg) };
+            let addr = UnixSocketAddr::from_parts(addr, msg.hdr().msg_namelen);
 
             // Safety: the kernel wrote `n` bytes to the buffer.
             unsafe {
@@ -232,11 +242,8 @@ impl<T: IoBufMut> Op<RecvMsgUnix<T>> {
 
 impl<T: IoBufMut> OpAble for RecvMsgUnix<T> {
     fn uring_op(&mut self) -> io_uring::squeue::Entry {
-        sqe_fd!(self.fd, |fd| opcode::RecvMsg::new(
-            fd,
-            &mut self.info.2 as *mut _
-        )
-        .build())
+        let msg = self.msg.get_mut() as *mut libc::msghdr;
+        sqe_fd!(self.fd, |fd| opcode::RecvMsg::new(fd, msg).build())
     }
 }
 
@@ -254,5 +261,14 @@ mod tests {
         assert_eq!(size_of::<Recv<Vec<u8>>>(), 40);
         #[cfg(feature = "bytes")]
         assert_eq!(size_of::<Recv<bytes::BytesMut>>(), 48);
+    }
+
+    /// The `recvmsg` data holds one pointer to a pooled node (it held a pointer to a
+    /// per-op box before, plus the box's own iovec `Vec`), so it still fits the 48-byte
+    /// inline storage of the op slot with a `Vec` buffer.
+    #[test]
+    fn recv_msg_data_sizes() {
+        assert_eq!(size_of::<RecvMsg<Vec<u8>>>(), 40);
+        assert_eq!(size_of::<RecvMsgUnix<Vec<u8>>>(), 40);
     }
 }
