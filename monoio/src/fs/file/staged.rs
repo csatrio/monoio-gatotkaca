@@ -124,29 +124,45 @@ impl StagingBuf {
     }
 }
 
-/// The result of a staged op.
+/// The result of a staged op, or of an owned-mode op (`owned.rs`).
 pub(crate) enum Operation {
     Read(io::Result<usize>),
     Write(io::Result<()>),
     Seek(io::Result<u64>),
     /// An op whose caller gets its result another way (`set_len`); the state only waits for it.
     Other,
+    /// Owned-mode positional read: the result and the caller's buffer, back from the kernel.
+    #[cfg(feature = "bytes")]
+    ReadOwned(io::Result<usize>, bytes::BytesMut),
+    /// Owned-mode positional write of the whole buffer.
+    #[cfg(feature = "bytes")]
+    WriteOwned(io::Result<()>, bytes::Bytes),
 }
 
 #[derive(Clone, Copy)]
-enum Kind {
+pub(crate) enum Kind {
     Read,
     Write,
     Other,
+    #[cfg(feature = "bytes")]
+    ReadOwned,
+    #[cfg(feature = "bytes")]
+    WriteOwned,
 }
 
 impl Kind {
+    /// The result of an op that never finished: its task was dropped, or its runtime is gone.
+    /// An owned op's buffer is lost with the op, so an empty one stands in for it.
     fn dropped(self) -> Operation {
         let err = || io::Error::other("file operation was dropped before it completed");
         match self {
             Kind::Read => Operation::Read(Err(err())),
             Kind::Write => Operation::Write(Err(err())),
             Kind::Other => Operation::Other,
+            #[cfg(feature = "bytes")]
+            Kind::ReadOwned => Operation::ReadOwned(Err(err()), bytes::BytesMut::new()),
+            #[cfg(feature = "bytes")]
+            Kind::WriteOwned => Operation::WriteOwned(Err(err()), bytes::Bytes::new()),
         }
     }
 }
@@ -170,7 +186,7 @@ struct Slot {
 }
 
 impl Completion {
-    fn new(ring: RingId, kind: Kind) -> Arc<Self> {
+    pub(crate) fn new(ring: RingId, kind: Kind) -> Arc<Self> {
         Arc::new(Completion {
             slot: Mutex::new(Slot::default()),
             ring,
@@ -186,6 +202,12 @@ impl Completion {
 
     fn lock(&self) -> MutexGuard<'_, Slot> {
         self.slot.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the op posted its result (it may already have been taken).
+    #[cfg(feature = "bytes")]
+    pub(crate) fn is_completed(&self) -> bool {
+        self.lock().completed
     }
 
     /// Posts the result and wakes every waiter; only the first call counts.
@@ -211,7 +233,10 @@ impl Completion {
     /// before dropping it (E19), a runtime dropped with the op in flight leaks the op's task, so
     /// nothing would ever complete this. The probe completes it with the "dropped" error if the
     /// ring is gone (now, or by the time the probe arrives).
-    fn poll_take(self: &Arc<Self>, cx: &mut Context<'_>) -> Poll<(Operation, StagingBuf)> {
+    pub(crate) fn poll_take(
+        self: &Arc<Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<(Operation, StagingBuf)> {
         let probe = {
             let mut slot = self.lock();
             if let Some(done) = slot.done.take() {
@@ -262,14 +287,14 @@ impl Drop for DeadRingProbe {
 /// Completes the `Completion` exactly once: with the op's result, or, if dropped first (the task
 /// or the blocking closure was dropped unrun, or `set_len`'s closure ended), with `kind`'s
 /// "dropped" result and the buffer it holds (empty for ring ops, whose buffer is in the op).
-struct CompleteOnDrop {
+pub(crate) struct CompleteOnDrop {
     c: Option<Arc<Completion>>,
     kind: Kind,
     buf: Option<StagingBuf>,
 }
 
 impl CompleteOnDrop {
-    fn new(c: Arc<Completion>, kind: Kind, buf: Option<StagingBuf>) -> Self {
+    pub(crate) fn new(c: Arc<Completion>, kind: Kind, buf: Option<StagingBuf>) -> Self {
         Self {
             c: Some(c),
             kind,
@@ -277,7 +302,7 @@ impl CompleteOnDrop {
         }
     }
 
-    fn finish(mut self, op: Operation, buf: StagingBuf) {
+    pub(crate) fn finish(mut self, op: Operation, buf: StagingBuf) {
         if let Some(c) = self.c.take() {
             c.complete(op, buf);
         }
@@ -305,6 +330,10 @@ pub(crate) struct Inner {
     /// Result of the last seek, returned by `poll_complete` when idle (as tokio).
     pos: u64,
     last_write_err: Option<io::ErrorKind>,
+    /// Owned-mode writes whose future was dropped while the write was in flight
+    /// (`owned.rs`). The kernel may still write them, so every op that waits for the staged op
+    /// also waits for these: a `set_len` rollback after a cancelled write is not overtaken by it.
+    orphans: Vec<Arc<Completion>>,
 }
 
 impl Inner {
@@ -313,11 +342,33 @@ impl Inner {
             state: State::Idle(Some(StagingBuf::default())),
             pos: 0,
             last_write_err: None,
+            orphans: Vec::new(),
         }
     }
 
-    /// Waits for the op in flight, if any, and puts its buffer back (`Idle`). `None` when idle.
+    /// Records an owned write whose future was dropped before it completed (see `orphans`).
+    /// Finished ones are pruned here and when waited for.
+    #[cfg(feature = "bytes")]
+    pub(crate) fn add_orphan(&mut self, c: Arc<Completion>) {
+        self.orphans.retain(|o| !o.is_completed());
+        if !c.is_completed() {
+            self.orphans.push(c);
+        }
+    }
+
+    /// Waits until every orphaned owned write is done (their results are dropped).
+    fn poll_orphans(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        while let Some(c) = self.orphans.last() {
+            let _ = std::task::ready!(c.poll_take(cx));
+            self.orphans.pop();
+        }
+        Poll::Ready(())
+    }
+
+    /// Waits for orphaned owned writes, then for the op in flight, if any, and puts its buffer
+    /// back (`Idle`). `None` when idle.
     fn poll_op(&mut self, cx: &mut Context<'_>) -> Poll<Option<Operation>> {
+        std::task::ready!(self.poll_orphans(cx));
         let State::Busy(c) = &self.state else {
             return Poll::Ready(None);
         };
@@ -348,7 +399,7 @@ impl Inner {
 
     /// Waits until idle; a write error is kept for the next write or flush (tokio's
     /// `complete_inflight`).
-    fn poll_complete_inflight(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+    pub(crate) fn poll_complete_inflight(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         // At most one op is in flight, so one result leaves the state idle.
         if let Some(Operation::Write(Err(e))) = std::task::ready!(self.poll_op(cx)) {
             self.last_write_err = Some(e.kind());
@@ -357,7 +408,7 @@ impl Inner {
     }
 
     /// Gives unread staged bytes back to the kernel cursor. Idle only.
-    fn discard_staged(&mut self, fd: &SharedFd) -> io::Result<()> {
+    pub(crate) fn discard_staged(&mut self, fd: &SharedFd) -> io::Result<()> {
         let State::Idle(Some(buf)) = &mut self.state else {
             return Ok(());
         };
@@ -481,7 +532,7 @@ fn start_write(fd: &SharedFd, mut buf: StagingBuf) -> (State, io::Result<()>) {
 }
 
 impl File {
-    fn lock_inner(&self) -> MutexGuard<'_, Inner> {
+    pub(crate) fn lock_inner(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -493,6 +544,18 @@ impl File {
     /// flush). Used by the `&self` methods that must not overtake a staged op.
     pub(crate) async fn complete_inflight(&self) {
         poll_fn(|cx| self.lock_inner().poll_complete_inflight(cx)).await
+    }
+
+    /// Waits until no staged op or orphaned write is in flight and gives unread staged bytes
+    /// back to the kernel cursor, through `&self` (before a positional write, so later cursor
+    /// reads do not serve stale staged bytes).
+    pub(crate) async fn settle_shared(&self) -> io::Result<()> {
+        poll_fn(|cx| {
+            let mut inner = self.lock_inner();
+            std::task::ready!(inner.poll_complete_inflight(cx));
+            Poll::Ready(inner.discard_staged(&self.fd))
+        })
+        .await
     }
 
     /// Waits until idle and gives unread staged bytes back to the kernel cursor, so the kernel
@@ -549,7 +612,8 @@ impl File {
                 }
                 Some(Operation::Read(Err(e))) => return Poll::Ready(Err(e)),
                 Some(Operation::Write(Err(e))) => inner.last_write_err = Some(e.kind()),
-                Some(Operation::Write(Ok(())) | Operation::Seek(_) | Operation::Other) => {}
+                // A write that succeeded, a seek, `set_len`; owned ops never sit in the state.
+                Some(_) => {}
             }
         }
     }

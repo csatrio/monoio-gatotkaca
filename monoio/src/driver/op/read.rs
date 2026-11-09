@@ -98,8 +98,17 @@ impl<T: IoBufMut> Op<ReadAt<T>> {
     }
 }
 
+// Unit tests only: the buffer address of the last `ReadAt` SQE built on this thread, so a test
+// can check that a buffer handed back is the one the kernel was given (no copy in between).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LAST_READ_AT_PTR: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl<T: IoBufMut> OpAble for ReadAt<T> {
     fn uring_op(&mut self) -> io_uring::squeue::Entry {
+        #[cfg(test)]
+        LAST_READ_AT_PTR.with(|p| p.set(self.buf.write_ptr() as usize));
         sqe_fd!(self.fd, |fd| opcode::Read::new(
             fd,
             self.buf.write_ptr(),

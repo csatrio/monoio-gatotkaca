@@ -14,6 +14,8 @@ use crate::{
 pub(crate) mod advise;
 mod chain;
 mod fixed;
+#[cfg(feature = "bytes")]
+mod owned;
 mod staged;
 mod unix;
 use unix as file_impl;
@@ -23,11 +25,18 @@ use crate::io::{AsyncReadRentAt, AsyncWriteRentAt};
 /// A reference to an open file on the filesystem.
 ///
 /// An instance of a `File` can be read and/or written depending on what options
-/// it was opened with. It has two kinds of IO:
+/// it was opened with. It has three kinds of IO:
 ///
 /// - **Positional, owned buffers** (`read_at`, `write_at`, `write_all_at`, ...): the caller
 ///   gives an offset and a buffer it owns; the kernel reads or writes that buffer directly (no
-///   copy). These do not use or move the cursor.
+///   copy). These do not use or move the cursor. Their futures run the ring op themselves, so
+///   they are not `Send`.
+/// - **Owned mode** ([`read_at_owned`](File::read_at_owned),
+///   [`read_bytes_at`](File::read_bytes_at), [`write_all_at_owned`](File::write_all_at_owned);
+///   feature `bytes`): positional IO on `BytesMut`/`Bytes`, also with no copy, whose futures are
+///   `Send` (the op runs in a task). They wait for cursor IO in flight first and do not move
+///   the cursor; a dropped owned write is still waited for by later `set_len`, sync, close and
+///   cursor IO.
 /// - **Borrowed mode, at the cursor** ([`poll_read`](File::poll_read),
 ///   [`poll_write`](File::poll_write), [`start_seek`](File::start_seek), the rent
 ///   `AsyncReadRent`/`AsyncWriteRent` methods): tokio's `File` semantics on caller memory,
@@ -412,6 +421,11 @@ impl File {
     ///
     /// If the buffer contains no data, this will never call [`write_at`].
     ///
+    /// It first waits for a staged op (cursor IO) or an orphaned owned write still in flight,
+    /// and gives unread staged bytes back to the cursor, so it does not overtake earlier cursor
+    /// writes and later cursor reads see it. The cursor is not moved. The future is not `Send`;
+    /// see `write_all_at_owned` (feature `bytes`) for a `Send` one.
+    ///
     /// # Return
     ///
     /// The method returns the operation result and the same buffer value passed
@@ -446,6 +460,9 @@ impl File {
     /// [`write_at`]: File::write_at
     /// [`ErrorKind::Interrupted`]: std::io::ErrorKind::Interrupted
     pub async fn write_all_at<T: IoBuf>(&self, mut buf: T, pos: u64) -> crate::BufResult<(), T> {
+        if let Err(e) = self.settle_shared().await {
+            return (Err(e), buf);
+        }
         let len = buf.bytes_init();
         let mut written = 0;
         while written < len {
