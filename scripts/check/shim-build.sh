@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Checks for the `tokio` shim (tokio-shim/, tokio-shim-macros/). Builds only, no tests: the shim's tests
-# run in scripts/check.sh (cargo test --workspace, under the test lock).
+# run in scripts/check/test.sh (`cargo test -p tokio -p tokio-macros --features full,test-util` after the
+# workspace tests, under the test lock; it fails if tests/vendored_smoke.rs runs fewer than 8 tests).
 #   1. every feature builds alone (a `cargo hack --each-feature`), plus the combinations that share code;
 #   2. cargo fmt / clippy -D warnings for the two packages, all targets, every feature;
 #   3. cargo doc builds (broken intra-doc links to items that arrive with SH-NET/SH-RT/SH-FS only warn);

@@ -32,7 +32,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
-use futures::Stream;
+use futures::Stream; // gk: was `tokio_stream::Stream` (the shim has no tokio-stream dependency)
 
 /// Spawn a future into a [`Spawn`] which wraps the future in a mocked executor.
 ///

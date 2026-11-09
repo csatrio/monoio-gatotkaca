@@ -33,6 +33,6 @@ available under the same MIT or Apache-2.0 terms.
 The `tokio-shim` and `tokio-shim-macros` packages (a private, unpublished `tokio`-compatible API over this
 runtime) vendor code from Tokio 1.54.1 (`io` traits and utilities, `sync`, the declarative macros and their
 support code), tokio-macros 2.7.2 and tokio-test 0.4.6 (assertion macros), all
-Copyright (c) Tokio Contributors, MIT license (tokio-shim/LICENSE-MIT-TOKIO,
-tokio-shim-macros/LICENSE-MIT-TOKIO, LICENSE-THIRD-PARTY). The original copyright headers are kept; local
+Copyright (c) Tokio Contributors (tokio-macros also Copyright (c) 2019 Yoshua Wuyts), MIT license
+(tokio-shim/LICENSE-MIT-TOKIO, tokio-shim-macros/LICENSE-MIT-TOKIO, LICENSE-THIRD-PARTY). The original copyright headers are kept; local
 edits are marked `gk:` and listed in tokio-shim/vendor-tokio.toml.

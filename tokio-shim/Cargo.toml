@@ -87,6 +87,11 @@ unexpected_cfgs = { level = "warn", check-cfg = [
   'cfg(target_os, values("cygwin"))',
 ] }
 
+[[test]]
+name = "vendored_smoke"
+# Built only with these features; scripts/check/test.sh fails if it runs fewer than 8 tests.
+required-features = ["io-util", "sync", "macros"]
+
 [dev-dependencies]
 # `futures` is used by the vendored unit tests (`src/tokio_test`). The real `tokio-test` is not used:
 # it needs the full `time` module (SH-RT).

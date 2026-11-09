@@ -2,8 +2,10 @@
 """Maintains vendor-tokio.toml and checks the vendored tokio files against upstream.
 
     python3 -I scripts/vendor.py manifest   # rewrite vendor-tokio.toml (keeps the [patch-notes] section)
-    python3 -I scripts/vendor.py check      # fail if a "verbatim" file differs from upstream, or a
-                                            # "patched" file has no `gk:` marker
+    python3 -I scripts/vendor.py check      # fail if a "patched" file has no `gk:` marker, the manifest is
+                                            # stale, ../tokio-shim-macros differs from tokio-macros 2.7.2,
+                                            # or a src/tokio_test line differs from tokio-test 0.4.6 without
+                                            # a `gk:` marker on that line
 
 Upstream is the tokio git tag below, read with `git show` from a local clone (default
 /home/csatrio/rust-dev/tokio, override with TOKIO_REPO); the registry copy of tokio-1.54.1 is the fallback.
@@ -23,6 +25,12 @@ OWN = {
 }
 # Files derived from another upstream crate (tokio-test 0.4.6, MIT).
 TOKIO_TEST = "src/tokio_test/"
+# Other upstream crates (tag in the tokio clone, directory in the clone, crates.io name-version).
+MACROS = ("tokio-macros-2.7.2", "tokio-macros", "tokio-macros-2.7.2")
+TEST = ("tokio-test-0.4.6", "tokio-test", "tokio-test-0.4.6")
+MACROS_DIR = HERE.parent / "tokio-shim-macros"
+# tokio_test files that are not copies of a tokio-test file.
+TOKIO_TEST_OWN = {"src/tokio_test/mod.rs"}
 
 
 def upstream(path):
@@ -36,6 +44,61 @@ def upstream(path):
         if p.exists():
             return p.read_bytes()
     return None
+
+
+def upstream_crate(crate, path):
+    """`path` (relative to the crate root) of another upstream crate: git tag first, registry fallback."""
+    tag, sub, reg = crate
+    r = subprocess.run(["git", "-C", REPO, "show", f"{tag}:{sub}/{path}"], capture_output=True)
+    if r.returncode == 0:
+        return r.stdout
+    import glob
+    for d in glob.glob(os.path.expanduser(f"~/.cargo/registry/src/*/{reg}")):
+        p = pathlib.Path(d) / path
+        if p.exists():
+            return p.read_bytes()
+    return None
+
+
+def check_macros():
+    """tokio-shim-macros/src and its LICENSE copy must equal tokio-macros 2.7.2."""
+    bad = 0
+    pairs = [(p, "src/" + str(p.relative_to(MACROS_DIR / "src"))) for p in sorted((MACROS_DIR / "src").rglob("*.rs"))]
+    pairs.append((MACROS_DIR / "LICENSE-MIT-TOKIO", "LICENSE"))
+    for local, up in pairs:
+        want = upstream_crate(MACROS, up)
+        if want is None:
+            print(f"FAIL  tokio-shim-macros/{local.relative_to(MACROS_DIR)}: no upstream {MACROS[0]}/{up}")
+            bad = 1
+        elif want != local.read_bytes():
+            print(f"FAIL  tokio-shim-macros/{local.relative_to(MACROS_DIR)} differs from {MACROS[0]}/{up}")
+            bad = 1
+    return bad
+
+
+def check_tokio_test():
+    """src/tokio_test files equal tokio-test 0.4.6 except lines that carry a `gk:` marker."""
+    import difflib
+    bad = 0
+    for p in sorted((HERE / TOKIO_TEST).iterdir()):
+        f = str(p.relative_to(HERE))
+        if f in TOKIO_TEST_OWN:
+            continue
+        up = "LICENSE" if p.name.startswith("LICENSE") else "src/" + p.name
+        want = upstream_crate(TEST, up)
+        if want is None:
+            print(f"FAIL  {f}: no upstream {TEST[0]}/{up}")
+            bad = 1
+            continue
+        a, b = want.decode().splitlines(), p.read_text().splitlines()
+        for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+            if tag == "equal":
+                continue
+            unmarked = [l for l in b[j1:j2] if "gk:" not in l]
+            if tag == "delete" or unmarked:
+                print(f"FAIL  {f}:{j1 + 1}: differs from {TEST[0]}/{up} without a `gk:` marker")
+                bad = 1
+    return bad
 
 
 def files():
@@ -106,7 +169,10 @@ def check():
     for f, up, st in classify():
         if st == "patched":
             if b"gk:" not in (HERE / f).read_bytes():
-                print(f"WARN  patched without a `gk:` marker: {f}")
+                print(f"FAIL  patched without a `gk:` marker: {f}")
+                bad = 1
+    bad |= check_macros()
+    bad |= check_tokio_test()
     # verbatim files compare equal by construction in classify(); also confirm the manifest is current
     mp = HERE / "vendor-tokio.toml"
     old = mp.read_text() if mp.exists() else ""

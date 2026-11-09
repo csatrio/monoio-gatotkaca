@@ -14,7 +14,7 @@
 ///
 /// ```
 /// use futures_util::future;
-/// use $crate::{assert_ready, task};
+/// use tokio_test::{assert_ready, task};
 ///
 /// let mut fut = task::spawn(future::ready(()));
 /// assert_ready!(fut.poll());
@@ -53,7 +53,7 @@ macro_rules! assert_ready {
 ///
 /// ```
 /// use futures_util::future;
-/// use $crate::{assert_ready_ok, task};
+/// use tokio_test::{assert_ready_ok, task};
 ///
 /// let mut fut = task::spawn(future::ok::<_, ()>(()));
 /// assert_ready_ok!(fut.poll());
@@ -61,12 +61,12 @@ macro_rules! assert_ready {
 #[macro_export]
 macro_rules! assert_ready_ok {
     ($e:expr) => {{
-        use $crate::{assert_ready, assert_ok};
+        use $crate::{assert_ready, assert_ok}; // gk: was `tokio_test::` (vendored as a module of the shim)
         let val = assert_ready!($e);
         assert_ok!(val)
     }};
     ($e:expr, $($msg:tt)+) => {{
-        use $crate::{assert_ready, assert_ok};
+        use $crate::{assert_ready, assert_ok}; // gk: was `tokio_test::` (vendored as a module of the shim)
         let val = assert_ready!($e, $($msg)*);
         assert_ok!(val, $($msg)*)
     }};
@@ -86,7 +86,7 @@ macro_rules! assert_ready_ok {
 ///
 /// ```
 /// use futures_util::future;
-/// use $crate::{assert_ready_err, task};
+/// use tokio_test::{assert_ready_err, task};
 ///
 /// let mut fut = task::spawn(future::err::<(), _>(()));
 /// assert_ready_err!(fut.poll());
@@ -94,12 +94,12 @@ macro_rules! assert_ready_ok {
 #[macro_export]
 macro_rules! assert_ready_err {
     ($e:expr) => {{
-        use $crate::{assert_ready, assert_err};
+        use $crate::{assert_ready, assert_err}; // gk: was `tokio_test::` (vendored as a module of the shim)
         let val = assert_ready!($e);
         assert_err!(val)
     }};
     ($e:expr, $($msg:tt)+) => {{
-        use $crate::{assert_ready, assert_err};
+        use $crate::{assert_ready, assert_err}; // gk: was `tokio_test::` (vendored as a module of the shim)
         let val = assert_ready!($e, $($msg)*);
         assert_err!(val, $($msg)*)
     }};
@@ -119,7 +119,7 @@ macro_rules! assert_ready_err {
 ///
 /// ```
 /// use futures_util::future;
-/// use $crate::{assert_pending, task};
+/// use tokio_test::{assert_pending, task};
 ///
 /// let mut fut = task::spawn(future::pending::<()>());
 /// assert_pending!(fut.poll());
@@ -158,7 +158,7 @@ macro_rules! assert_pending {
 ///
 /// ```
 /// use futures_util::future;
-/// use $crate::{assert_ready_eq, task};
+/// use tokio_test::{assert_ready_eq, task};
 ///
 /// let mut fut = task::spawn(future::ready(42));
 /// assert_ready_eq!(fut.poll(), 42);

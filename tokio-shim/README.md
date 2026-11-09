@@ -34,9 +34,10 @@ tokio-macros = { git = "ssh://git@github.com/csatrio/monoio-gatotkaca-zc.git", t
 | `select!`, `join!`, `try_join!`, `pin!`, `ready!` | done | vendored tokio 1.54.1 |
 | `#[main]`, `#[test]` | re-exported; they expand to `tokio::runtime::Builder`, so they work with SH-RT | tokio-macros 2.7.2 |
 | `time` | stage 1: the engine's items under tokio's names; `Send`/paused clock/method parity with SH-RT | engine |
-| `task::coop` | placeholder (always has budget) until SH-RT | shim |
+| `task::coop` | placeholder (always has budget) until SH-RT; `unconstrained` returns `F`, not tokio's `Unconstrained<F>` (SH-RT) | shim |
 | `net` | empty, SH-NET | |
 | `runtime`, `task` (`spawn`, `JoinHandle`, `JoinSet`, `LocalSet`), `signal`, `io-std` | empty, SH-RT | |
+| `task_local!` (`task/task_local.rs`) | not vendored yet, SH-RT | |
 | `fs` | empty, SH-FS | |
 | `process` | never implemented (feature exists so dependents resolve) | |
 | `gk` (feature) | shim-only extensions (kTLS, owned fs mode, `bind_per_core`), filled by their tasks | |
@@ -58,6 +59,9 @@ verifies it against the upstream tag (`TOKIO_REPO`, default `/home/csatrio/rust-
 ## Checks
 
 `scripts/check/shim-build.sh` (every feature alone, fmt, clippy `-D warnings`, doc, cargo deny, vendoring
-manifest, shim tree guard). `scripts/check.sh` runs the unit tests (vendored `sync`, `util`, `io`) and
-`tests/vendored_smoke.rs` with the rest of the workspace under the test lock. The tokio test subset and
-the dependency suites arrive with SH-VALIDATE.
+manifest, shim tree guard). The `test` step of `scripts/check.sh` (scripts/check/test.sh), under the test
+lock, runs the workspace tests and then `cargo test -p tokio -p tokio-macros --features full,test-util`
+(`GK_SHIM_TEST_FEATURES`): the unit tests (vendored `sync`, `util`, `io`) and `tests/vendored_smoke.rs`,
+which must run at least 8 tests or the step fails. The tokio test subset and
+the dependency suites arrive with SH-VALIDATE. The vendored `loom` test modules need a `cfg(loom)` `loom` dev-dependency,
+which T11 (loom/miri) adds; until then they are not built.
