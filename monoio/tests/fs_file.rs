@@ -645,7 +645,9 @@ mod borrowed {
             .await
             .unwrap();
 
-        // Stage a read of the whole file, hand out only 4 bytes.
+        // Stage a read of the whole file, hand out only 4 bytes (the `RWF_NOWAIT` fast path
+        // would read the hot file inline, without staging).
+        file.set_read_nowait(false);
         let mut big = vec![MaybeUninit::<u8>::uninit(); 1024];
         let mut small = [MaybeUninit::<u8>::uninit(); 4];
         let mut first = true;

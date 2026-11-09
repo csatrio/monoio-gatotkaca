@@ -126,8 +126,9 @@ async fn flush(file: &mut File) -> io::Result<()> {
 }
 
 /// Stages a read of up to `big` bytes and hands out only `small`, leaving unread staged bytes.
-/// The file must be cold (the `RWF_NOWAIT` read must miss so the ring read stages).
+/// The `RWF_NOWAIT` fast path is turned off for it, so the ring read stages even on a hot file.
 async fn partial_read(file: &mut File, big: usize, small: usize) -> Vec<u8> {
+    file.set_read_nowait(false);
     let mut big = vec![MaybeUninit::<u8>::uninit(); big];
     poll_fn(|cx| {
         assert!(
