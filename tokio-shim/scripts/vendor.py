@@ -21,7 +21,7 @@ REPO = os.environ.get("TOKIO_REPO", "/home/csatrio/rust-dev/tokio")
 OWN = {
     "src/lib.rs", "src/net.rs", "src/fs.rs", "src/signal.rs", "src/process.rs", "src/gk.rs",
     "src/time.rs", "src/task/mod.rs", "src/task/coop.rs", "src/runtime/mod.rs",
-    "src/runtime/context.rs",
+    "src/runtime/context.rs", "src/io/async_fd.rs",
 }
 # Files derived from another upstream crate (tokio-test 0.4.6, MIT).
 TOKIO_TEST = "src/tokio_test/"

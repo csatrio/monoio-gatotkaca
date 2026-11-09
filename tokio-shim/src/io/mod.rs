@@ -228,6 +228,20 @@ cfg_net! {
 
 mod engine;
 
+// gk: `AsyncFd` is shim code over the engine's `monoio::io::AsyncFd` (src/io/async_fd.rs, not
+// tokio's); `AsyncFdTryNewError` is tokio's deprecated alias.
+cfg_net_unix! {
+    mod async_fd;
+
+    pub mod unix {
+        //! Asynchronous IO structures specific to Unix-like operating systems.
+        pub use super::async_fd::{AsyncFd, AsyncFdRegisterError, AsyncFdReadyGuard, AsyncFdReadyMutGuard, TryIoError};
+        #[doc(hidden)]
+        #[allow(deprecated)]
+        pub use super::async_fd::AsyncFdTryNewError;
+    }
+}
+
 // gk: `stdin`/`stdout`/`stderr` (`io-std`) need the blocking pool and arrive with the runtime shim (SH-RT).
 
 cfg_io_util! {

@@ -683,7 +683,7 @@ upstream = "tokio/src/util/wake_list.rs"
 status = "verbatim"
 
 # Shim-written files (derived from upstream where the name says so, but not copies):
-own = ["src/fs.rs", "src/gk.rs", "src/io/engine.rs", "src/lib.rs", "src/net.rs", "src/process.rs", "src/runtime/context.rs", "src/runtime/mod.rs", "src/signal.rs", "src/task/coop.rs", "src/task/mod.rs", "src/time.rs"]
+own = ["src/fs.rs", "src/gk.rs", "src/io/async_fd.rs", "src/io/engine.rs", "src/lib.rs", "src/net.rs", "src/process.rs", "src/runtime/context.rs", "src/runtime/mod.rs", "src/signal.rs", "src/task/coop.rs", "src/task/mod.rs", "src/time.rs"]
 
 # --- patch notes (hand-written; `scripts/vendor.py manifest` keeps everything from this line down) ---
 #
@@ -692,8 +692,9 @@ own = ["src/fs.rs", "src/gk.rs", "src/io/engine.rs", "src/lib.rs", "src/net.rs",
 # then run the tokio-shim-tests subset (SH-VALIDATE).
 #
 # Local edits (`status = "patched"`):
-#   src/io/mod.rs            only the traits, util, split/join, `ReadBuf`, `Interest`/`Ready`; no
-#                            PollEvented/AsyncFd/stdio/blocking/uring/bsd (the engine replaces the driver).
+#   src/io/mod.rs            only the traits, util, split/join, `ReadBuf`, `Interest`/`Ready`, and
+#                            `unix::AsyncFd` from the shim's own src/io/async_fd.rs (over the engine's
+#                            AsyncFd); no PollEvented/stdio/blocking/uring/bsd (the engine replaces the driver).
 #   src/io/interest.rs      `to_mio` removed (no mio).
 #   src/io/ready.rs         `from_mio` removed.
 #   src/future/block_on.rs   always parks the thread; tokio's panic when called inside a runtime comes
@@ -710,8 +711,9 @@ own = ["src/fs.rs", "src/gk.rs", "src/io/engine.rs", "src/lib.rs", "src/net.rs",
 # Not vendored (tokio internals the engine replaces): runtime/{scheduler,task,driver,time,io,signal,
 # metrics,blocking,context except rng}, task/* (JoinHandle, JoinSet, LocalSet: SH-RT, native engine task
 # header), time/* (SH-RT, over the engine timer wheel), net/* (SH-NET), fs/* (SH-FS), signal/*,
-# process/*, io/{poll_evented,async_fd,registration,stdin,stdout,stderr,stdio_common,blocking,bsd,uring},
+# process/*, io/{poll_evented,registration,stdin,stdout,stderr,stdio_common,blocking,bsd,uring},
 # util/{atomic_cell,idle_notified_set,sharded_list,wake,sync_wrapper,rc_cell,try_lock,bit,ptr_expose,
-# typeid,as_ref,blocking_check}, loom/mocked.rs is kept (cfg(loom)).
+# typeid,as_ref,blocking_check}, loom/mocked.rs is kept (cfg(loom)). io/async_fd.rs is shim code (in
+# `OWN` of scripts/vendor.py), not tokio's file: same public signatures, over monoio::io::AsyncFd.
 #
 # tokio-test 0.4.6 (MIT) subset in src/tokio_test: macros.rs and task.rs, `Stream` from `futures`.

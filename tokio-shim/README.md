@@ -36,6 +36,7 @@ tokio-macros = { git = "ssh://git@github.com/csatrio/monoio-gatotkaca-zc.git", t
 | `time` | stage 1: the engine's items under tokio's names; `Send`/paused clock/method parity with SH-RT | engine |
 | `task::coop` | placeholder (always has budget) until SH-RT; `unconstrained` returns `F`, not tokio's `Unconstrained<F>` (SH-RT) | shim |
 | `net` | empty, SH-NET | |
+| `io::unix::AsyncFd` (+ guards, `TryIoError`, `AsyncFdRegisterError`) | done: tokio's signatures over `monoio::io::AsyncFd` (`src/io/async_fd.rs`); nothing registered until the first wait (no panic outside a runtime at construction); `Interest::PRIORITY` is `ErrorKind::Unsupported` (io_uring poll CQEs carry the wakeup key and every data wakeup has `POLLPRI`, so priority cannot be told apart) | shim |
 | `runtime`, `task` (`spawn`, `JoinHandle`, `JoinSet`, `LocalSet`), `signal`, `io-std` | empty, SH-RT | |
 | `task_local!` (`task/task_local.rs`) | not vendored yet, SH-RT | |
 | `fs` | empty, SH-FS | |

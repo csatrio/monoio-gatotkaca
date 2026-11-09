@@ -92,6 +92,11 @@ name = "vendored_smoke"
 # Built only with these features; scripts/check/test.sh fails if it runs fewer than 8 tests.
 required-features = ["io-util", "sync", "macros"]
 
+[[test]]
+name = "async_fd"
+# `tokio::io::unix::AsyncFd` on a monoio runtime (no tokio runtime yet, SH-RT).
+required-features = ["net", "macros", "sync", "time"]
+
 [dev-dependencies]
 # `futures` is used by the vendored unit tests (`src/tokio_test`). The real `tokio-test` is not used:
 # it needs the full `time` module (SH-RT).
