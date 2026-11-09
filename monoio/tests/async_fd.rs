@@ -148,18 +148,30 @@ async fn clear_ready_matching_keeps_rest() {
 
 #[monoio::test(timer_enabled = true)]
 async fn two_readable_waiters_both_woken() {
+    // Two tasks (two wakers): a last-poller-wins slot would leave one of them asleep.
+    use std::{cell::Cell, rc::Rc};
     let (a, mut b) = pair();
-    let a = AsyncFd::new(a).unwrap();
-    let both = async { monoio::join!(a.readable(), a.readable()) };
-    let writer = async {
-        sleep(SHORT).await;
-        b.write_all(b"z").unwrap();
-    };
-    let ((r1, r2), ()) = timeout(LONG, async { monoio::join!(both, writer) })
-        .await
-        .expect("both waiters woken");
-    assert!(r1.unwrap().ready().is_readable());
-    assert!(r2.unwrap().ready().is_readable());
+    let a = Rc::new(AsyncFd::new(a).unwrap());
+    let woken = Rc::new(Cell::new(0u32));
+    for _ in 0..2 {
+        let (a, woken) = (a.clone(), woken.clone());
+        monoio::spawn(async move {
+            let g = a.readable().await.unwrap();
+            assert!(g.ready().is_readable());
+            woken.set(woken.get() + 1);
+        });
+    }
+    // Let both tasks register before the write.
+    sleep(SHORT).await;
+    assert_eq!(woken.get(), 0, "no data yet");
+    b.write_all(b"z").unwrap();
+    timeout(LONG, async {
+        while woken.get() < 2 {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("both waiters woken");
 }
 
 #[monoio::test(timer_enabled = true)]
