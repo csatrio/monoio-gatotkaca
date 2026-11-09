@@ -83,6 +83,28 @@ impl TcpOwnedReadHalf {
         // Safety: halves of one stream share a thread; the call only reads the fd handle.
         unsafe { &*self.0.get() }.try_recv(buf)
     }
+
+    /// See [`TcpStream::poll_read_ready`]. Shares the stream's readiness.
+    #[inline]
+    pub fn poll_read_ready(
+        &self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<crate::io::Ready>> {
+        // Safety: halves of one stream share a thread; the call only reads the fd handle.
+        unsafe { &*self.0.get() }.poll_read_ready(cx)
+    }
+
+    /// See [`TcpStream::clear_readiness`].
+    #[inline]
+    pub fn clear_readiness(&self, ready: crate::io::Ready) {
+        unsafe { &*self.0.get() }.clear_readiness(ready)
+    }
+
+    /// See [`TcpStream::try_recv_uninit`].
+    #[inline]
+    pub fn try_recv_uninit(&self, buf: &mut [std::mem::MaybeUninit<u8>]) -> io::Result<usize> {
+        unsafe { &*self.0.get() }.try_recv_uninit(buf)
+    }
 }
 
 impl AsReadFd for TcpOwnedReadHalf {
@@ -174,6 +196,22 @@ impl TcpOwnedWriteHalf {
     pub fn try_send(&self, buf: &[u8]) -> io::Result<usize> {
         // Safety: halves of one stream share a thread; the call only reads the fd handle.
         unsafe { &*self.0.get() }.try_send(buf)
+    }
+
+    /// See [`TcpStream::poll_write_ready`]. Shares the stream's readiness.
+    #[inline]
+    pub fn poll_write_ready(
+        &self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<crate::io::Ready>> {
+        // Safety: halves of one stream share a thread; the call only reads the fd handle.
+        unsafe { &*self.0.get() }.poll_write_ready(cx)
+    }
+
+    /// See [`TcpStream::clear_readiness`].
+    #[inline]
+    pub fn clear_readiness(&self, ready: crate::io::Ready) {
+        unsafe { &*self.0.get() }.clear_readiness(ready)
     }
 
     /// See [`TcpStream::try_send_vectored`].

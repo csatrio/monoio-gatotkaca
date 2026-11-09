@@ -176,6 +176,31 @@ impl UdpSocket {
         let op = Op::poll_write(&self.fd)?;
         op.wait().await
     }
+
+    /// See [`TcpStream::poll_read_ready`](crate::net::TcpStream::poll_read_ready): cached
+    /// readiness fed by a multishot poll, armed on demand.
+    #[inline]
+    pub fn poll_read_ready(
+        &self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<crate::io::Ready>> {
+        self.fd.poll_read_ready(cx)
+    }
+
+    /// See [`TcpStream::poll_write_ready`](crate::net::TcpStream::poll_write_ready).
+    #[inline]
+    pub fn poll_write_ready(
+        &self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<crate::io::Ready>> {
+        self.fd.poll_write_ready(cx)
+    }
+
+    /// See [`TcpStream::clear_readiness`](crate::net::TcpStream::clear_readiness).
+    #[inline]
+    pub fn clear_readiness(&self, ready: crate::io::Ready) {
+        self.fd.clear_readiness(ready)
+    }
 }
 
 impl AsRawFd for UdpSocket {

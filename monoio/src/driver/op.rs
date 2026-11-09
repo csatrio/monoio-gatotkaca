@@ -21,7 +21,7 @@ mod fsync;
 pub(crate) mod link_timeout;
 pub(crate) mod multishot;
 mod open;
-mod poll;
+pub(crate) mod poll;
 pub(crate) mod recv;
 pub(crate) mod recv_multi;
 pub(crate) mod send;

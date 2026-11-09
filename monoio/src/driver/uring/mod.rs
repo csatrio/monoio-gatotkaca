@@ -1841,6 +1841,14 @@ impl UringInner {
         }
     }
 
+    /// Coalesce the queued CQEs of the multishot op at `index`, see `Ref::set_coalesce`.
+    pub(crate) fn set_coalesce(this: &Rc<UnsafeCell<UringInner>>, index: usize) {
+        let inner = unsafe { &mut *this.get() };
+        if let Some(slot) = inner.ops.slab.get(index) {
+            slot.set_coalesce();
+        }
+    }
+
     /// The handle of the multishot op at `index` is dropped. Discards its queued CQEs; if it is
     /// still running, keeps `data` until the final CQE and asks the kernel to cancel it.
     ///

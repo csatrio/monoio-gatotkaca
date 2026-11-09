@@ -267,6 +267,69 @@ impl TcpStream {
         op.wait().await
     }
 
+    /// Poll the read readiness of the socket: the readiness mode under borrowed-buffer IO.
+    ///
+    /// `Ready(Ok(r))` with `r` holding some of [`READABLE`], [`READ_CLOSED`], [`ERROR`]: make
+    /// the syscall now ([`try_recv_uninit`](Self::try_recv_uninit),
+    /// [`try_recv`](Self::try_recv)); on `WouldBlock` call
+    /// [`clear_readiness(r)`](Self::clear_readiness) and poll again. `Pending`: the task is
+    /// woken by the next event. Readiness is a hint and can be spurious, as in tokio.
+    ///
+    /// How it works: the readiness is cached per socket (shared by the split halves). It starts
+    /// as readable and writable, so the first syscall is tried at once. Once a direction's bits
+    /// are cleared, polling it arms one multishot `IORING_OP_POLL_ADD` (Linux 5.13+;
+    /// single-shot and re-armed on older kernels) that stays armed for the life of the socket:
+    /// no SQE per wait, and dropping the poller at any point is sound (no op ever holds the
+    /// caller's buffer). One waker per direction: a reader and a writer can wait at once; two
+    /// tasks polling the same direction are last-poller-wins. Do not mix with ring receives
+    /// (`read`, `recv_op`, ...) on the same socket: `try_recv` returns `WouldBlock` while one is
+    /// in flight.
+    ///
+    /// Must be polled on the runtime thread that owns the socket.
+    ///
+    /// [`READABLE`]: crate::io::Ready::READABLE
+    /// [`READ_CLOSED`]: crate::io::Ready::READ_CLOSED
+    /// [`ERROR`]: crate::io::Ready::ERROR
+    #[inline]
+    pub fn poll_read_ready(
+        &self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<crate::io::Ready>> {
+        self.fd.poll_read_ready(cx)
+    }
+
+    /// The write twin of [`poll_read_ready`](Self::poll_read_ready): `Ready` with some of
+    /// [`WRITABLE`], [`WRITE_CLOSED`], [`ERROR`]; then [`try_send`](Self::try_send) /
+    /// [`try_send_vectored`](Self::try_send_vectored), and on `WouldBlock`
+    /// [`clear_readiness`](Self::clear_readiness).
+    ///
+    /// [`WRITABLE`]: crate::io::Ready::WRITABLE
+    /// [`WRITE_CLOSED`]: crate::io::Ready::WRITE_CLOSED
+    /// [`ERROR`]: crate::io::Ready::ERROR
+    #[inline]
+    pub fn poll_write_ready(
+        &self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<crate::io::Ready>> {
+        self.fd.poll_write_ready(cx)
+    }
+
+    /// Clear readiness returned by [`poll_read_ready`](Self::poll_read_ready) /
+    /// [`poll_write_ready`](Self::poll_write_ready) after the syscall said `WouldBlock`. The
+    /// closed bits (`READ_CLOSED`, `WRITE_CLOSED`) are sticky and stay set.
+    #[inline]
+    pub fn clear_readiness(&self, ready: crate::io::Ready) {
+        self.fd.clear_readiness(ready)
+    }
+
+    /// [`try_recv`](Self::try_recv) into memory that may be uninitialized, e.g. the unfilled
+    /// part of a tokio-style `ReadBuf`: the kernel writes straight into the caller's buffer.
+    /// `Ok(n)`: the first `n` bytes of `buf` are initialized. Same `WouldBlock` cases.
+    #[inline]
+    pub fn try_recv_uninit(&self, buf: &mut [std::mem::MaybeUninit<u8>]) -> io::Result<usize> {
+        self.fd.try_recv_uninit(buf)
+    }
+
     /// Attempts a zero-copy write using `IORING_OP_SEND_ZC` (Linux 6.0+).
     ///
     /// When supported by the kernel, NIC and socket configuration, the kernel

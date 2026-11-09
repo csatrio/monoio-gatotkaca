@@ -202,6 +202,10 @@ struct MultiState {
     pretake: Option<PreTake>,
     /// The final CQE (without `F_MORE`) is in `queue` or was taken.
     finished: bool,
+    /// Merge a successful CQE with `F_MORE` into a queued one by OR-ing the results (poll
+    /// masks), so the queue holds at most one such CQE plus the final one. For readiness
+    /// polls, whose consumer only wants the union of the events since it last looked.
+    coalesce: bool,
     /// Set once the handle is dropped: owns the op data and discards every further CQE.
     ignored: Option<Box<dyn Discard>>,
 }
@@ -413,7 +417,14 @@ impl Ref<'_, MaybeFdLifecycle> {
             if let Some(pre) = &state.pretake {
                 state.taken.push_back(pre.take(cqe));
             }
-            state.queue.push_back(cqe);
+            match state.queue.back_mut() {
+                Some(back)
+                    if state.coalesce && more && res >= 0 && back.more() && back.res() >= 0 =>
+                {
+                    *back = Cqe::new(back.res() | res, back.flags() | flags);
+                }
+                _ => state.queue.push_back(cqe),
+            }
             state.finished |= !more;
             if let Some(waker) = state.waker.take() {
                 waker.wake();
@@ -827,6 +838,15 @@ impl Ref<'_, MaybeFdLifecycle> {
         if let Lifecycle::Multi(_, state) = &mut self.lifecycle {
             debug_assert!(state.queue.is_empty());
             state.pretake = Some(pre);
+        }
+    }
+
+    /// Merge the successful `F_MORE` CQEs of this multishot op while they are queued (see
+    /// `MultiState::coalesce`). Not with a `PreTake`.
+    pub(crate) fn set_coalesce(mut self) {
+        if let Lifecycle::Multi(_, state) = &mut self.lifecycle {
+            debug_assert!(state.pretake.is_none());
+            state.coalesce = true;
         }
     }
 
@@ -1430,6 +1450,51 @@ mod tests {
         assert_eq!(std::rc::Rc::strong_count(&count), 2);
         drop(done);
         assert_eq!(std::rc::Rc::strong_count(&count), 1);
+    }
+
+    /// Coalescing (readiness polls): successful `F_MORE` CQEs merge into one queued CQE whose
+    /// result is the OR of their masks; an error or the final CQE is queued on its own.
+    #[test]
+    fn multishot_coalesce() {
+        let mut slab = Slab::new();
+        let key = slab.insert(MaybeFdLifecycle::new(false, OpKind::Multishot));
+        slab.get(key).unwrap().set_coalesce();
+        let (waker, woken) = flag_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(slab.get(key).unwrap().poll_multi(&mut cx).is_pending());
+
+        let done = unsafe { slab.get(key).unwrap().complete(0x1, IORING_CQE_F_MORE) };
+        assert_eq!(done.queued, Some(1));
+        assert!(woken.swap(false, Ordering::SeqCst));
+        let done = unsafe { slab.get(key).unwrap().complete(0x4, IORING_CQE_F_MORE) };
+        assert_eq!(done.queued, Some(1), "merged into the queued CQE");
+        let done = unsafe { slab.get(key).unwrap().complete(0x1, IORING_CQE_F_MORE) };
+        assert_eq!(done.queued, Some(1));
+        // The final CQE is never merged.
+        let done = unsafe { slab.get(key).unwrap().complete(0x2, 0) };
+        assert_eq!(done.queued, Some(2));
+
+        let mut next = || match slab.get(key).unwrap().poll_multi(&mut cx) {
+            Poll::Ready(Some(cqe)) => (cqe.res(), cqe.more()),
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(next(), (0x5, true));
+        assert_eq!(next(), (0x2, false));
+        assert!(slab.get(key).is_none());
+
+        // Taken CQEs are not merged into: after a poll the next one is queued fresh, and an
+        // error result is kept apart.
+        let key = slab.insert(MaybeFdLifecycle::new(false, OpKind::Multishot));
+        slab.get(key).unwrap().set_coalesce();
+        unsafe { slab.get(key).unwrap().complete(0x1, IORING_CQE_F_MORE) };
+        let done = unsafe {
+            slab.get(key)
+                .unwrap()
+                .complete(-libc::EINVAL, IORING_CQE_F_MORE)
+        };
+        assert_eq!(done.queued, Some(2));
+        let done = unsafe { slab.get(key).unwrap().complete(0x1, IORING_CQE_F_MORE) };
+        assert_eq!(done.queued, Some(3));
     }
 
     /// A finished multishot op: `finish_multi` discards what was not taken and frees the slot.

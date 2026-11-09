@@ -90,6 +90,15 @@ impl<T: OpAble + 'static> MultishotOp<T> {
         }
     }
 
+    /// Let the driver merge successful CQEs with `F_MORE` while they wait in the queue, by
+    /// OR-ing their results (poll masks). Call it right after the submit; not with
+    /// [`set_pretake`](Self::set_pretake).
+    pub(crate) fn set_coalesce(&self) {
+        if self.index != usize::MAX {
+            UringInner::set_coalesce(&self.driver.0, self.index);
+        }
+    }
+
     /// The final CQE was returned by `poll_next`.
     #[inline]
     pub(crate) fn is_finished(&self) -> bool {

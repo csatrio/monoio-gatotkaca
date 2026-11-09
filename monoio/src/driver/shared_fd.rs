@@ -1,12 +1,18 @@
 use std::{
     cell::{Cell, OnceCell, UnsafeCell},
     io,
+    mem::MaybeUninit,
     ops::Deref,
     os::unix::io::{AsRawFd, FromRawFd, RawFd},
     rc::Rc,
+    task::{Context, Poll},
 };
 
-use super::fixed_files::{FileTable, FixedSlot};
+use super::{
+    fixed_files::{FileTable, FixedSlot},
+    readiness::{Direction, ScheduledIo},
+};
+use crate::io::Ready;
 
 /// How an SQE names a file: by fd, or by slot of the ring's fixed file table
 /// (`IOSQE_FIXED_FILE`, see `driver/fixed_files.rs`).
@@ -68,6 +74,10 @@ struct Inner {
 
     // Waker to notify when the close operation completes.
     state: UnsafeCell<State>,
+
+    // Cached readiness and the multishot polls behind `poll_read_ready` / `poll_write_ready`.
+    // Shut down (polls cancelled) before the fd is closed or handed out.
+    io: ScheduledIo,
 }
 
 impl std::fmt::Debug for Inner {
@@ -130,6 +140,7 @@ impl SharedFd {
                 eager_send: Cell::new(false),
                 fixed,
                 state: UnsafeCell::new(State::Init),
+                io: ScheduledIo::new(),
             }),
         }
     }
@@ -250,11 +261,21 @@ impl SharedFd {
     /// would race for the same bytes) or when the socket has no fd.
     #[inline]
     pub(crate) fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        // SAFETY: an initialized slice is a valid `MaybeUninit` slice, and `recv` only writes
+        // initialized bytes into it.
+        self.try_recv_uninit(unsafe { &mut *(buf as *mut [u8] as *mut [MaybeUninit<u8>]) })
+    }
+
+    /// [`try_recv`](Self::try_recv) into memory that may be uninitialized (a `ReadBuf`'s
+    /// unfilled part). `Ok(n)`: the first `n` bytes of `buf` are initialized now.
+    #[inline]
+    pub(crate) fn try_recv_uninit(&self, buf: &mut [MaybeUninit<u8>]) -> io::Result<usize> {
         if !self.can_recv_now() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         loop {
-            // SAFETY: `buf` is valid for writes of `buf.len()` bytes.
+            // SAFETY: `buf` is valid for writes of `buf.len()` bytes; the kernel never reads
+            // it, so uninitialized memory is fine.
             let n = unsafe {
                 libc::recv(
                     self.inner.fd,
@@ -271,6 +292,27 @@ impl SharedFd {
                 return Err(e);
             }
         }
+    }
+
+    /// Readiness of the read direction (`READABLE`, `READ_CLOSED`, `ERROR`); see
+    /// `driver/readiness.rs`. Must be polled on the thread whose runtime owns the file.
+    #[inline]
+    pub(crate) fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<Ready>> {
+        self.inner.io.poll_ready(self.fd_ref(), Direction::Read, cx)
+    }
+
+    /// Readiness of the write direction (`WRITABLE`, `WRITE_CLOSED`, `ERROR`).
+    #[inline]
+    pub(crate) fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<Ready>> {
+        self.inner
+            .io
+            .poll_ready(self.fd_ref(), Direction::Write, cx)
+    }
+
+    /// Clear readiness bits after a `WouldBlock` (closed bits are sticky).
+    #[inline]
+    pub(crate) fn clear_readiness(&self, ready: Ready) {
+        self.inner.io.clear(ready);
     }
 
     /// The `set_eager_send` switch of the stream.
@@ -314,6 +356,8 @@ impl SharedFd {
         let fd = self.inner.fd;
         match Rc::try_unwrap(self.inner) {
             Ok(mut inner) => {
+                // Cancel the readiness polls; afterwards the state owns nothing.
+                inner.io.shutdown();
                 if let Some(fixed) = inner.fixed.take() {
                     // No op uses the slot any more (we hold the only reference).
                     fixed.table.clear_and_release(fixed.slot);
@@ -445,6 +489,10 @@ impl Inner {
     /// Only called once no op uses the file any more (sole owner, or drop).
     fn start_close(&mut self) -> Option<super::op::Op<super::op::close::Close>> {
         use super::op::{close::Close, Op};
+
+        // The readiness polls first: their cancels go out ahead of the close, so the kernel
+        // drops its file references and the close really releases the socket.
+        self.io.shutdown();
 
         // A fixed slot: `Close` on the slot, pushed to the ring the slot belongs to. The slot is
         // freed when that close completes (the op data's drop).
