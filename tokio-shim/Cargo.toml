@@ -271,3 +271,39 @@ required-features = ["rt-multi-thread", "macros", "time", "test-util"]
 [[test]]
 name = "io_std_shim"
 required-features = ["rt-multi-thread", "macros", "io-std", "io-util"]
+
+[[test]]
+name = "task_abort"
+required-features = ["rt-multi-thread", "macros", "sync", "time"]
+
+[[test]]
+name = "task_join_set"
+required-features = ["rt-multi-thread", "macros", "sync", "time"]
+
+[[test]]
+name = "task_id"
+required-features = ["rt-multi-thread", "macros", "sync"]
+
+[[test]]
+name = "task_local"
+required-features = ["rt-multi-thread", "macros", "sync", "time"]
+
+[[test]]
+name = "task_yield_now"
+required-features = ["rt-multi-thread", "macros"]
+
+[[test]]
+name = "rt_handle"
+required-features = ["rt", "sync"]
+
+[[test]]
+name = "task_local_set"
+required-features = ["rt-multi-thread", "macros", "sync", "time"]
+
+[[test]]
+name = "task_blocking"
+required-features = ["rt-multi-thread", "macros", "sync", "time"]
+
+[[test]]
+name = "task_shim"
+required-features = ["rt-multi-thread", "macros", "sync", "time"]

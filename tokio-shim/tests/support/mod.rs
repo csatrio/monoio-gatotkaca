@@ -7,6 +7,8 @@
 //! replaces `tokio::spawn`, `monoio::task::yield_now` replaces `tokio::task::yield_now`.
 #![allow(dead_code, unused_macros)]
 
+pub mod panic;
+
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};

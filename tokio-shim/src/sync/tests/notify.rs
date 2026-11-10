@@ -104,7 +104,8 @@ fn notify_simple() {
 }
 
 #[test]
-#[cfg(not(target_family = "wasm"))]
+// gk: needs the `rt` feature (Builder, spawn).
+#[cfg(all(not(target_family = "wasm"), feature = "rt"))]
 fn watch_test() {
     let rt = crate::runtime::Builder::new_current_thread()
         .build()

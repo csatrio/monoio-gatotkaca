@@ -22,9 +22,28 @@ cfg_rt! {
     pub use monoio::task::compat::spawn;
 
     pub use monoio::task::compat::{
-        block_in_place, id, spawn_blocking, spawn_local, try_id, yield_now, AbortHandle, Id,
+        block_in_place, id, spawn_blocking, try_id, yield_now, AbortHandle, Id,
         JoinError, JoinHandle,
     };
+
+    /// Spawns a `!Send` future on the current thread (tokio's `task::spawn_local`).
+    ///
+    /// gk: the engine's local spawn, which works on any thread that drives a runtime (a `block_on`
+    /// thread, a worker), not only inside a [`LocalSet`]; the task never leaves the thread.
+    ///
+    /// # Panics
+    /// Outside a runtime.
+    #[track_caller]
+    pub fn spawn_local<F>(future: F) -> JoinHandle<F::Output>
+    where
+        F: std::future::Future + 'static,
+        F::Output: 'static,
+    {
+        if !monoio::multi_thread::compat::is_driving_runtime() {
+            panic!("`spawn_local` called from outside of a `task::LocalSet` or `runtime::LocalRuntime`");
+        }
+        monoio::task::compat::spawn_local(future)
+    }
 
     #[doc(inline)]
     pub use coop::{consume_budget, unconstrained, Unconstrained};
