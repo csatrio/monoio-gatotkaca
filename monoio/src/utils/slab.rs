@@ -770,9 +770,11 @@ mod tests {
 
     #[test]
     fn insert_remove_big() {
+        // Shorter under miri (an interpreter); still several pages.
+        let n = if cfg!(miri) { 20_000 } else { 1_000_000 };
         let mut slab = Slab::default();
-        let keys = (0..1_000_000).map(|i| slab.insert(i)).collect::<Vec<_>>();
-        keys.iter().zip(0..1_000_000).for_each(|(key, val)| {
+        let keys = (0..n).map(|i| slab.insert(i)).collect::<Vec<_>>();
+        keys.iter().zip(0..n).for_each(|(key, val)| {
             assert_eq!(slab.remove(*key).unwrap(), val);
         });
         keys.iter().for_each(|key| {

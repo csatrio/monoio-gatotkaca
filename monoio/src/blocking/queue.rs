@@ -534,7 +534,8 @@ mod tests {
 
     #[test]
     fn concurrent_stealers_take_each_job_once() {
-        const JOBS: usize = 200_000;
+        // Shorter under miri (an interpreter): the interleavings, not the volume, matter there.
+        const JOBS: usize = if cfg!(miri) { 2_000 } else { 200_000 };
         const STEALERS: usize = 4;
         let q = Arc::new(RingQueue::<usize>::new(1, 64));
         let seen: Arc<Vec<AtomicUsize>> =
