@@ -281,6 +281,15 @@ mod tests {
     fn resolution_runs_off_thread() {
         let handle = super::resolve::spawn_blocking(|| 7);
         assert_eq!(futures::executor::block_on(handle).unwrap(), 7);
+
+        // A host name goes through the thread (`localhost` is in /etc/hosts, no network).
+        let addrs: Vec<_> = futures::executor::block_on(crate::net::lookup_host("localhost:4242"))
+            .unwrap()
+            .collect();
+        assert!(!addrs.is_empty());
+        assert!(addrs
+            .iter()
+            .all(|a| a.port() == 4242 && a.ip().is_loopback()));
     }
 
     #[test]
