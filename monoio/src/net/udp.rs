@@ -267,11 +267,14 @@ pub struct UdpCmsg {
     /// more with `EINVAL`. `None` sends one datagram.
     pub segment_size: Option<u16>,
     /// The source address (`IP_PKTINFO` `ipi_spec_dst` for IPv4, `IPV6_PKTINFO` for IPv6),
-    /// for sockets bound to a wildcard address. `None` lets the kernel pick it.
+    /// for sockets bound to a wildcard address. `None` lets the kernel pick it. No interface
+    /// index is sent (so no IPv6 link-local source), and the kernel ignores an IPv4 source on
+    /// a send to a (non-mapped) IPv6 destination.
     pub src_ip: Option<IpAddr>,
     /// The ECN codepoint (the low two bits are used) as `IP_TOS` when the destination is IPv4
     /// or IPv4-mapped IPv6, else `IPV6_TCLASS`. 0 sends no cmsg, so the socket's own TOS or
-    /// traffic class applies.
+    /// traffic class applies. A non-zero value replaces the whole TOS / traffic class byte of
+    /// these datagrams (DSCP 0, and on IPv4 the priority derived from it), as quinn-udp does.
     pub ecn: u8,
 }
 
@@ -307,6 +310,10 @@ impl UdpSocket {
                 (None, Some(ip)) => is_v4_path(ip),
                 (None, None) => match self.peer_addr() {
                     Ok(peer) => is_v4_path(peer.ip()),
+                    // Not connected: the error the send itself gives without `ecn`.
+                    Err(e) if e.raw_os_error() == Some(libc::ENOTCONN) => {
+                        return (Err(io::Error::from_raw_os_error(libc::EDESTADDRREQ)), bufs)
+                    }
                     Err(e) => return (Err(e), bufs),
                 },
             };
