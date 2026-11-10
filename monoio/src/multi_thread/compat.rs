@@ -1250,6 +1250,14 @@ where
     }
 }
 
+/// Whether this thread is driving a runtime right now: a worker, or inside any `block_on` (compat
+/// or native). tokio's blocking calls (`blocking_recv`, `blocking_lock`, …) and `block_on` panic
+/// then, because blocking would stall the tasks of that ring. `spawn_blocking` threads and threads
+/// that only [`Handle::enter`]ed a runtime are not driving one.
+pub fn is_driving_runtime() -> bool {
+    CURRENT.is_set()
+}
+
 // ===== runtime =====
 
 /// tokio's `runtime::Runtime`: `Send + Sync`. Dropping it shuts it down (see the
