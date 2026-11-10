@@ -479,7 +479,9 @@ async fn drop_completed_before_result_was_taken() {
 
 /// An op future may leave `block_on` and outlive its runtime: the op keeps the driver alive, so
 /// polling and dropping it stay safe when no runtime is current. (This is what a cheaper driver
-/// handle in `Op` would have to keep, see round 3, E4.)
+/// handle in `Op` would have to keep, see round 3, E4.) Dropping the runtime drains its ring
+/// (E19): an op still in flight then is cancelled, so the future resolves with `ECANCELED` and
+/// gives its buffer back.
 #[test]
 fn op_future_outlives_block_on_and_runtime() {
     fn noop_waker() -> std::task::Waker {
@@ -517,13 +519,20 @@ fn op_future_outlives_block_on_and_runtime() {
     assert!(polled.poll_result(&mut cx).is_pending());
     drop(unpolled);
 
-    // After the runtime was dropped.
+    // After the runtime was dropped: its drain cancelled the receive.
     drop(rt);
-    assert!(polled.poll_result(&mut cx).is_pending());
-    assert!(!polled.is_terminated());
+    match polled.poll_result(&mut cx) {
+        Poll::Ready((res, buf)) => {
+            assert_eq!(res.unwrap_err().raw_os_error(), Some(libc::ECANCELED));
+            assert_eq!(buf.capacity(), 16);
+        }
+        Poll::Pending => panic!("an op in flight at runtime drop is cancelled by the drain"),
+    }
+    assert!(polled.is_terminated());
     drop(polled);
-    // Its CQE was never reaped (the runtime did not run again), so it is pending or done;
-    // both must be fine to poll and to drop.
+    // Completed before the drop (its CQE may or may not have been reaped by the runtime, the
+    // drain reaps it at the latest): done, or still pending if never reaped; both must be fine
+    // to poll and to drop.
     if let Poll::Ready((res, buf)) = completed.poll_result(&mut cx) {
         assert_eq!(res.unwrap(), 4);
         assert_eq!(&buf, b"done");
