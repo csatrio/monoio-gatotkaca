@@ -467,10 +467,14 @@ impl SharedFd {
     /// direct-only file has no fd: `Err`. Never panics: the public `try_into_raw_fd`
     /// methods are this, and `into_raw_fd` panics on its `Err`.
     ///
-    /// The fd handed out is never closed or named by the engine again: `released` stops the
-    /// close of `Inner`'s drop, no op data holds a handle (it would keep the count above 1),
-    /// and what the readiness polls keep names the file by fd/slot only and is cancelled by
-    /// `user_data`, never closed.
+    /// The fd handed out is never closed by the engine: `released` stops the close of
+    /// `Inner`'s drop, no op data holds a handle (it would keep the count above 1), and what the
+    /// readiness polls keep names the file by fd/slot only and is cancelled by `user_data`,
+    /// never closed. A poll's POLL_ADD that is still queued (on this ring until its next park,
+    /// or on another thread's ring until its next round) names the fd number until its
+    /// `AsyncCancel`, right behind it, ends it: if the caller closes the fd meanwhile and the
+    /// number is reused, that poll briefly watches the new file (a poll has no side effect; its
+    /// CQEs are discarded).
     ///
     /// With `sync` the check and the take are one atomic step, `Arc::try_unwrap`: a
     /// compare-exchange of the count from 1 to 0, then an acquire fence, so every other
@@ -496,9 +500,11 @@ impl SharedFd {
                     // back to the free list only on the close's CQE. The kernel takes the SQEs in
                     // order, so every SQE that names the slot has its file before the slot is
                     // emptied or reused. The close only drops the table's reference: the fd
-                    // handed out stays open. (If the close cannot be pushed, the SQ stayed full
-                    // after being submitted, so the POLL_ADD already went in; the slot is then
-                    // cleared synchronously, `Close::fixed`.)
+                    // handed out stays open. (If the close cannot be pushed, `Close::fixed`
+                    // clears the slot synchronously. That happens when the SQ stayed full after
+                    // being submitted, so the POLL_ADD normally went in already; only if the
+                    // submit itself failed can it still be queued, and then it finds the slot
+                    // empty (`EBADF`) or reused until its `AsyncCancel`, right behind it, ends it.)
                     drop(close_fixed(fixed));
                 }
                 inner.released = true;
