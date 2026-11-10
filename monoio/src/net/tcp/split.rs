@@ -103,8 +103,12 @@ impl TcpOwnedReadHalf {
     /// See [`TcpStream::ready`]. Shares the stream's readiness; every waiter is woken.
     #[inline]
     pub async fn ready(&self, interest: crate::io::Interest) -> io::Result<crate::io::Ready> {
-        // SAFETY: as for the other half methods: the halves only ever take shared references
-        // to the stream, and the call only reads the fd handle.
+        // SAFETY: the `Rc` keeps the stream alive while this half exists, and `Rc` makes both
+        // halves `!Send`, so they live on one thread. This `&Stream` is held across the await
+        // and may overlap a `&mut Stream` that the other half forms in its `AsyncReadRent` /
+        // `AsyncWriteRent` impls (io/util/split.rs). Neither side writes a field through its
+        // reference (the IO paths only read `fd`), so nothing observes a mutation, but the
+        // overlap is still a Stacked Borrows violation inherited from upstream (issue #114).
         unsafe { &*self.0.get() }.ready(interest).await
     }
 
@@ -136,8 +140,9 @@ impl TcpOwnedReadHalf {
 impl AsReadFd for TcpOwnedReadHalf {
     #[inline]
     fn as_reader_fd(&mut self) -> &SharedFdWrapper {
-        let raw_stream = unsafe { &mut *self.0.get() };
-        raw_stream.as_reader_fd()
+        // SAFETY: the `Rc` keeps the stream alive as long as `self`; this only reads `fd`
+        // through a shared reference, so it forms no `&mut Stream`.
+        SharedFdWrapper::new(&unsafe { &*self.0.get() }.fd)
     }
 }
 
@@ -243,8 +248,12 @@ impl TcpOwnedWriteHalf {
     /// See [`TcpStream::ready`]. Shares the stream's readiness; every waiter is woken.
     #[inline]
     pub async fn ready(&self, interest: crate::io::Interest) -> io::Result<crate::io::Ready> {
-        // SAFETY: as for the other half methods: the halves only ever take shared references
-        // to the stream, and the call only reads the fd handle.
+        // SAFETY: the `Rc` keeps the stream alive while this half exists, and `Rc` makes both
+        // halves `!Send`, so they live on one thread. This `&Stream` is held across the await
+        // and may overlap a `&mut Stream` that the other half forms in its `AsyncReadRent` /
+        // `AsyncWriteRent` impls (io/util/split.rs). Neither side writes a field through its
+        // reference (the IO paths only read `fd`), so nothing observes a mutation, but the
+        // overlap is still a Stacked Borrows violation inherited from upstream (issue #114).
         unsafe { &*self.0.get() }.ready(interest).await
     }
 
@@ -301,7 +310,8 @@ impl TcpOwnedWriteHalf {
 impl AsWriteFd for TcpOwnedWriteHalf {
     #[inline]
     fn as_writer_fd(&mut self) -> &SharedFdWrapper {
-        let raw_stream = unsafe { &mut *self.0.get() };
-        raw_stream.as_writer_fd()
+        // SAFETY: the `Rc` keeps the stream alive as long as `self`; this only reads `fd`
+        // through a shared reference, so it forms no `&mut Stream`.
+        SharedFdWrapper::new(&unsafe { &*self.0.get() }.fd)
     }
 }
