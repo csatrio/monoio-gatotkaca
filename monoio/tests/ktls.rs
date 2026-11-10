@@ -76,6 +76,12 @@ fn client_config(suite: SupportedCipherSuite) -> Arc<ClientConfig> {
     Arc::new(cfg)
 }
 
+fn fragmented_client_config(suite: SupportedCipherSuite) -> Arc<ClientConfig> {
+    let mut cfg = Arc::unwrap_or_clone(client_config(suite));
+    cfg.max_fragment_size = Some(64);
+    Arc::new(cfg)
+}
+
 // ---- the rustls peer ----
 
 struct Client {
@@ -1733,4 +1739,30 @@ fn openssl_s_client_keyupdate_interop() {
         cs::TLS13_CHACHA20_POLY1305_SHA256,
         "TLS_CHACHA20_POLY1305_SHA256",
     );
+}
+
+// ---- review #38 comment 45: a ClientHello spanning many records still yields the SNI ----
+
+fn sni_fragmented(suite: SupportedCipherSuite) {
+    let ccfg = fragmented_client_config(suite);
+    run(async move {
+        let (tcp, client) = accept_with(move |addr| {
+            let mut c = Client::connect(addr, ccfg);
+            c.handshake().unwrap();
+        })
+        .await;
+        let s = tcp.into_ktls(Arc::new(server_config(suite))).await.unwrap();
+        assert_eq!(s.handshake_info().server_name.as_deref(), Some(DOMAIN));
+        join(client).await;
+    });
+}
+
+#[test]
+fn sni_survives_fragmented_client_hello_tls12() {
+    sni_fragmented(cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256);
+}
+
+#[test]
+fn sni_survives_fragmented_client_hello_tls13() {
+    sni_fragmented(cs::TLS13_AES_128_GCM_SHA256);
 }

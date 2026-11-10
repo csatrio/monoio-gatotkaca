@@ -255,6 +255,9 @@ struct Handshake {
     io: TcpStream,
     conn: UnbufferedServerConnection,
     incoming: Vec<u8>,
+    /// Raw copy of the input while the SNI is pending: rustls rewrites `incoming` in place when
+    /// it coalesces a fragmented ClientHello. Handshake only; dropped once the SNI is decided.
+    hello: Vec<u8>,
     outgoing: Vec<u8>,
     out_len: usize,
     prefix: Vec<u8>,
@@ -310,6 +313,7 @@ impl Handshake {
             io,
             conn,
             incoming: Vec::with_capacity(INCOMING_CAP),
+            hello: Vec::new(),
             outgoing: vec![0; OUTGOING_CAP],
             out_len: 0,
             prefix: Vec::new(),
@@ -334,8 +338,9 @@ impl Handshake {
     async fn drive(&mut self) -> io::Result<()> {
         loop {
             if let Sni::Pending = self.sni {
-                if let Some(name) = parse_client_hello_sni(&self.incoming) {
+                if let Some(name) = parse_client_hello_sni(&self.hello) {
                     self.sni = Sni::Done(name);
+                    self.hello = Vec::new();
                 }
             }
             let UnbufferedStatus { mut discard, state } =
@@ -417,6 +422,7 @@ impl Handshake {
                     // rustls consumed input before the whole ClientHello was here to parse: the
                     // raw hello is gone, so no SNI rather than a guess.
                     self.sni = Sni::Done(None);
+                    self.hello = Vec::new();
                 }
                 self.incoming.drain(..discard);
             }
@@ -469,6 +475,14 @@ impl Handshake {
                     // `n` bytes of the spare capacity, and `n <= want <= spare capacity`.
                     unsafe { self.incoming.set_len(len + n) };
                     self.framer.feed(&self.incoming[len..]);
+                    if let Sni::Pending = self.sni {
+                        if self.hello.len() + n > INCOMING_MAX {
+                            self.sni = Sni::Done(None);
+                            self.hello = Vec::new();
+                        } else {
+                            self.hello.extend_from_slice(&self.incoming[len..len + n]);
+                        }
+                    }
                     return Ok(());
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.io.readable().await?,
