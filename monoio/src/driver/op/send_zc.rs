@@ -99,7 +99,9 @@ impl<T: IoBuf> OpAble for SendZcBuf<T> {
 /// `send_msg_zc`), or a UDP send with an optional address and cmsgs (`send_msg_zc_udp`).
 pub(crate) struct SendMsgZc<T> {
     /// Holds a strong ref to the FD, preventing the file from being closed while the operation
-    /// is in-flight. Counts as a send in flight on the socket (until the notification CQE).
+    /// is in-flight. Counts as a send in flight on the socket (until the notification CQE);
+    /// on a UDP socket nothing reads that counter (no `try_send`), it only costs two atomic
+    /// updates per send.
     fd: TxFd,
     /// The in-flight buffers; `msg` points at their iovecs.
     pub(crate) buf_vec: T,
@@ -187,20 +189,19 @@ fn encode_udp_ctrl(msg: &mut PooledMsgHdr, ctrl: &UdpCtrl) {
             off + space <= CTRL_LEN,
             "cmsgs longer than the control area"
         );
-        let hdr = libc::cmsghdr {
-            cmsg_len: cmsg_len(data.len()) as _,
-            cmsg_level: level,
-            cmsg_type: ty,
-        };
         // SAFETY: `base` points at the node's `CTRL_LEN`-byte control area, which `msg` owns
         // and nothing else references; `off + space <= CTRL_LEN` (asserted) keeps the header
         // and the data inside it. `off` is a multiple of `CMSG_ALIGN` and the area is made of
         // `u64`s, so the header is aligned. The padding after the data is zeroed so no stale
-        // bytes of an earlier op reach the kernel.
+        // bytes of an earlier op reach the kernel. The header fields are set one by one on the
+        // zeroed header (musl's `cmsghdr` has a private padding field, so no struct literal).
         unsafe {
             let at = base.add(off);
             std::ptr::write_bytes(at, 0, space);
-            at.cast::<libc::cmsghdr>().write(hdr);
+            let h = at.cast::<libc::cmsghdr>();
+            (*h).cmsg_len = cmsg_len(data.len()) as _;
+            (*h).cmsg_level = level;
+            (*h).cmsg_type = ty;
             std::ptr::copy_nonoverlapping(data.as_ptr(), at.add(cmsg_len(0)), data.len());
         }
         off += space;
