@@ -35,23 +35,26 @@ use std::{cell::Cell, ptr::NonNull, sync::atomic::AtomicU8};
 /// `io-uring` 0.7.15 has no constant for it.
 pub(crate) const IORING_SEND_VECTORIZED: u16 = 1 << 5;
 
-/// Idle nodes a thread keeps. 256 × 304 bytes; a burst of ops beyond that frees the surplus
+/// Idle nodes a thread keeps. 256 × 208 bytes (304 with `udp-zc`); a burst of ops beyond that frees the surplus
 /// on completion instead of pinning it.
 const MAX_IDLE: usize = 256;
 
 /// Bytes of the inline control area: room for the cmsgs of one UDP send (`UDP_SEGMENT`,
 /// `IPV6_PKTINFO` or `IP_PKTINFO`, and `IPV6_TCLASS` or `IP_TOS`: 24 + 40 + 24 = 88 bytes on
 /// 64-bit Linux), rounded up to whole `u64`s.
+#[cfg(feature = "udp-zc")]
 pub(crate) const CTRL_LEN: usize = 96;
 
 /// A `msghdr`, the one iovec, the address and the control area a single-buffer
 /// `recvmsg`/`sendmsg` (or the UDP zero-copy send) points it at, and a `next` link, so an idle
-/// one is its own free-list node. `ctrl` is made of `u64`s so cmsg headers in it are aligned.
+/// one is its own free-list node. `ctrl` (only with `udp-zc`, its only user) is made of `u64`s
+/// so cmsg headers in it are aligned.
 #[repr(C)]
 struct Node {
     hdr: libc::msghdr,
     iov: libc::iovec,
     name: libc::sockaddr_storage,
+    #[cfg(feature = "udp-zc")]
     ctrl: [u64; CTRL_LEN / 8],
     next: *mut Node,
 }
@@ -222,7 +225,7 @@ impl PooledMsgHdr {
     /// The inline control area ([`CTRL_LEN`] bytes, aligned for a `cmsghdr`), a raw pointer
     /// like [`iov_ptr`](Self::iov_ptr).
     #[inline]
-    #[cfg_attr(not(feature = "udp-zc"), allow(dead_code))]
+    #[cfg(feature = "udp-zc")]
     pub(crate) fn ctrl_ptr(&mut self) -> *mut u8 {
         // SAFETY: a field projection inside the live node `self` owns; nothing is read.
         unsafe { (&raw mut (*self.0.as_ptr()).ctrl).cast() }
@@ -232,7 +235,7 @@ impl PooledMsgHdr {
     /// caller filled with cmsgs through [`ctrl_ptr`](Self::ctrl_ptr). `len` 0 leaves
     /// `msg_control` null.
     #[inline]
-    #[cfg_attr(not(feature = "udp-zc"), allow(dead_code))]
+    #[cfg(feature = "udp-zc")]
     pub(crate) fn set_control_len(&mut self, len: usize) {
         assert!(len <= CTRL_LEN, "control data longer than the inline area");
         if len == 0 {
@@ -508,7 +511,10 @@ mod tests {
 
     #[test]
     fn node_layout() {
+        #[cfg(not(feature = "udp-zc"))]
         assert_eq!(std::mem::size_of::<Node>(), 56 + 16 + 128 + 8);
+        #[cfg(feature = "udp-zc")]
+        assert_eq!(std::mem::size_of::<Node>(), 56 + 16 + 128 + CTRL_LEN + 8);
         assert_eq!(
             std::mem::size_of::<PooledMsgHdr>(),
             std::mem::size_of::<usize>()
