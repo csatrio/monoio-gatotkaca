@@ -123,6 +123,7 @@ pub struct Builder {
     on_unpark: Option<Hook>,
     max_blocking_threads: usize,
     keep_alive: Option<Duration>,
+    name: Option<String>,
 }
 
 impl fmt::Debug for Builder {
@@ -150,6 +151,7 @@ impl Builder {
             on_unpark: None,
             max_blocking_threads: 512,
             keep_alive: None,
+            name: None,
         }
     }
 
@@ -198,6 +200,18 @@ impl Builder {
     pub fn max_blocking_threads(&mut self, val: usize) -> &mut Self {
         assert!(val > 0, "Max blocking threads cannot be set to 0");
         self.max_blocking_threads = val;
+        self
+    }
+
+    /// Name of the runtime, returned by [`Handle::name`] (tokio's `Builder::name`).
+    ///
+    /// # Panics
+    /// If `val` is empty or only whitespace.
+    #[track_caller]
+    pub fn name(&mut self, val: impl Into<String>) -> &mut Self {
+        let val = val.into();
+        assert!(!val.trim().is_empty(), "runtime name shouldn't be empty");
+        self.name = Some(val);
         self
     }
 
@@ -323,6 +337,7 @@ impl Builder {
             pool: Mutex::new(pool),
             template: Mutex::new(template()),
             park: self.park_hooks(),
+            name: self.name.clone(),
             kind,
         })
     }
@@ -425,6 +440,8 @@ struct Shared {
     template: Mutex<RuntimeBuilder<Drv>>,
     /// The park hooks of the current-thread ring.
     park: ParkHooks,
+    /// [`Builder::name`].
+    name: Option<String>,
     kind: Kind,
 }
 
@@ -963,6 +980,11 @@ impl Handle {
     /// The flavor of the runtime.
     pub fn runtime_flavor(&self) -> RuntimeFlavor {
         self.inner.flavor
+    }
+
+    /// The name given with [`Builder::name`], if any.
+    pub fn name(&self) -> Option<&str> {
+        self.inner.name.as_deref()
     }
 
     /// The per-core runtime under a multi-thread runtime (worker rings for `msg_ring`,

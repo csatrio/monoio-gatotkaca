@@ -117,6 +117,16 @@ cfg_rt! {
             self
         }
 
+        /// Name of the runtime, returned by [`Handle::name`].
+        ///
+        /// # Panics
+        /// If `val` is empty or only whitespace.
+        #[track_caller]
+        pub fn name(&mut self, val: impl Into<String>) -> &mut Self {
+            self.inner.name(val);
+            self
+        }
+
         /// Name of the worker and blocking threads (default `tokio-runtime-worker`).
         pub fn thread_name(&mut self, val: impl Into<String>) -> &mut Self {
             self.inner.thread_name(val);

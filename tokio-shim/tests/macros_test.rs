@@ -1,8 +1,5 @@
 //! Adapted from tokio 1.54.1 tests/macros_test.rs (MIT, Copyright (c) Tokio Contributors).
 //!
-//! Changes: `test_macro_should_handle_the_name_if_provided` is cfg'd out with `#[cfg(any())]` (never compiled).
-//! Known difference: the shim's `runtime::Builder` has no `name` and `Handle` has no `name` (stable in
-//! tokio 1.54.1), so `#[tokio::test(name = ..)]` does not compile; assertions unchanged.
 //! Skipped: `macro_rt_arg_unhandled_panic` (`tokio_unstable` cfg is never set; upstream cfg kept).
 #![cfg(all(feature = "full", not(target_os = "wasi")))] // Wasi doesn't support threading
 
@@ -99,7 +96,6 @@ pub mod issue_5243 {
     );
 }
 
-#[cfg(any())]
 #[tokio::test(name = "a valid runtime name")]
 async fn test_macro_should_handle_the_name_if_provided() {
     let handle = tokio::runtime::Handle::current();
