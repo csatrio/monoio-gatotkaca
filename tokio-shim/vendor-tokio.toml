@@ -773,6 +773,16 @@ upstream = "tokio/src/sync/watch.rs"
 status = "verbatim"
 
 [[file]]
+path = "src/task/join_set.rs"
+upstream = "tokio/src/task/join_set.rs"
+status = "patched"
+
+[[file]]
+path = "src/task/task_local.rs"
+upstream = "tokio/src/task/task_local.rs"
+status = "verbatim"
+
+[[file]]
 path = "src/time/interval.rs"
 upstream = "tokio/src/time/interval.rs"
 status = "patched"
@@ -805,6 +815,11 @@ status = "verbatim"
 [[file]]
 path = "src/util/error.rs"
 upstream = "tokio/src/util/error.rs"
+status = "verbatim"
+
+[[file]]
+path = "src/util/idle_notified_set.rs"
+upstream = "tokio/src/util/idle_notified_set.rs"
 status = "verbatim"
 
 [[file]]
@@ -843,12 +858,17 @@ upstream = "tokio/src/util/trace.rs"
 status = "patched"
 
 [[file]]
+path = "src/util/wake.rs"
+upstream = "tokio/src/util/wake.rs"
+status = "verbatim"
+
+[[file]]
 path = "src/util/wake_list.rs"
 upstream = "tokio/src/util/wake_list.rs"
 status = "verbatim"
 
 # Shim-written files (derived from upstream where the name says so, but not copies):
-own = ["src/fs.rs", "src/gk/ktls.rs", "src/gk.rs", "src/io/async_fd.rs", "src/io/engine.rs", "src/io/poll_evented.rs", "src/lib.rs", "src/net/sys/mod.rs", "src/net/sys/pipe.rs", "src/net/sys/resolve.rs", "src/net/sys/tcp.rs", "src/net/sys/udp.rs", "src/net/sys/uds.rs", "src/process.rs", "src/runtime/context.rs", "src/runtime/mod.rs", "src/signal/pump.rs", "src/task/coop.rs", "src/task/mod.rs", "src/time/mod.rs"]
+own = ["src/fs.rs", "src/gk/ktls.rs", "src/gk.rs", "src/io/async_fd.rs", "src/io/engine.rs", "src/io/poll_evented.rs", "src/lib.rs", "src/net/sys/mod.rs", "src/net/sys/pipe.rs", "src/net/sys/resolve.rs", "src/net/sys/tcp.rs", "src/net/sys/udp.rs", "src/net/sys/uds.rs", "src/process.rs", "src/runtime/context.rs", "src/runtime/mod.rs", "src/signal/pump.rs", "src/task/coop.rs", "src/task/local_set.rs", "src/task/mod.rs", "src/time/mod.rs"]
 
 # --- patch notes (hand-written; `scripts/vendor.py manifest` keeps everything from this line down) ---
 #
@@ -863,8 +883,11 @@ own = ["src/fs.rs", "src/gk/ktls.rs", "src/gk.rs", "src/io/async_fd.rs", "src/io
 #                            no stdio/blocking/uring/bsd (the engine replaces the driver).
 #   src/io/interest.rs      `to_mio` removed (no mio).
 #   src/io/ready.rs         `from_mio` removed.
-#   src/future/block_on.rs   always parks the thread; tokio's panic when called inside a runtime comes
-#                            back with the runtime shim (SH-RT).
+#   src/future/block_on.rs   the "Cannot block the current thread" panic asks the engine
+#                            (`is_driving_runtime`) instead of tokio's blocking-region context.
+#   src/task/join_set.rs     entries are `Entry<T>` (handle + output read at insertion: the engine
+#                            handle has no `set_join_waker`); no `build_task`/`Builder`; spawn* use
+#                            the shim/engine spawn functions.
 #   src/runtime/park.rs      `coop::budget` around the poll removed (SH-RT restores it).
 #   src/util/mod.rs          only the helpers io/sync/macros/net use (see "not vendored"); `blocking_check`
 #                            (vendored verbatim) is declared for `net`.
@@ -885,13 +908,12 @@ own = ["src/fs.rs", "src/gk/ktls.rs", "src/gk.rs", "src/io/async_fd.rs", "src/io
 #                            scheduler or `tokio_unstable` + `tracing`; the shim has neither).
 #   src/sync/mod.rs          unit tests only built with the `sync` feature.
 #   src/sync/tests/*         `tokio_test` imports point at the vendored subset `crate::tokio_test`;
-#                            `notify::watch_test` is disabled until SH-RT (needs Builder + spawn).
 #
 # Not vendored (tokio internals the engine replaces): runtime/{scheduler,task,driver,time,io,signal,
-# metrics,blocking,context except rng}, task/* (JoinHandle, JoinSet, LocalSet: SH-RT, native engine task
-# header), time/* (SH-RT, over the engine timer wheel), net/windows/* (Linux only), fs/* (SH-FS),
+# metrics,blocking,context except rng}, task/* except join_set and task_local (JoinHandle, LocalSet: engine task
+# header, shim LocalSet), time/* (SH-RT, over the engine timer wheel), net/windows/* (Linux only), fs/* (SH-FS),
 # signal/*, process/*, io/{registration,stdin,stdout,stderr,stdio_common,blocking,bsd,uring},
-# util/{atomic_cell,idle_notified_set,sharded_list,wake,sync_wrapper,rc_cell,try_lock,bit,ptr_expose,
+# util/{atomic_cell,sharded_list,sync_wrapper,rc_cell,try_lock,bit,ptr_expose,
 # typeid,as_ref}, loom/mocked.rs is kept (cfg(loom)). io/async_fd.rs and io/poll_evented.rs are shim
 # code (in `OWN` of scripts/vendor.py), not tokio's files: same signatures, over monoio::io::AsyncFd.
 #

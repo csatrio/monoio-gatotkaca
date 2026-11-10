@@ -1,3 +1,4 @@
+// gk: `tokio_test` is the shim's copy, `crate::tokio_test`.
 use crate::sync::Notify;
 use std::future::Future;
 use std::sync::Arc;
@@ -102,9 +103,8 @@ fn notify_simple() {
     assert!(fut2.poll().is_ready());
 }
 
-// gk: needs `runtime::Builder` and `spawn` (SH-RT); the same case runs in tokio-shim-tests.
 #[test]
-#[cfg(any())]
+#[cfg(not(target_family = "wasm"))]
 fn watch_test() {
     let rt = crate::runtime::Builder::new_current_thread()
         .build()

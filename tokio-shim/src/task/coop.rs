@@ -1,7 +1,8 @@
 //! Cooperative scheduling hooks.
 //!
-//! gk: placeholder. The budget is not enforced yet, so every poll makes progress. SH-RT replaces this
-//! with the port of tokio's coop (engine `task::coop`, E-TIME) behind the same signatures.
+//! gk: `poll_proceed` and `RestoreOnPending` are placeholders: the budget the vendored `sync`/`io` code
+//! checks is not enforced yet, so every poll makes progress (E8 replaces them with the engine's budget).
+//! `consume_budget` and `unconstrained` are the engine's.
 
 use std::task::{Context, Poll};
 
@@ -27,13 +28,9 @@ pub fn poll_budget_available(_cx: &mut Context<'_>) -> Poll<()> {
     Poll::Ready(())
 }
 
-/// Consumes one unit of budget and yields when it is spent.
-pub async fn consume_budget() {}
-
-/// Runs `fut` without a budget.
-pub fn unconstrained<F>(fut: F) -> F {
-    fut
-}
+// gk: the engine's `consume_budget` and `unconstrained` (its per-task budget is opt-in,
+// `RuntimeBuilder::coop_budget`; the shim's runtimes leave it off until E8).
+pub use monoio::task::{consume_budget, unconstrained, Unconstrained};
 
 #[allow(dead_code)]
 pub(crate) fn cooperative<F: std::future::Future>(fut: F) -> F {
