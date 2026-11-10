@@ -1,0 +1,55 @@
+//! Adapted from tokio 1.54.1 tests/fs.rs (MIT, Copyright (c) Tokio Contributors).
+//!
+//! Changes: `tempfile` is the local stand-in `support/gk_tempfile.rs`.
+//! Skipped: none.
+#![warn(rust_2018_idioms)]
+#![cfg(any(
+    all(feature = "full", not(target_os = "wasi")), // Wasi does not support file operations
+    all(
+        target_os = "emscripten",
+        feature = "rt",
+        feature = "macros",
+        feature = "fs"
+    )
+))]
+
+#[path = "support/gk_tempfile.rs"] // gk: no `tempfile` dev-dependency
+mod tempfile;
+
+use tokio::fs;
+use tokio_test::assert_ok;
+
+#[tokio::test]
+async fn path_read_write() {
+    let temp = tempdir();
+    let dir = temp.path();
+
+    assert_ok!(fs::write(dir.join("bar"), b"bytes").await);
+    let out = assert_ok!(fs::read(dir.join("bar")).await);
+
+    assert_eq!(out, b"bytes");
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "emscripten",
+    ignore = "emscripten libc does not implement dup()/try_clone()"
+)]
+async fn try_clone_should_preserve_max_buf_size() {
+    let buf_size = 128;
+    let temp = tempdir();
+    let dir = temp.path();
+
+    let mut file = fs::File::create(dir.join("try_clone_should_preserve_max_buf_size"))
+        .await
+        .unwrap();
+    file.set_max_buf_size(buf_size);
+
+    let cloned = file.try_clone().await.unwrap();
+
+    assert_eq!(cloned.max_buf_size(), buf_size);
+}
+
+fn tempdir() -> tempfile::TempDir {
+    tempfile::tempdir().unwrap()
+}
