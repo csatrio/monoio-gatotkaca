@@ -51,7 +51,6 @@ tokio-macros = { git = "ssh://git@github.com/csatrio/monoio-gatotkaca-zc.git", t
 - `LocalSet::enter`, `LocalSet::id`, `task::LocalEnterGuard`
 - runtime metrics: `Handle::metrics`, `Runtime::metrics`, `LocalRuntime::metrics`, `runtime::RuntimeMetrics`
 - `runtime::is_rt_shutdown_err`
-- `Builder::max_io_events_per_busy_tick`
 - `task::coop::{has_budget_remaining, cooperative, Coop}` (coop budget waits for engine E8)
 - `process` (`Command`, `Child`, …): the module is a stub
 

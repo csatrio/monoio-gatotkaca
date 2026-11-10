@@ -1393,6 +1393,27 @@ pub fn is_driving_runtime() -> bool {
     CURRENT.is_set() && !crate::task::in_block_in_place()
 }
 
+/// tokio's `runtime::worker_index`: `Some(i)` on worker `i` of a multi-thread runtime, `Some(0)`
+/// inside `block_on` of a current-thread runtime (where its tasks run), `None` elsewhere (outside a
+/// runtime, a multi-thread runtime's `block_on`, `spawn_blocking` threads, inside
+/// [`block_in_place`](crate::task::block_in_place)).
+///
+/// Unlike tokio, every concurrent `block_on` of a current-thread runtime (including
+/// `Handle::block_on`) reports `Some(0)`: each drives its own ring, there is no single core to own.
+pub fn worker_index() -> Option<usize> {
+    if crate::task::in_block_in_place() {
+        return None;
+    }
+    CONTEXT
+        .try_with(|c| match &*c.borrow() {
+            Some((_, Role::Worker(i))) => Some(*i),
+            Some((h, Role::BlockOn)) if matches!(h.inner.kind, Kind::Current { .. }) => Some(0),
+            _ => None,
+        })
+        .ok()
+        .flatten()
+}
+
 // ===== runtime =====
 
 /// tokio's `runtime::Runtime`: `Send + Sync`. Dropping it shuts it down (see the

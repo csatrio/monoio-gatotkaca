@@ -10,7 +10,10 @@
 //! Differences from tokio:
 //! * tasks are placed on a worker when they are spawned and never migrate (no work stealing);
 //! * `enable_io`/`enable_time` are accepted and ignored: IO and timers are always on;
-//! * `event_interval`, `global_queue_interval`, `max_io_events_per_tick` are accepted and ignored;
+//! * `event_interval`, `global_queue_interval`, `max_io_events_per_tick`, `max_io_events_per_busy_tick`
+//!   are accepted and ignored;
+//! * `worker_index()` reports `Some(0)` in every concurrent `block_on` of a current-thread runtime
+//!   (tokio: only the one that holds the core);
 //! * with `test-util`, the paused clock is per `block_on` ring (one per thread that runs `block_on` of
 //!   a current-thread runtime), where tokio has one clock per runtime.
 //!
@@ -23,7 +26,7 @@ pub(crate) mod park;
 
 cfg_rt! {
     pub use monoio::multi_thread::compat::{
-        EnterGuard, Handle, Runtime, RuntimeFlavor, TryCurrentError,
+        worker_index, EnterGuard, Handle, Runtime, RuntimeFlavor, TryCurrentError,
     };
 
     use std::fmt;
@@ -198,8 +201,24 @@ cfg_rt! {
         }
 
         /// Accepted and ignored: a ring reaps all its completions per park.
+        ///
+        /// # Panics
+        /// If `capacity` is zero, as tokio.
+        #[track_caller]
         pub fn max_io_events_per_tick(&mut self, capacity: usize) -> &mut Self {
+            assert!(capacity > 0, "max_io_events_per_tick must be non-zero");
             self.inner.max_io_events_per_tick(capacity);
+            self
+        }
+
+        /// Accepted and ignored, as [`max_io_events_per_tick`](Self::max_io_events_per_tick): a
+        /// ring reaps all its completions per park, busy or not.
+        ///
+        /// # Panics
+        /// If `capacity` is zero, as tokio.
+        #[track_caller]
+        pub fn max_io_events_per_busy_tick(&mut self, capacity: usize) -> &mut Self {
+            assert!(capacity > 0, "max_io_events_per_busy_tick must be non-zero");
             self
         }
 
