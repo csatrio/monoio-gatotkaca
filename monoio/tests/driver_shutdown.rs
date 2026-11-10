@@ -478,3 +478,251 @@ fn two_runtimes_on_one_thread() {
         drop(rt2);
     });
 }
+
+/// 9. H1, I2, I3: a task parked in `File::close()` whose fd has a second handle in the data of
+///    a read dropped in flight (a pipe read that never completes). `TcpStream` has no public
+///    `close()` (its split halves share one `TcpStream`, and `try_clone`-style `dup`s are new
+///    fds), so the waiter is a `File` over a pipe. The drain cancels the read; dropping its
+///    data drops the last handle, which wakes the `close()` waiter of a runtime that is going
+///    away: no panic (without `sync` such a wake used to panic), and every fd is closed.
+///    `select!` is not used for the dropped read: it needs the `macros` feature.
+#[test]
+fn close_waiter_woken_by_drained_read() {
+    use std::os::fd::FromRawFd;
+    let _serial = serial();
+    let (base, after, took) = on_thread(|| {
+        let base = fd_counts();
+        let mut fds = [0; 2];
+        // SAFETY: `fds` has room for the two fds.
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        // SAFETY: both fds were just created and are owned by nobody else.
+        let (rx, tx) = unsafe {
+            (
+                std::fs::File::from_raw_fd(fds[0]),
+                std::fs::File::from_raw_fd(fds[1]),
+            )
+        };
+        let mut rt = build();
+        rt.block_on(async move {
+            let file = monoio::fs::File::from_std(rx).unwrap();
+            let mut read = file.read_at_op(vec![0u8; 64], 0);
+            assert!(poll_once(&mut read).await.is_pending());
+            drop(monoio::spawn(async move { file.close().await }));
+            monoio::time::sleep(Duration::from_millis(10)).await;
+            assert!(poll_once(&mut read).await.is_pending());
+            // Dropped in flight, and `block_on` returns before the next tick: the read (and
+            // its cancel, with `async-cancel`) is still with the kernel at the runtime drop.
+            drop(read);
+        });
+        let took = timed_drop(rt);
+        drop(tx);
+        (base, fd_counts(), took)
+    });
+    eprintln!(
+        "close_waiter_woken_by_drained_read: drop took {took:?}, base {base:?}, after {after:?}"
+    );
+    assert_eq!(
+        after, base,
+        "(fds, io_uring fds) after the runtime drop != baseline"
+    );
+    assert!(took < Duration::from_secs(1), "runtime drop took {took:?}");
+}
+
+/// One runtime with two tasks waiting for a free buffer of an exhausted `BufRing` (one in
+/// `wait_free`, one in `RecvStream::next_rearm` after `ENOBUFS`), and a holder task owning a
+/// multishot recv on the ring (in flight) and the eight buffers it took. The holder is parked
+/// on its recv (`queued == false`) or sits in the run queue (`queued`, woken right before
+/// `block_on` returns, so `Context` drops it). Returns (baseline, after, drop time).
+fn buf_ring_waiters_case(queued: bool) -> ((usize, usize), (usize, usize), Duration) {
+    use std::io::Write;
+    on_thread(move || {
+        let base = fd_counts();
+        let mut rt = build();
+        let clients = rt.block_on(async move {
+            let Some(ring) = buf_ring(9) else {
+                return Vec::new();
+            };
+            let (mut servers, mut clients) = connections(2).await;
+            let s2 = servers.pop().unwrap();
+            let s1 = servers.pop().unwrap();
+            let mut recv = s1.recv_multi(&ring).unwrap();
+            let mut held = Vec::new();
+            for _ in 0..ring.entries() {
+                clients[0].write_all(b"x").unwrap();
+                let buf = monoio::time::timeout(Duration::from_secs(5), recv.next())
+                    .await
+                    .expect("recv timed out")
+                    .unwrap()
+                    .unwrap();
+                held.push(buf);
+            }
+            let wait = ring.wait_free();
+            drop(monoio::spawn(async move {
+                wait.await;
+            }));
+            let rearm_ring = ring.clone();
+            drop(monoio::spawn(async move {
+                let mut items = s2.recv_multi(&rearm_ring).unwrap();
+                drop(rearm_ring);
+                items.next_rearm().await.map(|r| r.map(|b| b.len()))
+            }));
+            clients[1].write_all(b"y").unwrap();
+            let (tx, rx) = futures::channel::oneshot::channel::<()>();
+            drop(monoio::spawn(async move {
+                if queued {
+                    let _ = rx.await;
+                }
+                let next = recv.next().await;
+                drop(held);
+                next.map(|r| r.map(|b| b.len()))
+            }));
+            drop(ring);
+            monoio::time::sleep(Duration::from_millis(20)).await;
+            // Wakes the holder (if it waits on `rx`); it is not polled again.
+            let _ = tx.send(());
+            clients
+        });
+        let took = timed_drop(rt);
+        drop(clients);
+        (base, fd_counts(), took)
+    })
+}
+
+/// 10. H1, I2, I3, I4: tasks parked on an exhausted `BufRing` (`wait_free`, `next_rearm`) are
+///     woken by the buffers a dropped holder task gives back (with its in-flight multishot
+///     recv) during the runtime drop: no panic, and every fd and the ring are closed. Once
+///     with the holder parked on IO (dropped by the driver's drain), once with it in the run
+///     queue (dropped by `Context`; without `sync` that wake used to panic).
+#[test]
+fn buf_ring_waiters_woken_during_drop() {
+    let _serial = serial();
+    for queued in [false, true] {
+        let (base, after, took) = buf_ring_waiters_case(queued);
+        eprintln!(
+            "buf_ring_waiters_woken_during_drop: queued={queued} drop took {took:?}, base \
+             {base:?}, after {after:?}"
+        );
+        assert_eq!(
+            after, base,
+            "queued={queued}: (fds, io_uring fds) after the runtime drop != baseline"
+        );
+        assert!(
+            took < Duration::from_secs(1),
+            "queued={queued}: drop took {took:?}"
+        );
+    }
+}
+
+/// 11. M1, I5, I3: a `send_then_recv` pair whose send cannot go out (the peer never reads and
+///     the socket is full), held by a task that outlives the runtime (its `JoinHandle` is kept).
+///     The shutdown cancels both members of the chain, so the drop ends at once instead of
+///     waiting out the cancel deadline (2 s) for a send nobody cancelled.
+#[test]
+fn blocked_send_then_recv_pair_is_cancelled() {
+    use std::{cell::Cell, rc::Rc};
+    let _serial = serial();
+    let (base, after, took, filled) = on_thread(|| {
+        let base = fd_counts();
+        let mut rt = build();
+        let (handle, done, clients, filled) = rt.block_on(async {
+            let (mut servers, clients) = connections(1).await;
+            let s = servers.pop().unwrap();
+            let chunk = vec![0u8; 64 << 10];
+            let mut filled = 0;
+            loop {
+                match s.try_send(&chunk) {
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("try_send: {e}"),
+                }
+            }
+            let done = Rc::new(Cell::new(false));
+            let flag = done.clone();
+            let handle = monoio::spawn(async move {
+                let pair =
+                    s.send_then_recv(vec![1u8; 4096], vec![0u8; 64], monoio::net::MsgFlags::EMPTY);
+                let out = pair.await;
+                flag.set(true);
+                drop(s);
+                out.0.map(|_| ())
+            });
+            monoio::time::sleep(Duration::from_millis(20)).await;
+            (handle, done, clients, filled)
+        });
+        assert!(!done.get(), "the pair completed: the socket was not full");
+        let took = timed_drop(rt);
+        drop(handle);
+        drop(clients);
+        (base, fd_counts(), took, filled)
+    });
+    eprintln!(
+        "blocked_send_then_recv_pair_is_cancelled: filled {filled} B, drop took {took:?}, base \
+         {base:?}, after {after:?}"
+    );
+    assert!(took < Duration::from_secs(1), "runtime drop took {took:?}");
+    assert_eq!(
+        after, base,
+        "(fds, io_uring fds) after the runtime and handle drop != baseline"
+    );
+}
+
+/// 12. I5, I2 with `sync`: another thread keeps waking a task of the runtime (through a waker
+///     the task stores on every poll) before, during and after the runtime drop. The drop ends
+///     quickly and nothing panics.
+#[cfg(feature = "sync")]
+#[test]
+fn cross_thread_wake_spam_during_drop() {
+    use std::{
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+        task::Waker,
+    };
+    let _serial = serial();
+    let (base, after, took, wakes) = on_thread(|| {
+        let base = fd_counts();
+        let slot: Arc<Mutex<Option<Waker>>> = Arc::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut rt = build();
+        let task_slot = slot.clone();
+        rt.block_on(async move {
+            drop(monoio::spawn(poll_fn(move |cx| {
+                *task_slot.lock().unwrap() = Some(cx.waker().clone());
+                Poll::<()>::Pending
+            })));
+            monoio::time::sleep(Duration::from_millis(5)).await;
+        });
+        let spammer = {
+            let (slot, stop) = (slot.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut wakes = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let waker = slot.lock().unwrap().clone();
+                    if let Some(w) = waker {
+                        w.wake();
+                        wakes += 1;
+                    }
+                }
+                wakes
+            })
+        };
+        // The runtime runs (and polls the task) while the wakes come in, then is dropped.
+        rt.block_on(async { monoio::time::sleep(Duration::from_millis(50)).await });
+        let took = timed_drop(rt);
+        std::thread::sleep(Duration::from_millis(20));
+        stop.store(true, Ordering::Relaxed);
+        let wakes = spammer.join().unwrap();
+        drop(slot.lock().unwrap().take());
+        (base, fd_counts(), took, wakes)
+    });
+    eprintln!(
+        "cross_thread_wake_spam_during_drop: {wakes} wakes, drop took {took:?}, base {base:?}, \
+         after {after:?}"
+    );
+    assert!(took < Duration::from_secs(2), "runtime drop took {took:?}");
+    assert_eq!(
+        after, base,
+        "(fds, io_uring fds) after the runtime drop != baseline"
+    );
+}
