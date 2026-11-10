@@ -1,7 +1,9 @@
 [package]
-# Reserved by the master plan for the shim's test subset and the dependency suites (hyper, …) run against
-# `tokio-shim/`; a later task fills it. For now it only holds a minimal hyper adapter (`TokioIo`) and the
-# HTTP/1 zero-copy example (`examples/hyper_h1_zc.rs`, proof: `scripts/zc/shim-h1.sh`).
+# Shim validation support (SH-VALIDATE): `SKIPPED.md` (tokio 1.54.1 tests not ported, checked by
+# `scripts/check/tokio-subset.sh`), a minimal hyper adapter (`TokioIo`) and the zero-copy servers:
+# `examples/hyper_h1_zc.rs` (`scripts/zc/shim-h1.sh`) and `examples/shim_zc_server.rs` (hyper-util auto
+# H1/h2c, `--tls` = kTLS; `scripts/check/strace-zc.sh`). The ported tokio tests live in `tokio-shim/tests/`,
+# the dependency suites are run by `scripts/check/deps-suites.sh`.
 name = "tokio-shim-tests"
 version = "0.0.0"
 edition = "2021"
@@ -10,9 +12,13 @@ publish = false
 
 [dependencies]
 # `tokio` is the shim (the workspace `[patch.crates-io]` also routes hyper's `tokio` to it).
-tokio = { path = "../tokio-shim", features = ["net", "io-util", "macros", "sync", "time"] }
+tokio = { path = "../tokio-shim", features = ["net", "io-util", "macros", "sync", "time", "rt-multi-thread"] }
 monoio = { package = "adaptif-gatotkaca-monoio", path = "../monoio", default-features = false, features = ["sync", "min-kernel-6-13"] }
-# No hyper-util: its `TokioExecutor` needs `tokio::spawn` (SH-RT). `src/lib.rs` has the IO adapter.
-hyper = { version = "1", features = ["http1", "server"] }
+hyper = { version = "1", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1", "http2"] }
 http-body-util = "0.1"
 bytes = "1"
+
+[features]
+# `shim_zc_server --tls`: kernel TLS through `tokio::gk::ktls` (rustls with ring from the engine).
+ktls = ["tokio/gk-ktls", "monoio/ktls", "monoio/tls-rustls-ring"]
