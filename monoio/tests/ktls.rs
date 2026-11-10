@@ -1226,10 +1226,11 @@ fn tls12_record_limit(suite: SupportedCipherSuite) {
         let mut s = tcp.into_ktls(Arc::new(server_config(suite))).await.unwrap();
         let mut b = [0u8; 5];
         read_exact(&mut s, &mut b).await;
-        assert_eq!(s.tx_records(), 0);
+        // The count starts at rustls' write sequence: the server Finished went under this key.
+        assert_eq!(s.tx_records(), 1);
         // ceil(n / 16384) records per send.
         let mut sent = 0;
-        let mut records = 0;
+        let mut records = 1;
         while sent < big.len() {
             let n = s.write(&big[sent..]).await.unwrap();
             sent += n;
@@ -1248,6 +1249,12 @@ fn tls12_record_limit(suite: SupportedCipherSuite) {
             let e = s.write(b"over the limit").await.unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::BrokenPipe, "{e}");
             let e = s.write_all(b"over the limit").await.unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::BrokenPipe, "{e}");
+            // The raw record API is closed too.
+            let e = s
+                .send_record(RecordType::APPLICATION_DATA, b"over the limit")
+                .await
+                .unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::BrokenPipe, "{e}");
         }
         assert_eq!(s.tx_key_updates(), 0);
@@ -1291,7 +1298,8 @@ fn tls12_chacha20_default_limit_never_closes() {
         let mut s = tcp.into_ktls(Arc::new(server_config(suite))).await.unwrap();
         let mut b = [0u8; 5];
         read_exact(&mut s, &mut b).await;
-        let mut records = 0;
+        let mut records = s.tx_records();
+        assert_eq!(records, 1, "the server Finished");
         for chunk in data.chunks(LEN) {
             let mut at = 0;
             while at < chunk.len() {
@@ -1361,6 +1369,69 @@ fn tls13_record_limit(suite: SupportedCipherSuite) {
             0,
             "the client was never asked to update"
         );
+        assert_eq!(s.read(&mut [0u8; 16]).await.unwrap(), 0);
+        s.shutdown().await.unwrap();
+        join(client).await;
+    });
+}
+
+/// A limit of 0 acts as 1: each write rekeys once, then sends (no KeyUpdate loop).
+#[test]
+fn tls13_record_limit_zero_rekeys_once_per_write() {
+    let suite = cs::TLS13_AES_128_GCM_SHA256;
+    let ccfg = client_config(suite);
+    run(async move {
+        let (tcp, client) = accept_with(move |addr| {
+            let mut c = Client::connect(addr, ccfg);
+            c.handshake().unwrap();
+            for i in 0..3 {
+                client_echo(&mut c, 20 + i, 100);
+            }
+            c.conn.send_close_notify();
+            c.flush().unwrap();
+            assert_eq!(c.read_some(&mut [0u8; 16]).unwrap(), 0);
+        })
+        .await;
+        let mut s = tcp.into_ktls(Arc::new(server_config(suite))).await.unwrap();
+        s.set_tx_record_limit(0);
+        for i in 0..3 {
+            server_echo(&mut s, 20 + i, 100).await;
+            assert_eq!(s.tx_key_updates(), i + 1);
+            assert_eq!(s.tx_records(), 1);
+        }
+        assert_eq!(s.rx_key_updates(), 0);
+        assert_eq!(s.read(&mut [0u8; 16]).await.unwrap(), 0);
+        s.shutdown().await.unwrap();
+        join(client).await;
+    });
+}
+
+/// Our queued update_requested meets the peer's request: the single reply must be
+/// update_not_requested (RFC 8446 §4.6.3), so the peer doesn't update a second time.
+#[test]
+fn tls13_peer_request_overrides_queued_request() {
+    let suite = cs::TLS13_AES_128_GCM_SHA256;
+    let ccfg = client_config(suite);
+    run(async move {
+        let (tcp, client) = accept_with(move |addr| {
+            let mut c = Client::connect(addr, ccfg);
+            c.handshake().unwrap();
+            client_echo(&mut c, 30, 100);
+            c.conn.refresh_traffic_keys().unwrap();
+            client_echo(&mut c, 31, 100);
+            client_echo(&mut c, 32, 100);
+            c.conn.send_close_notify();
+            c.flush().unwrap();
+            assert_eq!(c.read_some(&mut [0u8; 16]).unwrap(), 0);
+        })
+        .await;
+        let mut s = tcp.into_ktls(Arc::new(server_config(suite))).await.unwrap();
+        server_echo(&mut s, 30, 100).await;
+        s.request_key_update(true).unwrap();
+        server_echo(&mut s, 31, 100).await;
+        server_echo(&mut s, 32, 100).await;
+        // One update each way: the client did not answer our reply.
+        assert_eq!((s.rx_key_updates(), s.tx_key_updates()), (1, 1));
         assert_eq!(s.read(&mut [0u8; 16]).await.unwrap(), 0);
         s.shutdown().await.unwrap();
         join(client).await;

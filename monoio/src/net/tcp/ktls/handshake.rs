@@ -551,6 +551,7 @@ impl Handshake {
         };
         let (secrets, kconn) = conn.dangerous_into_kernel_connection().map_err(tls_err)?;
         let fd = io.as_raw_fd();
+        let tx_seq = secrets.tx.0;
         {
             let (seq, ref keys) = secrets.tx;
             let tx = CryptoInfo::new(version, keys, seq)?;
@@ -569,7 +570,14 @@ impl Handshake {
             // (the kernel retries a padded record). An optimisation only: ignore a refusal.
             let _ = sys::set_rx_expect_no_pad(fd);
         }
-        Ok(KtlsStream::new(io, prefix, kconn, info, peer_closed))
+        Ok(KtlsStream::new(
+            io,
+            prefix,
+            kconn,
+            info,
+            peer_closed,
+            tx_seq,
+        ))
     }
 }
 
