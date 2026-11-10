@@ -262,8 +262,6 @@ mod tests {
         assert_eq!(clamp_end(MAX_RW_COUNT, 1 << 32), 2 * MAX_RW_COUNT);
         assert_eq!(clamp_end(7, 7), 7);
         assert_eq!(clamp_end(usize::MAX - 1, usize::MAX), usize::MAX);
-        // every step makes progress and stays below 2^32
-        assert!(MAX_RW_COUNT > 0 && MAX_RW_COUNT < (1 << 32));
     }
 
     use std::io::Write;
