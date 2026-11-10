@@ -544,13 +544,20 @@ impl ScheduledIo {
     /// Drop both polls (each is released on its ring, which pushes an `AsyncCancel` if it is
     /// still armed) and the wakers. Call before the file is closed or its fd handed out. The
     /// cached readiness is kept; a later poll re-arms.
-    pub(crate) fn shutdown(&mut self) {
+    ///
+    /// Returns whether a poll was still armed (its final CQE not seen): its SQE may still be
+    /// queued, naming the file's fd or fixed slot.
+    pub(crate) fn shutdown(&mut self) -> bool {
+        let mut armed = false;
         for d in [&mut self.read, &mut self.write] {
-            *d.op.get_mut() = None;
+            if let Some(op) = d.op.get_mut().take() {
+                armed |= !op.is_finished();
+            }
             if let Some((w, _)) = d.waiters.get() {
                 drop(w.take_all());
             }
         }
+        armed
     }
 }
 

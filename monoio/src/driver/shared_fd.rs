@@ -463,8 +463,8 @@ impl SharedFd {
     /// Take the fd out without closing it (`into_raw_fd`), if this is the only handle.
     ///
     /// The readiness polls are released and a fixed slot leaves its table first (both on their
-    /// ring; the slot through a ring close ordered after the polls, see the body). A
-    /// direct-only file has no fd: `Err`. Never panics: the public `try_into_raw_fd`
+    /// ring; if a poll was armed, the slot through a ring close ordered after it, see the
+    /// body). A direct-only file has no fd: `Err`. Never panics: the public `try_into_raw_fd`
     /// methods are this, and `into_raw_fd` panics on its `Err`.
     ///
     /// The fd handed out is never closed by the engine: `released` stops the close of
@@ -490,22 +490,28 @@ impl SharedFd {
         let SharedFd { inner, .. } = self;
         match Arc::try_unwrap(inner) {
             Ok(mut inner) => {
-                inner.io.shutdown();
+                let armed = inner.io.shutdown();
                 if let Some(fixed) = inner.fixed.take() {
                     // Every op whose data holds a handle is gone (we hold the only one), but a
-                    // readiness poll names the slot without one (`FdRef::Fixed`), and its
-                    // POLL_ADD may still sit unsubmitted in the SQ. So the slot is not cleared
-                    // synchronously: an `IORING_OP_CLOSE` on it is pushed to its ring behind that
-                    // POLL_ADD and the poll's `AsyncCancel` (`shutdown` above), and the slot goes
-                    // back to the free list only on the close's CQE. The kernel takes the SQEs in
-                    // order, so every SQE that names the slot has its file before the slot is
-                    // emptied or reused. The close only drops the table's reference: the fd
-                    // handed out stays open. (If the close cannot be pushed, `Close::fixed`
-                    // clears the slot synchronously. That happens when the SQ stayed full after
-                    // being submitted, so the POLL_ADD normally went in already; only if the
-                    // submit itself failed can it still be queued, and then it finds the slot
-                    // empty (`EBADF`) or reused until its `AsyncCancel`, right behind it, ends it.)
-                    drop(close_fixed(fixed));
+                    // readiness poll names the slot without one (`FdRef::Fixed`). If one was
+                    // still armed, its POLL_ADD may still sit unsubmitted in the SQ, so the slot
+                    // is not cleared synchronously: an `IORING_OP_CLOSE` on it is pushed to its
+                    // ring behind that POLL_ADD and the poll's `AsyncCancel` (`shutdown` above),
+                    // and the slot goes back to the free list only on the close's CQE. The
+                    // kernel takes the SQEs in order, so every SQE that names the slot has its
+                    // file before the slot is emptied or reused. The close only drops the
+                    // table's reference: the fd handed out stays open. (If the close cannot be
+                    // pushed, `Close::fixed` clears the slot synchronously. That happens when
+                    // the SQ stayed full after being submitted, so the POLL_ADD normally went in
+                    // already; only if the submit itself failed can it still be queued, and then
+                    // it finds the slot empty (`EBADF`) or reused until its `AsyncCancel`, right
+                    // behind it, ends it.) With no poll armed nothing names the slot: it is
+                    // cleared and given back at once (on its ring).
+                    if armed {
+                        drop(close_fixed(fixed));
+                    } else {
+                        fixed.release(true);
+                    }
                 }
                 inner.released = true;
                 Ok(inner.fd)
