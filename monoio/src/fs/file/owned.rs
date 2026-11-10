@@ -159,14 +159,25 @@ fn start_owned_read(
     c
 }
 
-/// One positional read into `buf[0..capacity]`, retried on `Interrupted`.
+/// The most the kernel transfers in one read or write (`MAX_RW_COUNT`); the SQE length is a
+/// `u32`, so a longer slice would wrap (a multiple of 2^32 would become 0, read as EOF).
+const MAX_RW_COUNT: usize = 0x7fff_f000;
+
+/// End of the slice to submit for `start..len`: at most `MAX_RW_COUNT` bytes from `start`.
+fn clamp_end(start: usize, len: usize) -> usize {
+    len.min(start.saturating_add(MAX_RW_COUNT))
+}
+
+/// One positional read into `buf[0..min(capacity, MAX_RW_COUNT)]`, retried on `Interrupted`.
 async fn read_once(fd: &SharedFd, mut buf: BytesMut, pos: u64) -> (io::Result<usize>, BytesMut) {
     loop {
-        let (res, b) = match Op::read_at(fd.clone(), buf, pos) {
+        let end = clamp_end(0, buf.capacity());
+        let slice = IoBufMut::slice_mut(buf, 0..end);
+        let (res, slice) = match Op::read_at(fd.clone(), slice, pos) {
             Ok(op) => op.result().await,
-            Err((e, b)) => return (Err(e), b),
+            Err((e, slice)) => (Err(e), slice),
         };
-        buf = b;
+        buf = slice.into_inner();
         match res {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             res => return (res, buf),
@@ -185,7 +196,7 @@ async fn read_full(
     while buf.len() < len {
         let filled = buf.len();
         // `slice_mut` covers the unfilled part; a read sets `buf.len()` to `filled + n`.
-        let slice = IoBufMut::slice_mut(buf, filled..len);
+        let slice = IoBufMut::slice_mut(buf, filled..clamp_end(filled, len));
         let (res, slice) = match Op::read_at(fd.clone(), slice, pos + filled as u64) {
             Ok(op) => op.result().await,
             Err((e, slice)) => (Err(e), slice),
@@ -220,7 +231,7 @@ async fn write_all(fd: &SharedFd, mut buf: Bytes, pos: u64) -> (io::Result<()>, 
     let mut written = 0;
     while written < len {
         // `IoBuf::slice` (an owned view of the same allocation), not `Bytes::slice`.
-        let slice = IoBuf::slice(buf, written..len);
+        let slice = IoBuf::slice(buf, written..clamp_end(written, len));
         let (res, slice) = match Op::write_at(fd.clone(), slice, pos + written as u64) {
             Ok(op) => {
                 // A dropped runtime lets the write finish rather than cancel it (E19).
@@ -242,6 +253,19 @@ async fn write_all(fd: &SharedFd, mut buf: Bytes, pos: u64) -> (io::Result<()>, 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clamp_end_limits_one_submission() {
+        use super::{clamp_end, MAX_RW_COUNT};
+        assert_eq!(clamp_end(0, 10), 10);
+        assert_eq!(clamp_end(0, 1 << 32), MAX_RW_COUNT);
+        assert_eq!(clamp_end(5, 1 << 32), 5 + MAX_RW_COUNT);
+        assert_eq!(clamp_end(MAX_RW_COUNT, 1 << 32), 2 * MAX_RW_COUNT);
+        assert_eq!(clamp_end(7, 7), 7);
+        assert_eq!(clamp_end(usize::MAX - 1, usize::MAX), usize::MAX);
+        // every step makes progress and stays below 2^32
+        assert!(MAX_RW_COUNT > 0 && MAX_RW_COUNT < (1 << 32));
+    }
+
     use std::io::Write;
 
     use crate::{driver::op::read::LAST_READ_AT_PTR, fs::File, IoUringDriver, RuntimeBuilder};
