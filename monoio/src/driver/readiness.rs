@@ -72,11 +72,18 @@ use std::{
     io,
     pin::Pin,
     sync::{
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
         Arc, OnceLock,
     },
     task::{Context, Poll, Wake, Waker},
 };
+
+// loom's atomic under `--cfg loom`, for the model tests in `readiness::loom_tests`. The waker
+// `Arc`s stay std's (`Wake` needs one); `SpinLock` switches itself.
+#[cfg(loom)]
+use loom::sync::atomic::AtomicU32;
+#[cfg(not(loom))]
+use std::sync::atomic::AtomicU32;
 
 use super::{
     op::{multishot::DetachedMulti, poll::PollMulti},
@@ -633,3 +640,6 @@ impl<S: FdSource + ?Sized> Drop for Readiness<'_, S> {
         self.unregister();
     }
 }
+
+#[cfg(all(test, loom))]
+mod loom_tests;
