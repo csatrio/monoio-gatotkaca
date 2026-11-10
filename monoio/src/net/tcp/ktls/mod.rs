@@ -23,6 +23,8 @@ mod handshake;
 mod probe;
 mod stream;
 pub(crate) mod sys;
+#[cfg(test)]
+mod tests;
 
 pub use handshake::{HandshakeInfo, KtlsError};
 pub use probe::{probe, CipherSupport, KtlsSupport};

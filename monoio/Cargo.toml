@@ -166,3 +166,8 @@ required-features = ["sync"]
 [[example]]
 name = "lfq_bench"
 required-features = ["utils"]
+
+# kTLS server sessions against a rustls peer
+[[test]]
+name = "ktls"
+required-features = ["ktls"]
