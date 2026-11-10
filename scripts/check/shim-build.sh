@@ -36,11 +36,13 @@ if cargo check -q -p tokio-macros 2>/dev/null; then gk_ok "tokio-macros builds";
 
 # 2. fmt and clippy
 if cargo fmt -p tokio -p tokio-macros -- --check >/dev/null 2>&1; then gk_ok "fmt (tokio, tokio-macros)"; else fail "fmt (tokio, tokio-macros): run cargo fmt -p tokio -p tokio-macros"; fi
-if cargo clippy -q -p tokio -p tokio-macros --all-targets --features full -- -D warnings 2>&1 | grep -E '^(error|warning)' >&2; then
-  fail "clippy -D warnings"; else gk_ok "clippy -D warnings (tokio, tokio-macros)"; fi
+# The exit status of cargo decides (a grep in a pipeline under pipefail let a failing clippy pass).
+if out="$(cargo clippy -q -p tokio -p tokio-macros --all-targets --features full -- -D warnings 2>&1)"; then
+  gk_ok "clippy -D warnings (tokio, tokio-macros)"
+else printf '%s\n' "$out" | head -n 40 >&2; fail "clippy -D warnings"; fi
 for f in "" sync io-util; do
-  if cargo clippy -q -p tokio --all-targets --no-default-features ${f:+--features "$f"} -- -D warnings 2>&1 | grep -E '^(error|warning)' >&2; then
-    fail "clippy -D warnings, features '${f:-none}'"; fi
+  if ! out="$(cargo clippy -q -p tokio --all-targets --no-default-features ${f:+--features "$f"} -- -D warnings 2>&1)"; then
+    printf '%s\n' "$out" | head -n 40 >&2; fail "clippy -D warnings, features '${f:-none}'"; fi
 done
 
 # 3. docs
@@ -61,7 +63,7 @@ if python3 -I tokio-shim/scripts/vendor.py check; then gk_ok "vendored tokio fil
 if git diff --quiet -- tokio-shim/vendor-tokio.toml 2>/dev/null; then :; else gk_warn "vendor-tokio.toml has uncommitted changes"; fi
 
 # 6. tree guard
-tokios="$(cargo tree --workspace -e normal,build,dev --prefix none --format '{p}' 2>/dev/null | grep -E '^tokio v' | sort -u)"
+tokios="$(cargo tree --workspace -e normal,build,dev --prefix none --format '{p}' 2>/dev/null | grep -E '^tokio v' | sed 's/ (\*)$//' | sort -u)"
 n="$(printf '%s\n' "$tokios" | grep -c .)"
 if [ "$n" -eq 1 ] && printf '%s\n' "$tokios" | grep -q 'tokio-shim)'; then gk_ok "tree: one tokio, the shim ($tokios)"
 else fail "tree: expected exactly one tokio, the workspace shim; got: $tokios"; fi
