@@ -228,6 +228,12 @@ cfg_net! {
 
 mod engine;
 
+cfg_net! {
+    // gk: tokio's `PollEvented`/`Registration` over the engine's readiness (shim code).
+    pub(crate) mod poll_evented;
+    pub(crate) use poll_evented::PollEvented;
+}
+
 // gk: `AsyncFd` is shim code over the engine's `monoio::io::AsyncFd` (src/io/async_fd.rs, not
 // tokio's); `AsyncFdTryNewError` is tokio's deprecated alias.
 cfg_net_unix! {
