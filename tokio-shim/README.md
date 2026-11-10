@@ -41,7 +41,7 @@ tokio-macros = { git = "ssh://git@github.com/csatrio/monoio-gatotkaca-zc.git", t
 | `runtime` (`Builder`, `Runtime`, `Handle`, `EnterGuard`, `RuntimeFlavor`, `TryCurrentError`) | done: the engine's compat launcher (`monoio::multi_thread::compat`, spawn-time placement, no migration); `Builder` is a shim newtype (`start_paused` forwards to the engine builder; current-thread only) | engine + shim |
 | `signal` (`ctrl_c`, `unix::{signal, Signal, SignalKind}`) | done: vendored tokio 1.54.1 registry/`SignalKind`/`Signal` (signal-hook-registry handler + `watch`); tokio's signal driver is replaced by one process-global std thread `tokio-shim-signal` that blocks on the self-pipe and broadcasts, so `signal()` works from any thread, inside or outside a runtime (tokio panics without a signal driver); no `windows` | vendored tokio 1.54.1 + shim |
 | `io::{stdin, stdout, stderr}` (`io-std`) | done: tokio's `Blocking<T>` over the engine's `spawn_blocking` (stdio is not zero-copy) | vendored tokio 1.54.1 |
-| `fs` | empty, SH-FS | |
+| `fs` | done (SH-FS): tokio's `File` over the engine's borrowed-mode `fs::File` (staged ring IO, `RWF_NOWAIT` warm reads); `gk` adds the owned API | shim |
 | `process` | never implemented (feature exists so dependents resolve) | |
 | `gk` (feature) | shim-only extensions (kTLS, owned fs mode, `bind_per_core`), filled by their tasks | |
 
@@ -53,6 +53,28 @@ tokio-macros = { git = "ssh://git@github.com/csatrio/monoio-gatotkaca-zc.git", t
 - `runtime::is_rt_shutdown_err`
 - `Builder::max_io_events_per_busy_tick`
 - `task::coop::{has_budget_remaining, cooperative, Coop}` (coop budget waits for engine E8)
+- `process` (`Command`, `Child`, …): the module is a stub
+
+### Known differences (from the tokio test subset)
+
+tokio 1.54.1's own tests run against the shim (`tokio-shim/tests/`, files not ported:
+`tokio-shim-tests/SKIPPED.md`, gate: `scripts/check/tokio-subset.sh`). Tests that hit one of these are
+`#[ignore = "gk: known difference: …"]`:
+
+- IO is driven per ring: a socket or file future must be polled on a runtime thread (a worker, a task,
+  or inside any `block_on`). Timers and `spawn_blocking` also work on a `spawn_blocking` thread or after
+  a bare `rt.enter()` (they use a wheel of the entered runtime); socket and file IO there panics with
+  "there is no reactor running".
+- IO and timers are always enabled; nothing panics on a runtime built without `enable_io`/`enable_time`.
+  A socket can be created outside any runtime (it registers with a ring on its first poll).
+- Lazy registration: a fresh socket has empty readiness and nothing armed until the first wait, so
+  `try_io` sees only readiness that an earlier wait folded (tokio's epoll registration already reported
+  the initial state).
+- After a runtime shut down, its timers do not panic on the next poll, and a `spawn_blocking` task the
+  pool has not started is cancelled.
+- No work stealing, `block_in_place` runs the closure in place, concurrent `block_on`s of a
+  current-thread runtime each report `worker_index() == Some(0)`, and the paused clock (E5) and coop
+  budget (E8) are missing: see the headers of `tests/rt_handle.rs`, `tests/task_blocking.rs`.
 
 Every feature any crate in the tree requests exists (`full`, `fs`, `io-util`, `io-std`, `macros`, `net`,
 `process`, `rt`, `rt-multi-thread`, `signal`, `sync`, `test-util`, `time`, `parking_lot`, `tracing`,
