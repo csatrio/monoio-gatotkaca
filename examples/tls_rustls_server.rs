@@ -1,6 +1,6 @@
 //! An echo server with TLS (rustls).
 //!
-//! Run it, then in another shell run the `tls_rustls_client` or `tls_native_client` example, or:
+//! Run it, then in another shell run the `tls_rustls_client` example, or:
 //! `curl --resolve monoio.rs:50443:127.0.0.1 --cacert monoio/tests/certs/rootCA.crt https://monoio.rs:50443`
 
 use std::io;

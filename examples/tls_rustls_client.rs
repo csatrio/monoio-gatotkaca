@@ -1,4 +1,4 @@
-//! A TLS (rustls) client for the `tls_rustls_server` / `tls_native_server` examples.
+//! A TLS (rustls) client for the `tls_rustls_server` example.
 
 use monoio::tls::rustls::rustls::{
     pki_types::{pem::PemObject, CertificateDer, ServerName},
