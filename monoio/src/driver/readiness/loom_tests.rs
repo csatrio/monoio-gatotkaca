@@ -33,17 +33,19 @@ fn read_not_ready() -> ScheduledIo {
     io
 }
 
-/// Thread A takes the `WouldBlock` path (`seen = ready_now`, syscall says `WouldBlock`,
-/// `clear(seen)`); thread B folds a read event. B's fold is the only fold, so it produces tick
-/// `before + 1`. A fold that A did not observe must survive A's clear.
-fn fold_vs_clear(io: ScheduledIo) {
+/// Thread A takes the `WouldBlock` path on `interest` (`seen = ready_now`, the syscall says
+/// `WouldBlock`, `clear(seen)`); thread B folds an event `bit` of `dir`. A starts with `bit`
+/// cached at an older tick, so its clear always has something to erase. B's fold is the only
+/// fold: it produces tick `before + 1`, and its bit must survive unless A saw that tick.
+fn fold_vs_clear(io: ScheduledIo, dir: Direction, interest: Interest, bit: Ready) {
+    assert!(io.cached().contains(bit), "A must see a stale bit");
     let b_tick = io.cached().tick() + 1;
     let io = Arc::new(io);
     let b = {
         let io = io.clone();
-        thread::spawn(move || io.fold(Direction::Read, Ready::READABLE))
+        thread::spawn(move || io.fold(dir, bit))
     };
-    let seen = io.ready_now(Interest::READABLE);
+    let seen = io.ready_now(interest);
     io.clear(seen);
     b.join().unwrap();
 
@@ -51,16 +53,10 @@ fn fold_vs_clear(io: ScheduledIo) {
     assert_eq!(now.tick(), b_tick);
     if seen.tick() != b_tick {
         assert!(
-            now.is_readable(),
+            now.contains(bit),
             "a fold A did not see was erased: {now:?}"
         );
     }
-}
-
-/// Fold vs clear from a not-ready read direction (A sees either nothing or B's event).
-#[test]
-fn fold_vs_clear_from_not_ready() {
-    loom::model(|| fold_vs_clear(read_not_ready()));
 }
 
 /// Fold vs clear while an older read event is cached: A may see the old tick and clear
@@ -70,7 +66,22 @@ fn fold_vs_clear_over_older_event() {
     loom::model(|| {
         let io = read_not_ready();
         io.fold(Direction::Read, Ready::READABLE);
-        fold_vs_clear(io);
+        fold_vs_clear(io, Direction::Read, Interest::READABLE, Ready::READABLE);
+    });
+}
+
+/// Fold vs clear on the write direction of a fresh file: A sees the *assumed* `WRITABLE`
+/// (tick 1) while B folds the direction's first event, which replaces the assumed bit by
+/// the kernel's `WRITABLE` (tick 2). A's stale clear must not erase the real one.
+#[test]
+fn fold_vs_clear_over_assumed_write() {
+    loom::model(|| {
+        fold_vs_clear(
+            ScheduledIo::new(),
+            Direction::Write,
+            Interest::WRITABLE,
+            Ready::WRITABLE,
+        )
     });
 }
 
