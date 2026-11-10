@@ -117,7 +117,9 @@ fn into_job<J>(node: NonNull<JobNode<J>>) -> J {
 pub(crate) struct MpmcQueue<J> {
     /// Dropped first, by hand: its queued nodes go back to their home, freed after.
     queue: std::mem::ManuallyDrop<GkTreiberMpmc<JobNode<J>>>,
-    homes: Box<[Home<J>]>,
+    /// A `Vec`, not a `Box<[_]>`: lanes keep raw pointers into it, and moving a `Box` asserts
+    /// unique access to its contents (Stacked Borrows), which would invalidate them.
+    homes: Vec<Home<J>>,
     /// Producers beyond `max_lanes`.
     inject: Inject<J>,
     poll: Duration,
