@@ -200,7 +200,9 @@ pub struct DriverStats {
     /// `drain_enters / enter_left_taskrun` is the average drain length. The CQEs such an enter
     /// delivers are reaped before the tasks run again: in `op_ticks_by_opcode` they count for
     /// the tick of the park (bucket 0 for an op submitted by that park's enter), and each drain
-    /// pass adds its own entry to `cqes_per_tick`. Always 0 without `drain_taskrun`.
+    /// pass adds its own entry to `cqes_per_tick`. Without `drain_taskrun` it only counts the
+    /// enters that submit to a ring that is not being driven (a socket dropped outside of
+    /// `block_on`).
     pub drain_enters: u64,
     /// SQEs the kernel consumed (sum of the `io_uring_enter` results).
     pub sqes_submitted: u64,
@@ -1860,15 +1862,23 @@ impl UringInner {
     /// the file reference of the op it targets keeps the socket open (no FIN to the peer).
     ///
     /// One enter without waiting (GETEVENTS with no CQE wanted: it runs the deferred task work
-    /// that completes a cancelled poll and drops its file reference). Nothing is reaped: the
-    /// CQEs wait in the CQ for the runtime's next tick. An error (e.g. `EBUSY` on a full CQ)
-    /// leaves the SQEs queued for that tick, as before.
+    /// that completes a cancelled poll and drops its file reference; counted in
+    /// `drain_enters`), skipped when nothing is queued. Nothing is reaped: the CQEs wait in the
+    /// CQ for the runtime's next tick, so many drops on a ring that stays idle can overflow its
+    /// CQ; the kernel keeps the overflowed CQEs (`IORING_FEAT_NODROP`, every supported kernel)
+    /// and the next tick reaps them. An error (e.g. `EBUSY`) leaves the SQEs queued for that
+    /// tick, as before.
     pub(crate) fn flush_idle(this: &Rc<UnsafeCell<UringInner>>) {
         // SAFETY: only called on a ring that is not the current one, from code that runs on
         // its thread (`ring::with_ring`): nobody holds a borrow of its state, and the enter is a
         // plain syscall (no tick, no waker, no drop of op data, so no re-entry).
         let inner = unsafe { &mut *this.get() };
-        let _ = inner.enter_with(0, None, true);
+        let sq = inner.uring.submission();
+        let idle = sq.is_empty() && !sq.taskrun();
+        drop(sq);
+        if !idle {
+            let _ = inner.enter_with(0, None, true);
+        }
     }
 
     pub(crate) unsafe fn cancel_op(this: &Rc<UnsafeCell<UringInner>>, index: usize) {
