@@ -121,6 +121,14 @@ required-features = ["net", "macros", "io-util", "time", "sync"]
 name = "uds_stream"
 required-features = ["net", "macros", "io-util", "time"]
 
+[[test]]
+name = "net_send_sync"
+required-features = ["net", "macros", "io-util", "time"]
+
+[[test]]
+name = "net_shim"
+required-features = ["net", "macros", "io-util", "time"]
+
 [dev-dependencies]
 # `futures` is used by the vendored unit tests (`src/tokio_test`). The real `tokio-test` is not used:
 # it needs the full `time` module (SH-RT).
