@@ -5,6 +5,9 @@
 #    (CARGO_TARGET_DIR=target/loom), one cargo run per group so each gets its own
 #    LOOM_MAX_PREEMPTIONS. A group that runs fewer tests than listed fails: a cfg or feature slip
 #    must not turn a model into a silent "0 passed".
+#    Only `--lib` (the lib's test build): loom is a dev-dependency, so the plain lib build (and with
+#    it the integration tests) does not compile under `--cfg loom`. Unfiltered, some non-model
+#    tests fail under loom (std threads outside a model, op sizes with loom's larger `Arc`).
 # 2. miri: the lib unit tests of the parts without io_uring FFI (nightly + the miri component,
 #    CARGO_TARGET_DIR=target/miri). `-Zmiri-disable-isolation`: tests open /dev/null and read the
 #    clock; `-Zmiri-ignore-leaks`: `driver::shared_fd` leaks a handle on purpose.
@@ -22,6 +25,9 @@ LOOM_GROUPS=(
   "task::loom_tests 3 9"
   "blocking::loom_tests 2 4"
   "utils::spin_lock::loom_tests 2 2"
+  "time::driver::loom_tests 3 4"
+  "driver::readiness::loom_tests 3 6"
+  "driver::shared_fd::loom_tests 3 4"
 )
 
 # Lib test modules miri runs (a filter each; every one must run at least one test).
