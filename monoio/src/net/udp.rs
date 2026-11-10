@@ -262,7 +262,8 @@ impl UdpSocket {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UdpCmsg {
     /// `UDP_SEGMENT` (GSO, Linux 4.18+): the kernel splits the payload into datagrams of this
-    /// many bytes (the last may be shorter). At most 64 segments per send; the kernel rejects
+    /// many bytes (the last may be shorter). The kernel caps the segments per send
+    /// (`UDP_MAX_SEGMENTS`: 64 on older kernels, 128 on recent ones such as 7.0) and rejects
     /// more with `EINVAL`. `None` sends one datagram.
     pub segment_size: Option<u16>,
     /// The source address (`IP_PKTINFO` `ipi_spec_dst` for IPv4, `IPV6_PKTINFO` for IPv6),
