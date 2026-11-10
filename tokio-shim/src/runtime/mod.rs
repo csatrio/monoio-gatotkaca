@@ -32,7 +32,7 @@ cfg_rt! {
     use monoio::multi_thread::compat::Builder as Engine;
 
     mod local_runtime;
-    pub use local_runtime::{LocalOptions, LocalRuntime};
+    pub use local_runtime::{LocalEnterGuard, LocalOptions, LocalRuntime};
 
     /// Builds a [`Runtime`] with custom settings (tokio's `runtime::Builder`).
     ///
@@ -42,6 +42,7 @@ cfg_rt! {
     /// ```
     pub struct Builder {
         inner: Engine,
+        multi_thread: bool,
         #[cfg(feature = "test-util")]
         start_paused: bool,
     }
@@ -57,9 +58,10 @@ cfg_rt! {
     }
 
     impl Builder {
-        fn from_engine(inner: Engine) -> Builder {
+        fn from_engine(inner: Engine, multi_thread: bool) -> Builder {
             Builder {
                 inner,
+                multi_thread,
                 #[cfg(feature = "test-util")]
                 start_paused: false,
             }
@@ -67,14 +69,14 @@ cfg_rt! {
 
         /// A runtime that runs its tasks on the thread inside `block_on`.
         pub fn new_current_thread() -> Builder {
-            Builder::from_engine(Engine::new_current_thread())
+            Builder::from_engine(Engine::new_current_thread(), false)
         }
 
         cfg_rt_multi_thread! {
             /// A per-core runtime: `worker_threads` workers, one ring and thread each; spawned tasks
             /// are placed on a worker and stay there.
             pub fn new_multi_thread() -> Builder {
-                Builder::from_engine(Engine::new_multi_thread())
+                Builder::from_engine(Engine::new_multi_thread(), true)
             }
         }
 
@@ -225,10 +227,10 @@ cfg_rt! {
         /// On a multi-thread builder, as tokio.
         pub fn build_local(&mut self, options: LocalOptions) -> io::Result<LocalRuntime> {
             let _ = options;
-            let rt = self.build()?;
-            if rt.handle().runtime_flavor() != RuntimeFlavor::CurrentThread {
-                panic!("Only current_thread and local runtimes are supported by `build_local`");
+            if self.multi_thread {
+                panic!("multi_thread is not supported for LocalRuntime");
             }
+            let rt = self.build()?;
             Ok(LocalRuntime::from_runtime(rt))
         }
 
