@@ -51,6 +51,11 @@ impl Drop for ShutdownOnUnwind {
     }
 }
 
+// As tokio's: a panic while a `JoinHandle` is borrowed cannot leave the task in a broken state
+// (its state is atomic; the output is taken whole or not at all).
+impl<T> std::panic::UnwindSafe for JoinHandle<T> {}
+impl<T> std::panic::RefUnwindSafe for JoinHandle<T> {}
+
 impl<T> JoinHandle<T> {
     /// A guard that shuts the task down when it is dropped during an unwind: `block_on`'s main
     /// task, whose future may borrow from `block_on`'s caller, is dropped in place, before that

@@ -748,7 +748,9 @@ struct ContextGuard {
     prev: Option<(Handle, Role)>,
     /// `DEPTH` after this guard was set: guards must be dropped in reverse order (tokio).
     depth: usize,
-    _not_send: PhantomData<*const ()>,
+    /// `!Send` (it restores this thread's context) but `Sync` (nothing reachable through `&`), so
+    /// `EnterGuard` is `!Send + Sync` as tokio's.
+    _not_send: PhantomData<MutexGuard<'static, ()>>,
 }
 
 impl ContextGuard {
@@ -1178,7 +1180,8 @@ impl Handle {
             panic!(
                 "Cannot start a runtime from within a runtime. This happens because a function \
                  (like `block_on`) attempted to block the current thread while the thread is \
-                 being used to drive asynchronous tasks."
+                 being used to drive asynchronous tasks. If you are in an async function, use \
+                 `.await` on the future instead of blocking on it."
             );
         }
         let mut lease = match RingLease::take(&self.inner) {

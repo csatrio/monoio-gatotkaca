@@ -192,7 +192,9 @@ impl<T: AsRawFd> AsyncFd<T> {
         interest: Interest,
     ) -> io::Result<AsyncFdReadyMutGuard<'_, T>> {
         let interest = to_engine_interest(interest)?;
-        let event = self.inner.ready(interest).await?.ready();
+        // gk: the engine's `ready_mut` borrows only the readiness state across the wait, so the
+        // future is `Send` for `T: Send` (as tokio's), not only for `T: Sync`.
+        let event = self.inner.ready_mut(interest).await?.ready();
         Ok(AsyncFdReadyMutGuard {
             async_fd: self,
             event: Some(event),

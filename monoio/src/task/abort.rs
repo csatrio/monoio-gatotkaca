@@ -61,3 +61,7 @@ impl fmt::Debug for AbortHandle {
             .finish()
     }
 }
+
+// As tokio's (atomic state and a ref count only).
+impl std::panic::UnwindSafe for AbortHandle {}
+impl std::panic::RefUnwindSafe for AbortHandle {}
