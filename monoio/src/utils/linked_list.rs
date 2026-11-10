@@ -307,8 +307,10 @@ mod tests {
             Pin::new_unchecked(&*ptr.as_ptr())
         }
 
-        unsafe fn pointers(mut target: NonNull<Entry>) -> NonNull<Pointers<Entry>> {
-            NonNull::from(&mut target.as_mut().pointers)
+        unsafe fn pointers(target: NonNull<Entry>) -> NonNull<Pointers<Entry>> {
+            // A shared reference, as the entries are only reached through `&Entry`: the list
+            // writes the links through the `UnsafeCell` inside `Pointers`.
+            NonNull::from(&target.as_ref().pointers)
         }
     }
 
