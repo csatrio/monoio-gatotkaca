@@ -5,6 +5,8 @@ mod cancel;
 mod deadline;
 mod eager;
 mod fixed;
+#[cfg(feature = "ktls")]
+pub mod ktls;
 mod listener;
 mod multishot;
 mod pair;

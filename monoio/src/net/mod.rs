@@ -4,6 +4,8 @@
 mod flags;
 mod listener_config;
 pub mod reuseport;
+#[cfg(feature = "ktls")]
+pub use tcp::ktls;
 pub mod tcp;
 pub mod udp;
 pub mod unix;

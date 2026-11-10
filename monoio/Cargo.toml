@@ -111,6 +111,10 @@ tls-rustls = ["rustls", "thiserror"]
 # rustls crypto providers: pick one (or enable your own on `rustls`); no extra dependency needed
 tls-rustls-ring = ["tls-rustls", "rustls/ring"]
 tls-rustls-aws-lc-rs = ["tls-rustls", "rustls/aws_lc_rs"]
+# kernel TLS for rustls server sessions: `TcpStream::into_ktls`, `net::ktls` (TLS 1.2 + 1.3,
+# AES-GCM-128/256, ChaCha20-Poly1305). Kernel >= 6.13 with the `tls` module; bring a rustls crypto
+# provider as for `tls-rustls`
+ktls = ["tls-rustls", "min-kernel-6-13"]
 default = ["async-cancel", "bytes", "macros", "utils"]
 
 # load reproducer for round 2 (docs/performance-improvement/round2/W0-repro.md)
