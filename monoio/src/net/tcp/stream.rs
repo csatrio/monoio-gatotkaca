@@ -352,9 +352,11 @@ impl TcpStream {
     ///
     /// `Ready(Ok(r))` with `r` holding some of [`READABLE`], [`READ_CLOSED`], [`ERROR`]: make
     /// the syscall now ([`try_recv_uninit`](Self::try_recv_uninit),
-    /// [`try_recv`](Self::try_recv)); on `WouldBlock` call
-    /// [`clear_readiness(r)`](Self::clear_readiness) and poll again. `Pending`: the task is
-    /// woken by the next event. Readiness is a hint and can be spurious, as in tokio.
+    /// [`try_recv`](Self::try_recv)). On `WouldBlock` from those calls the readiness is cleared
+    /// by the call itself, so just poll again; [`clear_readiness(r)`](Self::clear_readiness) is
+    /// only needed after a `WouldBlock` from a syscall you make on the raw fd yourself.
+    /// `Pending`: the task is woken by the next event. Readiness is a hint and can be spurious,
+    /// as in tokio.
     ///
     /// How it works: the readiness is cached per socket (shared by the split halves). It starts
     /// as readable and writable, so the first syscall is tried at once. Once a direction's bits
@@ -381,8 +383,10 @@ impl TcpStream {
 
     /// The write twin of [`poll_read_ready`](Self::poll_read_ready): `Ready` with some of
     /// [`WRITABLE`], [`WRITE_CLOSED`], [`ERROR`]; then [`try_send`](Self::try_send) /
-    /// [`try_send_vectored`](Self::try_send_vectored), and on `WouldBlock`
-    /// [`clear_readiness`](Self::clear_readiness).
+    /// [`try_send_vectored`](Self::try_send_vectored). On `WouldBlock` from those calls the
+    /// readiness is cleared by the call itself, so just poll again;
+    /// [`clear_readiness(r)`](Self::clear_readiness) is only needed after a `WouldBlock` from a
+    /// syscall you make on the raw fd yourself.
     ///
     /// [`WRITABLE`]: crate::io::Ready::WRITABLE
     /// [`WRITE_CLOSED`]: crate::io::Ready::WRITE_CLOSED
@@ -397,7 +401,9 @@ impl TcpStream {
 
     /// Clear readiness returned by [`poll_read_ready`](Self::poll_read_ready) /
     /// [`poll_write_ready`](Self::poll_write_ready) after the syscall said `WouldBlock`. The
-    /// closed bits (`READ_CLOSED`, `WRITE_CLOSED`) are sticky and stay set.
+    /// crate's `try_recv`, `try_recv_uninit`, `try_send` and `try_send_vectored` already do this
+    /// on `WouldBlock`; call it after your own syscall. The closed bits (`READ_CLOSED`,
+    /// `WRITE_CLOSED`) are sticky and stay set.
     #[inline]
     pub fn clear_readiness(&self, ready: crate::io::Ready) {
         self.fd.clear_readiness(ready)
