@@ -89,7 +89,7 @@ fn main() {
                     .collect();
                 let mut all = Vec::new();
                 for t in tasks {
-                    all.extend(t.await);
+                    all.extend(t.await.unwrap());
                 }
                 all
             })
