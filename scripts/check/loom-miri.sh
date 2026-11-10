@@ -5,12 +5,15 @@
 #    (CARGO_TARGET_DIR=target/loom), one cargo run per group so each gets its own
 #    LOOM_MAX_PREEMPTIONS. A group that runs fewer tests than listed fails: a cfg or feature slip
 #    must not turn a model into a silent "0 passed".
+#    Release with debug assertions and overflow checks on: the models rely on the code's own
+#    `debug_assert!`s (state transitions, ref-count underflow, wheel invariants).
 #    Only `--lib` (the lib's test build): loom is a dev-dependency, so the plain lib build (and with
 #    it the integration tests) does not compile under `--cfg loom`. Unfiltered, some non-model
 #    tests fail under loom (std threads outside a model, op sizes with loom's larger `Arc`).
 # 2. miri: the lib unit tests of the parts without io_uring FFI (nightly + the miri component,
 #    CARGO_TARGET_DIR=target/miri). `-Zmiri-disable-isolation`: tests open /dev/null and read the
-#    clock; `-Zmiri-ignore-leaks`: `driver::shared_fd` leaks a handle on purpose.
+#    clock. Leaks are reported, except in the modules of MIRI_LEAKY (they leak on purpose), which
+#    run with `-Zmiri-ignore-leaks`.
 #
 #   scripts/check/loom-miri.sh [loom|miri]      # both by default
 set -uo pipefail
@@ -36,12 +39,15 @@ LOOM_GROUPS=(
 # multi_thread::steer (getifaddrs), the msghdr_pool probe test.
 MIRI_MODULES=(
   utils::slab utils::linked_list utils::spin_lock utils::rand utils::gk_rc
-  buf::io_buf buf::vec_wrapper
-  driver::shared_fd driver::msghdr_pool::tests::free_list driver::uring::lifecycle
+  buf::vec_wrapper
+  driver::msghdr_pool::tests::free_list driver::uring::lifecycle
   driver::op::send:: driver::chain
   blocking::queue blocking::mpmc blocking::idle
   io::ready io::interest time::driver::wheel
 )
+# Modules that leak on purpose (a handle in driver::shared_fd, `Box::leak` for 'static buffers in
+# buf::io_buf): run with -Zmiri-ignore-leaks.
+MIRI_LEAKY=(driver::shared_fd buf::io_buf)
 
 # The "N passed" of the last libtest summary in a log.
 passed() { awk '/^test result:/ { for (i=1;i<=NF;i++) if ($i ~ /^passed;?$/) n=$(i-1) } END { print n+0 }' "$1"; }
@@ -52,7 +58,7 @@ run_loom() {
     read -r filter pre min <<<"$g"
     log="$(mktemp)"
     gk_info "loom: $filter (LOOM_MAX_PREEMPTIONS=$pre)"
-    RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS="$pre" CARGO_TARGET_DIR="$GK_ROOT/target/loom" \
+    RUSTFLAGS="--cfg loom -C debug-assertions -C overflow-checks" LOOM_MAX_PREEMPTIONS="$pre" CARGO_TARGET_DIR="$GK_ROOT/target/loom" \
       cargo test "${PKG[@]}" --release -- "$filter" 2>&1 | tee "$log"
     if [ "${PIPESTATUS[0]}" != 0 ]; then
       gk_fail "loom: $filter"; rc=1
@@ -71,11 +77,13 @@ run_miri() {
     gk_fail "miri missing: rustup toolchain install nightly && rustup +nightly component add miri"
     return 1
   fi
-  local rc=0 m log n
-  for m in "${MIRI_MODULES[@]}"; do
+  local rc=0 m log n flags
+  for m in "${MIRI_MODULES[@]}" "${MIRI_LEAKY[@]}"; do
     log="$(mktemp)"
-    gk_info "miri: $m"
-    MIRIFLAGS="${MIRIFLAGS:--Zmiri-disable-isolation -Zmiri-ignore-leaks}" \
+    flags="-Zmiri-disable-isolation"
+    case " ${MIRI_LEAKY[*]} " in *" $m "*) flags+=" -Zmiri-ignore-leaks" ;; esac
+    gk_info "miri: $m ($flags)"
+    MIRIFLAGS="${MIRIFLAGS:-$flags}" \
       CARGO_TARGET_DIR="$GK_ROOT/target/miri" \
       cargo +nightly miri test "${PKG[@]}" -- "$m" 2>&1 | tee "$log"
     if [ "${PIPESTATUS[0]}" != 0 ]; then
