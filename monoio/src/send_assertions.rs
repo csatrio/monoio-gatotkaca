@@ -49,6 +49,10 @@ const _: () = {
     send_sync::<task::JoinSet<()>>();
     send_sync::<task::Id>();
 
+    // The shared state behind them (crate-internal): one file used from several threads.
+    send_sync::<crate::driver::shared_fd::SharedFd>();
+    send_sync::<crate::driver::readiness::ScheduledIo>();
+
     // `AsyncFd<T>` follows `T`.
     send_sync::<crate::io::AsyncFd<std::os::fd::OwnedFd>>();
     send_sync::<crate::io::AsyncFdReadyGuard<'static, std::os::fd::OwnedFd>>();

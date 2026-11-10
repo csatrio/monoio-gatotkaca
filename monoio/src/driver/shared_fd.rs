@@ -5,11 +5,20 @@ use std::{
     mem::MaybeUninit,
     ops::Deref,
     os::unix::io::{AsRawFd, FromRawFd, RawFd},
-    sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
-        Arc, Mutex, OnceLock,
-    },
+    sync::{atomic::Ordering::Relaxed, OnceLock},
     task::{Context, Poll, Waker},
+};
+
+// loom's types under `--cfg loom`, for the model tests in `shared_fd::loom_tests`.
+#[cfg(loom)]
+use loom::sync::{
+    atomic::{AtomicBool, AtomicU32},
+    Arc, Mutex,
+};
+#[cfg(not(loom))]
+use std::sync::{
+    atomic::{AtomicBool, AtomicU32},
+    Arc, Mutex,
 };
 
 use super::{
@@ -687,7 +696,7 @@ impl FdSource for SharedFd {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use std::os::fd::IntoRawFd;
 
@@ -797,3 +806,6 @@ mod tests {
         std::mem::forget(fd);
     }
 }
+
+#[cfg(all(test, loom))]
+mod loom_tests;
