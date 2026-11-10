@@ -515,9 +515,10 @@ pub(crate) struct UringInner {
     // Used as timeout buffer
     timespec: Timespec,
 
-    // Used as read eventfd buffer
+    // Used as read eventfd buffer. Boxed: if the read is still in flight when the ring closes
+    // (`final_drain` at its deadline), the box is leaked rather than freed with this struct.
     #[cfg(feature = "sync")]
-    eventfd_read_dst: [u8; 8],
+    eventfd_read_dst: Box<[u8; 8]>,
 
     /// IoUring bindings
     pub(super) uring: ManuallyDrop<IoUring>,
@@ -565,6 +566,14 @@ pub(crate) struct UringInner {
 
     /// Doorbells rung by `MSG_RING`, see `driver::doorbell`.
     pub(super) doorbells: super::doorbell::Doorbells,
+
+    /// The id of the runtime (and ring) this driver belongs to: its tasks' owner id, for the
+    /// shutdown drain (`task::drop_wakes_of`).
+    runtime_id: usize,
+
+    /// The shutdown drain hit its deadline with ops still in flight: `final_drain` does not
+    /// wait for them again.
+    drain_timed_out: bool,
 }
 
 // When dropping the driver, all in-flight operations must have completed. This
@@ -597,6 +606,8 @@ impl IoUringDriver {
             #[cfg(feature = "metrics")]
             tick: 0,
             deferred: Vec::new(),
+            runtime_id: crate::builder::BUILD_THREAD_ID.with(|id| *id),
+            drain_timed_out: false,
             doorbells: Default::default(),
         }));
 
@@ -641,7 +652,7 @@ impl IoUringDriver {
             uring,
             shared_waker,
             eventfd_installed: false,
-            eventfd_read_dst: [0_u8; 8],
+            eventfd_read_dst: Box::new([0_u8; 8]),
             waker_rx,
             _waker_keepalive: waker_keepalive,
             external: Default::default(),
@@ -651,6 +662,8 @@ impl IoUringDriver {
             #[cfg(feature = "metrics")]
             tick: 0,
             deferred: Vec::new(),
+            runtime_id: crate::builder::BUILD_THREAD_ID.with(|id| *id),
+            drain_timed_out: false,
             doorbells: Default::default(),
         }));
 
@@ -1304,24 +1317,26 @@ impl UringInner {
     }
 
     /// Push an AsyncCancel for the operation at `index`, if it is still in flight. Counts a lost
-    /// cancel instead of failing.
-    fn push_cancel(&mut self, index: usize) {
+    /// cancel instead of failing; `false` then (`true`: pushed, or nothing left to cancel).
+    fn push_cancel(&mut self, index: usize) -> bool {
         if self.reserve_sqe().is_err() {
             metric!(self.stats.cancels_lost += 1);
-            return;
+            return false;
         }
         // Reaping CQEs to make room may have completed (and freed) the operation.
         if self.ops.slab.get(index).is_none() {
-            return;
+            return true;
         }
         let cancel = opcode::AsyncCancel::new(index as u64)
             .build()
             .user_data(u64::MAX);
-        // Can't fail: `reserve_sqe` made room.
+        // SAFETY: a cancel points at no memory. Can't fail: `reserve_sqe` made room.
         if unsafe { self.uring.submission().push(&cancel) }.is_ok() {
             metric!(self.stats.cancels_pushed += 1);
+            true
         } else {
             metric!(self.stats.cancels_lost += 1);
+            false
         }
     }
 
@@ -1512,6 +1527,9 @@ impl UringInner {
         }
 
         let index = self.ops.insert(false, OpKind::Single);
+        if let Some(mut slot) = self.ops.slab.get(index) {
+            slot.set_shared_members(2);
+        }
         let head = head.user_data(tagged_user_data(index, 0));
         let tail = tail.user_data(index as u64);
 
@@ -1560,6 +1578,9 @@ impl UringInner {
             sq = self.uring.submission();
         }
         let index = self.ops.insert(false, OpKind::Single);
+        if let Some(mut slot) = self.ops.slab.get(index) {
+            slot.set_shared_members(N);
+        }
         let mut i = 0;
         let sqes = sqes.map(|sqe| {
             i += 1;
@@ -1619,27 +1640,34 @@ impl UringInner {
     /// tried. Counts lost cancels instead of failing, like [`push_cancel`](Self::push_cancel).
     pub(crate) fn cancel_shared(this: &Rc<UnsafeCell<UringInner>>, index: usize, members: usize) {
         let inner = unsafe { &mut *this.get() };
-        if inner.reserve_sqes(members).is_err() {
-            metric!(inner.stats.cancels_lost += members as u64);
-            return;
+        let _ = inner.push_cancel_shared(index, members);
+    }
+
+    /// See [`cancel_shared`](Self::cancel_shared); `false` if the cancels were lost.
+    fn push_cancel_shared(&mut self, index: usize, members: usize) -> bool {
+        if self.reserve_sqes(members).is_err() {
+            metric!(self.stats.cancels_lost += members as u64);
+            return false;
         }
         // Reaping CQEs to make room may have completed (and freed) the chain.
-        if inner.ops.slab.get(index).is_none() {
-            return;
+        if self.ops.slab.get(index).is_none() {
+            return true;
         }
         let cancel = |target: u64| opcode::AsyncCancel::new(target).build().user_data(u64::MAX);
-        let mut sq = inner.uring.submission();
-        // Can't fail: `reserve_sqes` made room.
+        let mut sq = self.uring.submission();
+        // SAFETY: cancels point at no memory. Can't fail: `reserve_sqes` made room.
         let mut pushed = unsafe { sq.push(&cancel(index as u64)) }.is_ok();
         for member in 0..members - 1 {
+            // SAFETY: as above.
             pushed &= unsafe { sq.push(&cancel(tagged_user_data(index, member))) }.is_ok();
         }
         drop(sq);
         if pushed {
-            metric!(inner.stats.cancels_pushed += members as u64);
+            metric!(self.stats.cancels_pushed += members as u64);
         } else {
-            metric!(inner.stats.cancels_lost += members as u64);
+            metric!(self.stats.cancels_lost += members as u64);
         }
+        pushed
     }
 
     /// Submit a chain of raw SQEs, see `uring::submit_chain`.
@@ -1743,7 +1771,7 @@ impl UringInner {
             });
             #[cfg(feature = "async-cancel")]
             if dropped.cancel && !_skip_cancel {
-                inner.push_cancel(index);
+                let _ = inner.push_cancel(index);
             }
         }
     }
@@ -1751,6 +1779,8 @@ impl UringInner {
     /// Let the op at `index` finish when the driver shuts down, see
     /// `MaybeFdLifecycle::set_finish_on_shutdown`.
     pub(crate) fn finish_on_shutdown(this: &Rc<UnsafeCell<UringInner>>, index: usize) {
+        // SAFETY: called from an op's method, never while the driver state is borrowed (as
+        // every `this.get()` of the op entry points).
         let inner = unsafe { &mut *this.get() };
         if let Some(mut slot) = inner.ops.slab.get(index) {
             slot.set_finish_on_shutdown();
@@ -1825,7 +1855,7 @@ impl UringInner {
 
     pub(crate) unsafe fn cancel_op(this: &Rc<UnsafeCell<UringInner>>, index: usize) {
         let inner = &mut *this.get();
-        inner.push_cancel(index);
+        let _ = inner.push_cancel(index);
     }
 
     /// Next CQE of the multishot op at `index`, see `Ref::poll_multi`.
@@ -1889,7 +1919,7 @@ impl UringInner {
         let inner = unsafe { &mut *this.get() };
         if let Some(slot) = inner.ops.slab.get(index) {
             if !slot.drop_multi(data) {
-                inner.push_cancel(index);
+                let _ = inner.push_cancel(index);
             }
         }
     }
@@ -1997,16 +2027,30 @@ impl UringInner {
     }
 
     /// Push an `AsyncCancel` for each in-flight op that has none from the shutdown yet (with
-    /// `all`, those marked to finish too), and for the eventfd read or futex wait.
-    fn cancel_in_flight(&mut self, all: bool) {
+    /// `force`, also for those that have one), skipping those marked to finish unless `all`;
+    /// a chain on one slot gets one per member. And one for the eventfd read or futex wait. A
+    /// cancel that could not be pushed (full SQ) is tried again by the next call.
+    fn cancel_in_flight(&mut self, all: bool, force: bool) {
         let mut targets = Vec::new();
         self.ops.slab.for_each_mut(|index, slot| {
-            if slot.kernel_owned() && (all || !slot.finish_on_shutdown()) && slot.mark_cancelled() {
-                targets.push(index);
+            if slot.kernel_owned()
+                && (all || !slot.finish_on_shutdown())
+                && (slot.mark_cancelled() || force)
+            {
+                targets.push((index, slot.shared_members()));
             }
         });
-        for index in targets {
-            self.push_cancel(index);
+        for (index, members) in targets {
+            let pushed = if members > 1 {
+                self.push_cancel_shared(index, members)
+            } else {
+                self.push_cancel(index)
+            };
+            if !pushed {
+                if let Some(mut slot) = self.ops.slab.get(index) {
+                    slot.unmark_cancelled();
+                }
+            }
         }
         #[cfg(feature = "sync")]
         if self.waker_op_in_flight() && self.reserve_sqe().is_ok() {
@@ -2038,6 +2082,14 @@ impl UringInner {
     /// Drain the ring, see the impl docs. Called by [`IoUringDriver::drop`], which holds an `Rc`
     /// of the driver, so the drops below cannot free it.
     fn shutdown(this: &Rc<UnsafeCell<UringInner>>, runtime: usize) {
+        // The whole drain runs with this runtime's wakes dropped: the wakers it took, and any
+        // wake a drop below causes (a `SharedFd` notifying a `close()` waiter, a `BufRing`
+        // handing a buffer back to a waiting task, ...) would otherwise schedule a task on a
+        // runtime that is gone (a panic without `sync`).
+        crate::task::drop_wakes_of(runtime, || Self::shutdown_inner(this));
+    }
+
+    fn shutdown_inner(this: &Rc<UnsafeCell<UringInner>>) {
         let start = std::time::Instant::now();
         // Wakers of in-flight ops marked to finish: kept (with their tasks) until those finish.
         let mut held = Vec::new();
@@ -2064,27 +2116,28 @@ impl UringInner {
             // Drop the parked tasks (and with them their futures, ops and handles) and the data
             // of the ops that completed. These drops call back into the driver.
             let dropped = !wakers.is_empty();
-            // Woken with this runtime's wakes dropped: a task waker just goes, and a waker
-            // that forwards (a readiness poll's waiter list) lets go of the task wakers it
-            // holds, which a plain drop of it would not.
-            crate::task::drop_wakes_of(runtime, || {
-                for waker in wakers.drain(..) {
-                    waker.wake();
-                }
-            });
+            // Woken (this runtime's wakes are dropped, see `shutdown`): a task waker just goes,
+            // and a waker that forwards (a readiness poll's waiter list) lets go of the task
+            // wakers it holds, which a plain drop of it would not.
+            for waker in wakers.drain(..) {
+                waker.wake();
+            }
+            let dropped = crate::task::flush_dropped_wakes() || dropped;
             let deferred = {
                 // SAFETY: as above.
                 !unsafe { &*this.get() }.deferred.is_empty()
             };
             drop_deferred(this);
+            let dropped = crate::task::flush_dropped_wakes() || dropped;
             if all == 0 && !dropped && !deferred {
                 break;
             }
             // SAFETY: as above.
             let inner = unsafe { &mut *this.get() };
-            inner.cancel_in_flight(cancel_all_since.is_some());
+            inner.cancel_in_flight(cancel_all_since.is_some(), false);
             if let Some(since) = cancel_all_since {
                 if since.elapsed() >= SHUTDOWN_CANCEL_WAIT {
+                    inner.drain_timed_out = true;
                     trace!(
                         "MONOIO DEBUG[IoUringDriver]: {} ops still in flight at shutdown, leaked",
                         all
@@ -2107,15 +2160,29 @@ impl UringInner {
     ///
     /// No `Rc` of the driver is left, so the drops here cannot reach it.
     fn final_drain(&mut self) {
+        let runtime = self.runtime_id;
+        crate::task::drop_wakes_of(runtime, || self.final_drain_inner());
+    }
+
+    fn final_drain_inner(&mut self) {
         let mut wakers = Vec::new();
         self.take_wakers(&mut Vec::new(), &mut wakers);
+        // Every op gets a cancel once more (one the shutdown pushed may have been lost, or the
+        // op was dropped after it). If the shutdown already waited out its deadline, there is
+        // no second wait: what is in flight is leaked at once.
+        let mut force = true;
         let start = std::time::Instant::now();
         loop {
             let (all, _) = self.in_flight();
             if all == 0 && !self.waker_op_in_flight() {
                 break;
             }
-            if start.elapsed() >= SHUTDOWN_CANCEL_WAIT {
+            if self.drain_timed_out || start.elapsed() >= SHUTDOWN_CANCEL_WAIT {
+                if force {
+                    // For the kernel's own cleanup; the memory is leaked below anyway.
+                    self.cancel_in_flight(true, true);
+                    let _ = self.submit();
+                }
                 let mut leak = Vec::new();
                 self.ops.slab.for_each_mut(|index, slot| {
                     if slot.kernel_owned() {
@@ -2131,13 +2198,25 @@ impl UringInner {
                         std::mem::forget(slot.remove());
                     }
                 }
+                // The eventfd read writes into this box: leak it too if the read is still on.
+                #[cfg(feature = "sync")]
+                if self.eventfd_installed {
+                    std::mem::forget(std::mem::replace(
+                        &mut self.eventfd_read_dst,
+                        Box::new([0; 8]),
+                    ));
+                }
                 break;
             }
-            self.cancel_in_flight(true);
+            self.cancel_in_flight(true, force);
+            force = false;
             self.wait_cqes(SHUTDOWN_POLL);
         }
         drop(std::mem::take(&mut self.deferred));
-        drop(wakers);
+        // Woken, as in the shutdown (this runtime's wakes are dropped).
+        for waker in wakers {
+            waker.wake();
+        }
     }
 }
 

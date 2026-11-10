@@ -65,6 +65,11 @@ impl Meta {
     const FINISH: u8 = 2;
     /// The driver's shutdown pushed a cancel for the op.
     const CANCELLED: u8 = 4;
+    /// Bits 3..8: the number of SQEs of a chain on this one slot (`send_then_recv`, a
+    /// skip-shape chain), 0 for a plain op. Its members have tagged `user_data`, so cancelling
+    /// it takes one cancel per member.
+    const MEMBERS_SHIFT: u8 = 3;
+    const MEMBERS_MAX: usize = (u8::MAX >> Self::MEMBERS_SHIFT) as usize;
 
     #[inline]
     fn is_fd(self) -> bool {
@@ -353,6 +358,29 @@ impl MaybeFdLifecycle {
     /// See [`set_finish_on_shutdown`](Self::set_finish_on_shutdown).
     pub(crate) fn finish_on_shutdown(&self) -> bool {
         self.lifecycle.meta().bits & Meta::FINISH != 0
+    }
+
+    /// Record that this slot carries a chain of `members` SQEs (see `Meta::MEMBERS_SHIFT`). A
+    /// chain longer than the field holds is recorded as 0 (cancelled by its last member only).
+    pub(crate) fn set_shared_members(&mut self, members: usize) {
+        let members = if members <= Meta::MEMBERS_MAX {
+            members as u8
+        } else {
+            0
+        };
+        let meta = self.lifecycle.meta_mut();
+        meta.bits =
+            (meta.bits & ((1 << Meta::MEMBERS_SHIFT) - 1)) | (members << Meta::MEMBERS_SHIFT);
+    }
+
+    /// The number of SQEs of a chain on this slot, 0 for a plain op.
+    pub(crate) fn shared_members(&self) -> usize {
+        (self.lifecycle.meta().bits >> Meta::MEMBERS_SHIFT) as usize
+    }
+
+    /// Undo [`mark_cancelled`](Self::mark_cancelled) (the cancel could not be pushed).
+    pub(crate) fn unmark_cancelled(&mut self) {
+        self.lifecycle.meta_mut().bits &= !Meta::CANCELLED;
     }
 
     /// Mark that the shutdown pushed a cancel for this op; `false` if it already had.
@@ -1573,6 +1601,26 @@ mod tests {
             assert_eq!(slab.get(key).unwrap().lifecycle.meta().is_fd(), is_fd);
             assert!(slab.get(key).unwrap().poll_op(&mut cx).is_ready());
         }
+
+        // Chain members share the bits with the marks without disturbing them.
+        let key = slab.insert(MaybeFdLifecycle::new(true, OpKind::Single));
+        assert_eq!(slab.get(key).unwrap().shared_members(), 0);
+        slab.get(key).unwrap().set_shared_members(2);
+        slab.get(key).unwrap().set_finish_on_shutdown();
+        assert!(slab.get(key).unwrap().mark_cancelled());
+        slab.get(key).unwrap().unmark_cancelled();
+        assert!(
+            slab.get(key).unwrap().mark_cancelled(),
+            "unmarked: marks again"
+        );
+        assert_eq!(slab.get(key).unwrap().shared_members(), 2);
+        assert!(slab.get(key).unwrap().finish_on_shutdown());
+        assert!(slab.get(key).unwrap().lifecycle.meta().is_fd());
+        slab.get(key)
+            .unwrap()
+            .set_shared_members(Meta::MEMBERS_MAX + 1);
+        assert_eq!(slab.get(key).unwrap().shared_members(), 0);
+        assert!(slab.get(key).unwrap().finish_on_shutdown());
     }
 
     struct Counting(std::rc::Rc<std::cell::Cell<usize>>);
