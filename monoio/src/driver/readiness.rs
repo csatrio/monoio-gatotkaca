@@ -310,6 +310,37 @@ impl ScheduledIo {
         }
     }
 
+    /// A file whose readiness starts empty, as tokio's fresh registration: nothing is assumed,
+    /// every wait (`poll_*_ready` too) arms the poll and waits for what the kernel reports.
+    pub(crate) fn new_empty() -> Self {
+        Self {
+            state: AtomicU32::new(Ready::EMPTY.with_tick(1).to_packed()),
+            read: Dir::new(),
+            write: Dir::new(),
+        }
+    }
+
+    /// Set the bits of `ready` as real readiness (tokio's `assume_ready`: the first syscall of
+    /// a connected socket is tried before the kernel's first event; a wrong guess costs one
+    /// `WouldBlock`, which clears it). Bits of a direction still flagged as assumed become
+    /// kernel-like: `readable()` sees them too.
+    pub(crate) fn assume_ready(&self, ready: Ready) {
+        self.update(|cur| {
+            let tick = if cur.tick() >= TICK_MAX {
+                1
+            } else {
+                cur.tick() + 1
+            };
+            let mut new = cur;
+            for dir in [Direction::Read, Direction::Write] {
+                if !(ready & dir.mask()).is_empty() {
+                    new = new.without_flags(dir.assumed_flag());
+                }
+            }
+            Some((new | ready).with_tick(tick))
+        });
+    }
+
     #[inline]
     fn dir(&self, dir: Direction) -> &Dir {
         match dir {

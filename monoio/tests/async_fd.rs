@@ -78,6 +78,31 @@ async fn poll_ready_fresh_is_optimistic() {
 }
 
 #[monoio::test(timer_enabled = true)]
+async fn unassumed_waits_and_assume_ready_is_real() {
+    let (a, mut b) = pair();
+    let a = AsyncFd::new_unassumed(a).unwrap();
+    // Nothing assumed: `poll_read_ready` waits for the kernel too, `try_io` sees nothing.
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(a.poll_read_ready(&mut cx).is_pending());
+    assert_eq!(
+        a.try_io(Interest::READABLE, |_| Ok(())).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    b.write_all(b"x").unwrap();
+    let g = timeout(LONG, a.readable()).await.unwrap().unwrap();
+    assert!(g.ready().is_readable());
+    drop(g);
+
+    // `assume_ready` makes the bits real: `readable()` resolves at once, and a clear removes it.
+    let (c, _d) = pair();
+    let c = AsyncFd::new_unassumed(c).unwrap();
+    c.assume_ready(Ready::READABLE | Ready::WRITABLE);
+    let mut g = timeout(LONG, c.readable()).await.unwrap().unwrap();
+    g.clear_ready();
+    assert_not_readable(&c).await;
+}
+
+#[monoio::test(timer_enabled = true)]
 async fn clear_ready_waits_again() {
     let (a, mut b) = pair();
     let a = AsyncFd::new(a).unwrap();

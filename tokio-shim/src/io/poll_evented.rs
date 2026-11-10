@@ -16,9 +16,10 @@
 //! - one unit of coop budget per ready poll (the engine's `poll_*_ready` and `async_io` take it).
 //!
 //! Differences from tokio: nothing is registered at construction (the first wait arms the poll on the
-//! current monoio runtime's ring), a fresh registration reports `READABLE | WRITABLE` to the `poll_*`
-//! and `try_io` paths (the first syscall is tried at once; `assume_ready` is therefore a no-op), and
-//! `Interest::PRIORITY` is `ErrorKind::Unsupported` (see `io/engine.rs`).
+//! current monoio runtime's ring, which reports the current state at once), and
+//! `Interest::PRIORITY` is `ErrorKind::Unsupported` (see `io/engine.rs`). As in tokio a fresh
+//! registration has empty readiness (`AsyncFd::new_unassumed`); only `assume_ready` (accepted and
+//! connected sockets, `pair()`) makes the first syscall be tried before an event.
 
 use std::fmt;
 use std::io;
@@ -27,7 +28,7 @@ use std::os::fd::AsRawFd;
 use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::task::{ready, Context, Poll};
 
-use crate::io::engine::to_engine_interest;
+use crate::io::engine::{to_engine_interest, to_engine_ready};
 use crate::io::{interest::Interest, ready::Ready, ReadBuf};
 
 /// The readiness a poll observed: the shim's `Ready` for the vendored code (`event.ready`) and the
@@ -61,11 +62,10 @@ impl<E: AsRawFd> Registration<E> {
         self.fd.clear_readiness(event.engine);
     }
 
-    /// tokio sets `ready` after a non-blocking `connect`/`pair` so the first syscall is tried before
-    /// the driver's first event. The engine already starts every registration as
-    /// `READABLE | WRITABLE` for the `poll_*`/`try_io` paths, so there is nothing to do.
+    /// tokio sets `ready` after a non-blocking `connect`/`pair`/`accept` so the first syscall is
+    /// tried before the driver's first event (all paths, `readable()` and `async_io` included).
     pub(crate) fn assume_ready(&self, ready: Ready) {
-        let _ = ready;
+        self.fd.assume_ready(to_engine_ready(ready));
     }
 
     /// Poll read readiness (`READABLE`, `READ_CLOSED`, `ERROR`). Last poller wins.
@@ -151,7 +151,7 @@ impl<E: AsRawFd> PollEvented<E> {
     pub(crate) fn new(io: E) -> io::Result<Self> {
         Ok(PollEvented {
             registration: Registration {
-                fd: monoio::io::AsyncFd::new(io)?,
+                fd: monoio::io::AsyncFd::new_unassumed(io)?,
             },
         })
     }

@@ -100,6 +100,29 @@ impl<T: AsRawFd> AsyncFd<T> {
         Ok(Self::build(inner))
     }
 
+    /// Like [`new`](Self::new), but the readiness starts empty, as in tokio: nothing is
+    /// assumed, so [`poll_read_ready`](Self::poll_read_ready) and
+    /// [`poll_write_ready`](Self::poll_write_ready) too wait for what the kernel reports
+    /// (the poll reports the current state at once when armed). For fds where a first
+    /// syscall would give a wrong answer (a FIFO with no writer reads EOF). Use
+    /// [`assume_ready`](Self::assume_ready) to try the first syscall of a connected socket.
+    #[inline]
+    pub fn new_unassumed(inner: T) -> io::Result<Self> {
+        let mut fd = Self::build(inner);
+        fd.io = ScheduledIo::new_empty();
+        Ok(fd)
+    }
+
+    /// Set `ready` as real readiness (tokio's `assume_ready`), e.g. `READABLE | WRITABLE` on a
+    /// just-connected socket so its first syscall is tried before the kernel's first event.
+    /// A wrong guess costs one `WouldBlock`, which clears it. `readable()`/`writable()` see
+    /// these bits too. Meant to be called right after construction: it does not wake a
+    /// task already waiting.
+    #[inline]
+    pub fn assume_ready(&self, ready: Ready) {
+        self.io.assume_ready(ready);
+    }
+
     fn build(inner: T) -> Self {
         Self {
             io: ScheduledIo::new(),

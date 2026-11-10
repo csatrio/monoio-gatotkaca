@@ -41,10 +41,12 @@
 //! - **Lazy registration.** Nothing is registered when a socket is created: constructors such as
 //!   `from_std`, `pair` or `bind` work outside a runtime, and the first readiness wait arms the
 //!   poll on the current monoio runtime's ring (it panics there without one).
-//! - **Optimistic initial readiness.** A fresh socket reports `READABLE | WRITABLE` to its
-//!   `poll_*` and `try_*` paths, so the first syscall is tried at once (tokio's `assume_ready`
-//!   is a no-op). `ready()`/`readable()`/`writable()` wait for what the kernel reports, and
-//!   `TcpStream::connect` waits for the kernel's writability before checking `SO_ERROR`.
+//! - **Empty initial readiness, as tokio.** A fresh registration has no readiness: the first
+//!   wait (`poll_*`, `readable()`, `async_io`) arms the poll, which reports the current state at
+//!   once. Accepted and connected sockets and `pair()`s `assume_ready` (tokio's rule), so their
+//!   first syscall is tried without a wait. `try_io` never arms anything: it sees only what a
+//!   prior wait folded (tokio's epoll registration would deliver the initial event after a
+//!   yield). `TcpStream::connect` waits for the kernel's writability before checking `SO_ERROR`.
 //! - **No `Interest::PRIORITY`**: `ready(Interest::PRIORITY)` & co. return
 //!   `ErrorKind::Unsupported` (io_uring poll completions cannot tell `POLLPRI` apart).
 //! - **Host name resolution** (`lookup_host`, `connect("host:port")`, …) runs `getaddrinfo` on a
