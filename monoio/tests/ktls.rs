@@ -773,3 +773,235 @@ fn keyupdate_pipelined_behind_finished() {
         join(client).await;
     });
 }
+
+// ---- TLS 1.2 AES-GCM explicit nonces ----
+
+/// Logs every byte the client pulls from the socket.
+struct Tap<'a> {
+    sock: &'a mut std::net::TcpStream,
+    log: &'a mut Vec<u8>,
+}
+
+impl Read for Tap<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.sock.read(buf)?;
+        self.log.extend_from_slice(&buf[..n]);
+        Ok(n)
+    }
+}
+
+/// Explicit nonces (first 8 body bytes) of the server's encrypted records: everything after
+/// its change_cipher_spec.
+fn tls12_explicit_nonces(wire: &[u8]) -> Vec<[u8; 8]> {
+    let mut out = Vec::new();
+    let mut encrypted = false;
+    let mut at = 0;
+    while at + 5 <= wire.len() {
+        let ty = wire[at];
+        let len = u16::from_be_bytes([wire[at + 3], wire[at + 4]]) as usize;
+        let body = &wire[at + 5..at + 5 + len];
+        if encrypted {
+            out.push(body[..8].try_into().unwrap());
+        }
+        if ty == 20 {
+            encrypted = true;
+        }
+        at += 5 + len;
+    }
+    assert_eq!(at, wire.len(), "trailing partial record");
+    out
+}
+
+fn gcm_nonces_unique(suite: SupportedCipherSuite) {
+    const WRITES: usize = 20;
+    let ccfg = client_config(suite);
+    run(async move {
+        let (tcp, client) = accept_with(move |addr| {
+            let mut c = Client::connect(addr, ccfg);
+            let mut wire = Vec::new();
+            let mut got = Vec::new();
+            loop {
+                while c.conn.wants_write() {
+                    c.conn.write_tls(&mut c.sock).unwrap();
+                }
+                let mut b = [0u8; 4096];
+                match c.conn.reader().read(&mut b) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        got.extend_from_slice(&b[..n]);
+                        continue;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => panic!("{e}"),
+                }
+                let mut tap = Tap {
+                    sock: &mut c.sock,
+                    log: &mut wire,
+                };
+                c.conn.read_tls(&mut tap).unwrap();
+                c.conn.process_new_packets().unwrap();
+            }
+            let want: Vec<u8> = (0..WRITES)
+                .flat_map(|i| format!("message {i:02}\n").into_bytes())
+                .collect();
+            assert_eq!(got, want);
+            let nonces = tls12_explicit_nonces(&wire);
+            // Finished + one record per write + close_notify.
+            assert!(nonces.len() >= WRITES + 2, "{} records", nonces.len());
+            let mut uniq = nonces.clone();
+            uniq.sort();
+            uniq.dedup();
+            assert_eq!(
+                uniq.len(),
+                nonces.len(),
+                "repeated GCM nonce: {nonces:02x?}"
+            );
+        })
+        .await;
+        let mut s = tcp.into_ktls(Arc::new(server_config(suite))).await.unwrap();
+        for i in 0..WRITES {
+            s.write_all(format!("message {i:02}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        s.shutdown().await.unwrap();
+        join(client).await;
+    });
+}
+
+/// The kernel's TLS 1.2 GCM explicit nonce counts from the Finished's: no nonce repeats under
+/// the server's key (the Finished and every kernel record).
+#[test]
+fn tls12_gcm_explicit_nonces_unique() {
+    gcm_nonces_unique(cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256);
+    gcm_nonces_unique(cs::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384);
+}
+
+// ---- close with a full send buffer ----
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CloseKind {
+    /// `shutdown()` then drop at once.
+    ShutdownDrop,
+    /// Drop without `shutdown()`.
+    Drop,
+    /// `shutdown()`, keep the stream 500 ms, drop.
+    ShutdownLinger,
+}
+
+fn setsockopt_int(fd: i32, opt: i32, val: i32) {
+    use monoio::uring::libc;
+    // SAFETY: an int option on a valid socket fd; `val` outlives the call.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            opt,
+            &val as *const i32 as *const libc::c_void,
+            std::mem::size_of::<i32>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+}
+
+fn full_send_buffer_close(suite: SupportedCipherSuite, kind: CloseKind) {
+    use std::os::fd::AsRawFd;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const LEN: usize = 4 << 20;
+    /// Left unread while the server closes; must fit in what the path buffers.
+    const TAIL: usize = 64 << 10;
+    let data = xorshift(0x4242_4242_1357_9bdf, LEN);
+    let ccfg = client_config(suite);
+    let done = Arc::new(AtomicBool::new(false));
+    run(async move {
+        let (tcp, client) = accept_with({
+            let data = data.clone();
+            let done = done.clone();
+            move |addr| {
+                let mut c = Client::connect(addr, ccfg);
+                setsockopt_int(c.sock.as_raw_fd(), monoio::uring::libc::SO_RCVBUF, 64 << 10);
+                c.handshake().unwrap();
+                // Don't read for a while: the server's send path fills up.
+                thread::sleep(Duration::from_millis(300));
+                let mut got = vec![0u8; LEN];
+                let mut n = 0;
+                // Read all but a tail, then stop until the server has written everything,
+                // closed and dropped: the close happens with the path full.
+                while n < LEN - TAIL {
+                    let k = c.read_some(&mut got[n..LEN - TAIL]).unwrap();
+                    assert!(k > 0, "{kind:?}: EOF at {n}");
+                    n += k;
+                }
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !done.load(Ordering::Acquire) {
+                    assert!(Instant::now() < deadline, "{kind:?}: server never finished");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                thread::sleep(Duration::from_millis(50));
+                let end = loop {
+                    if n == LEN {
+                        break c.read_some(&mut [0u8; 16]);
+                    }
+                    match c.read_some(&mut got[n..]) {
+                        Ok(0) => break Ok(0),
+                        Ok(k) => n += k,
+                        Err(e) => break Err(e),
+                    }
+                };
+                assert_eq!(n, LEN, "{kind:?}: got {n} of {LEN} bytes, then {end:?}");
+                assert!(got == data, "{kind:?}: data differs");
+                match kind {
+                    CloseKind::Drop => {}
+                    _ => assert_eq!(end.unwrap(), 0, "{kind:?}: no clean close_notify EOF"),
+                }
+            }
+        })
+        .await;
+        setsockopt_int(tcp.as_raw_fd(), monoio::uring::libc::SO_SNDBUF, 16 << 10);
+        let mut s = tcp.into_ktls(Arc::new(server_config(suite))).await.unwrap();
+        s.write_all(&data).await.unwrap();
+        match kind {
+            CloseKind::ShutdownDrop => s.shutdown().await.unwrap(),
+            CloseKind::Drop => {}
+            CloseKind::ShutdownLinger => {
+                s.shutdown().await.unwrap();
+                monoio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+        drop(s);
+        done.store(true, Ordering::Release);
+        join(client).await;
+    });
+}
+
+/// `write_all` into a full send buffer, then close: the peer must still get every byte (and
+/// the close_notify after them).
+#[test]
+fn shutdown_after_full_send_buffer_loses_nothing() {
+    for suite in [
+        cs::TLS13_AES_128_GCM_SHA256,
+        cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+    ] {
+        full_send_buffer_close(suite, CloseKind::ShutdownDrop);
+    }
+}
+
+#[test]
+fn drop_after_full_send_buffer_loses_nothing() {
+    for suite in [
+        cs::TLS13_AES_128_GCM_SHA256,
+        cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+    ] {
+        full_send_buffer_close(suite, CloseKind::Drop);
+    }
+}
+
+#[test]
+fn shutdown_linger_after_full_send_buffer_loses_nothing() {
+    for suite in [
+        cs::TLS13_AES_128_GCM_SHA256,
+        cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+    ] {
+        full_send_buffer_close(suite, CloseKind::ShutdownLinger);
+    }
+}

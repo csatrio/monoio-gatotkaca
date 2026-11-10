@@ -83,17 +83,18 @@ impl CryptoInfo {
             cipher_type: cipher.to_kernel(),
         };
         let rec_seq = seq.to_be_bytes();
+        let gcm_iv = gcm_explicit_iv(version, iv, seq);
         let mut out = Self::zeroed_layout(cipher, info);
         match &mut out.inner {
             Inner::Aes128Gcm(c) => {
                 c.salt.copy_from_slice(&iv[..4]);
-                c.iv.copy_from_slice(&iv[4..]);
+                c.iv = gcm_iv;
                 c.key.copy_from_slice(key);
                 c.rec_seq = rec_seq;
             }
             Inner::Aes256Gcm(c) => {
                 c.salt.copy_from_slice(&iv[..4]);
-                c.iv.copy_from_slice(&iv[4..]);
+                c.iv = gcm_iv;
                 c.key.copy_from_slice(key);
                 c.rec_seq = rec_seq;
             }
@@ -239,6 +240,25 @@ impl std::fmt::Debug for CryptoInfo {
             .field("version", &format_args!("{:#06x}", h.version))
             .field("cipher_type", &h.cipher_type)
             .finish_non_exhaustive()
+    }
+}
+
+/// The 8-byte `iv` field of an AES-GCM crypto_info.
+///
+/// TLS 1.3: the static iv tail; the kernel XORs the record sequence into it, as rustls does.
+///
+/// TLS 1.2: the kernel does not XOR: it sends `iv` as the record's explicit nonce and adds 1 per
+/// record. rustls built its 1.2 nonces as `iv_tail XOR s` for the records `s < seq` it already
+/// sent (the Finished at least), so handing over `iv_tail` itself would make the kernel's first
+/// record reuse the Finished's nonce under the same key. `iv_tail + seq` is above every
+/// `iv_tail XOR s` with `s < seq` (XOR with `s` adds at most `s`), so no nonce repeats. (RX takes the
+/// explicit nonce from the wire and ignores this field.)
+fn gcm_explicit_iv(version: KtlsVersion, iv: &[u8], seq: u64) -> [u8; 8] {
+    let mut tail = [0u8; 8];
+    tail.copy_from_slice(&iv[4..12]);
+    match version {
+        KtlsVersion::Tls13 => tail,
+        KtlsVersion::Tls12 => u64::from_be_bytes(tail).wrapping_add(seq).to_be_bytes(),
     }
 }
 
@@ -567,7 +587,12 @@ mod tests {
         for v in KtlsVersion::ALL {
             let info = CryptoInfo::from_parts(v, KtlsCipher::Aes128Gcm, &key, &IV, seq).unwrap();
             let mut want = header(v, KtlsCipher::Aes128Gcm);
-            want.extend_from_slice(&IV[4..]); // iv
+            // iv: TLS 1.3 the iv tail; TLS 1.2 the explicit nonce of the next record,
+            // tail (05..0c) + seq as a BE u64.
+            match v {
+                KtlsVersion::Tls13 => want.extend_from_slice(&IV[4..]),
+                KtlsVersion::Tls12 => want.extend_from_slice(&[6, 8, 10, 12, 14, 16, 18, 20]),
+            }
             want.extend_from_slice(&key); // key
             want.extend_from_slice(&IV[..4]); // salt
             want.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]); // rec_seq BE
@@ -609,7 +634,11 @@ mod tests {
                 (Some(v), KtlsCipher::Aes256Gcm)
             );
             let mut want = header(v, KtlsCipher::Aes256Gcm);
-            want.extend_from_slice(&IV[4..]);
+            match v {
+                KtlsVersion::Tls13 => want.extend_from_slice(&IV[4..]),
+                // tail + 7
+                KtlsVersion::Tls12 => want.extend_from_slice(&[5, 6, 7, 8, 9, 10, 11, 19]),
+            }
             want.extend_from_slice(&key32());
             want.extend_from_slice(&IV[..4]);
             want.extend_from_slice(&seq.to_be_bytes());
