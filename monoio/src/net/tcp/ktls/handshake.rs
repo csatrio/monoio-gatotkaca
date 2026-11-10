@@ -5,11 +5,14 @@
 //! - every handshake record rustls produced (including TLS 1.3 NewSessionTickets) is fully
 //!   written to the socket before the keys move: rustls only reports `WriteTraffic` once its
 //!   outgoing queue is empty, and the conversion happens only in that state;
-//! - the userspace input ends exactly on a record boundary: records already read past the client
-//!   Finished (a pipelined request) are decrypted by rustls into a plaintext prefix, and a
-//!   partial record at the end of the buffer is completed by reading exactly its missing bytes,
-//!   never more. The kernel then starts at the next record, with the sequence numbers rustls
-//!   reports (`ExtractedSecrets`), which already count the records decrypted here;
+//! - no read crosses a record boundary: each read asks for the rest of the current record's
+//!   header or body only (a [`RecordFramer`] tracks it from the raw bytes), so the handshake
+//!   stops right after the record that completes it (the client Finished). Everything the client
+//!   sent behind it (a pipelined request, a KeyUpdate, close_notify) stays in the socket for the
+//!   kernel, which starts at the next record with the sequence numbers rustls reports
+//!   (`ExtractedSecrets`). Reading past Finished would let rustls handle such records in
+//!   userspace; for a KeyUpdate its reply would then be lost (rustls parks it outside the queue
+//!   `dangerous_into_kernel_connection` checks). Cost: two `recv`s per client record;
 //! - `TCP_ULP "tls"` is set before the handshake (a socket without keys behaves as plain TCP),
 //!   so a missing module is found while a fallback to userspace TLS is still possible.
 //!
@@ -214,6 +217,11 @@ impl TcpStream {
             Err(e) => return Err(KtlsError::before_handshake(tls_err(e), self)),
         };
         if let Err(e) = sys::set_ulp_tls(self.as_raw_fd()) {
+            // ENOTCONN: the peer is already gone; userspace TLS can't do better, so this is a
+            // plain failure, not a fallback.
+            if e.raw_os_error() == Some(libc::ENOTCONN) {
+                return Err(KtlsError::failed(e));
+            }
             return Err(KtlsError::before_handshake(e, self));
         }
         Handshake::new(self, conn)
@@ -236,8 +244,50 @@ struct Handshake {
     outgoing: Vec<u8>,
     out_len: usize,
     prefix: Vec<u8>,
+    framer: RecordFramer,
     sni: Sni,
     peer_closed: bool,
+}
+
+/// Where the raw input stands relative to TLS record boundaries, from the bytes as read (rustls
+/// rewrites the buffered bytes in place, so they can't be re-parsed later).
+#[derive(Debug, Default)]
+struct RecordFramer {
+    header: [u8; RECORD_HEADER],
+    header_len: usize,
+    body_left: usize,
+}
+
+impl RecordFramer {
+    /// Bytes to read next without crossing a record boundary.
+    fn want(&self) -> usize {
+        if self.body_left > 0 {
+            self.body_left
+        } else {
+            RECORD_HEADER - self.header_len
+        }
+    }
+
+    /// Whether the input read so far ends on a record boundary.
+    fn at_boundary(&self) -> bool {
+        self.body_left == 0 && self.header_len == 0
+    }
+
+    /// Account bytes just read; `bytes.len() <= self.want()`.
+    fn feed(&mut self, bytes: &[u8]) {
+        debug_assert!(bytes.len() <= self.want());
+        if self.body_left > 0 {
+            self.body_left -= bytes.len();
+            return;
+        }
+        let end = self.header_len + bytes.len();
+        self.header[self.header_len..end].copy_from_slice(bytes);
+        self.header_len = end;
+        if end == RECORD_HEADER {
+            self.body_left = u16::from_be_bytes([self.header[3], self.header[4]]) as usize;
+            self.header_len = 0;
+        }
+    }
 }
 
 impl Handshake {
@@ -249,6 +299,7 @@ impl Handshake {
             outgoing: vec![0; OUTGOING_CAP],
             out_len: 0,
             prefix: Vec::new(),
+            framer: RecordFramer::default(),
             sni: Sni::Pending,
             peer_closed: false,
         }
@@ -275,16 +326,16 @@ impl Handshake {
             }
             let UnbufferedStatus { mut discard, state } =
                 self.conn.process_tls_records(&mut self.incoming);
-            let mut need_read = None;
+            let mut need_read = false;
             let mut transmit = false;
             let mut done = false;
             match state.map_err(tls_err)? {
                 ConnectionState::ReadTraffic(mut traffic) => {
+                    // Not expected (reads stop at the Finished record); kept so that plaintext
+                    // is never lost if rustls ever reports some.
                     while let Some(record) = traffic.next_record() {
                         let record = record.map_err(tls_err)?;
                         discard += record.discard;
-                        // The one accepted copy of kTLS: plaintext that arrived with the
-                        // handshake (bounded by one input buffer, once per connection).
                         self.prefix.extend_from_slice(record.payload);
                     }
                 }
@@ -307,12 +358,12 @@ impl Handshake {
                     tx.done();
                     transmit = true;
                 }
-                ConnectionState::BlockedHandshake => need_read = Some(None),
+                ConnectionState::BlockedHandshake => need_read = true,
                 ConnectionState::WriteTraffic(_) => {
                     // No complete record left in the input. In TLS 1.3 the server may already
                     // send before the client Finished arrived: wait for the handshake to end.
                     if self.conn.is_handshaking() {
-                        need_read = Some(None);
+                        need_read = true;
                     } else {
                         done = true;
                     }
@@ -348,6 +399,11 @@ impl Handshake {
                 }
             }
             if discard > 0 {
+                if let Sni::Pending = self.sni {
+                    // rustls consumed input before the whole ClientHello was here to parse: the
+                    // raw hello is gone, so no SNI rather than a guess.
+                    self.sni = Sni::Done(None);
+                }
                 self.incoming.drain(..discard);
             }
             if transmit {
@@ -360,33 +416,20 @@ impl Handshake {
                     self.incoming.clear();
                     return Ok(());
                 }
-                match self.missing_to_boundary() {
-                    0 => return Ok(()),
-                    n => need_read = Some(Some(n)),
+                if self.framer.at_boundary() {
+                    return Ok(());
                 }
+                // Unreachable with record-sized reads; finish the record for the kernel anyway.
+                need_read = true;
             }
-            if let Some(limit) = need_read {
-                self.read_in(limit).await?;
+            if need_read {
+                self.read_in().await?;
             }
         }
     }
 
-    /// Bytes still missing for the partial record at the end of the input (0: none).
-    fn missing_to_boundary(&self) -> usize {
-        let have = self.incoming.len();
-        if have == 0 {
-            return 0;
-        }
-        if have < RECORD_HEADER {
-            return RECORD_HEADER - have;
-        }
-        let body = u16::from_be_bytes([self.incoming[3], self.incoming[4]]) as usize;
-        (RECORD_HEADER + body).saturating_sub(have)
-    }
-
-    /// One read into the input buffer: up to its spare room, or exactly `limit` bytes' worth of
-    /// room when the read must stop at a record boundary.
-    async fn read_in(&mut self, limit: Option<usize>) -> io::Result<()> {
+    /// One read into the input buffer, never past the end of the current record.
+    async fn read_in(&mut self) -> io::Result<()> {
         let room = INCOMING_CAP - self.incoming.len();
         if room == 0 {
             return Err(io::Error::new(
@@ -394,7 +437,7 @@ impl Handshake {
                 "TLS record larger than the handshake buffer",
             ));
         }
-        let want = limit.map_or(room, |n| n.min(room));
+        let want = self.framer.want().min(room);
         let len = self.incoming.len();
         loop {
             let spare = &mut self.incoming.spare_capacity_mut()[..want];
@@ -409,6 +452,7 @@ impl Handshake {
                     // SAFETY: `try_recv_uninit` returned `n`: the kernel initialized the first
                     // `n` bytes of the spare capacity, and `n <= want <= spare capacity`.
                     unsafe { self.incoming.set_len(len + n) };
+                    self.framer.feed(&self.incoming[len..]);
                     return Ok(());
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.io.readable().await?,
@@ -650,6 +694,26 @@ mod tests {
             out.extend_from_slice(chunk);
         }
         out
+    }
+
+    #[test]
+    fn framer_never_reads_past_a_record() {
+        let mut f = RecordFramer::default();
+        assert!(f.at_boundary());
+        assert_eq!(f.want(), 5);
+        f.feed(&[22, 3, 1]);
+        assert_eq!(f.want(), 2);
+        assert!(!f.at_boundary());
+        f.feed(&[0x01, 0x00]);
+        assert_eq!(f.want(), 256);
+        f.feed(&[0; 200]);
+        assert_eq!(f.want(), 56);
+        f.feed(&[0; 56]);
+        assert!(f.at_boundary());
+        // An empty record ends at its header.
+        f.feed(&[23, 3, 3, 0, 0]);
+        assert!(f.at_boundary());
+        assert_eq!(f.want(), 5);
     }
 
     #[test]

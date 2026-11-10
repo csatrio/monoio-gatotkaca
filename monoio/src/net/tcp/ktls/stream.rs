@@ -3,8 +3,9 @@
 //!
 //! Data path: `recvmsg` straight into the caller's buffer (the kernel decrypts there) and
 //! `send`/`sendmsg` straight from the caller's slices (the kernel encrypts from them). Nothing is
-//! copied in userspace except the plaintext the handshake already decrypted (the prefix, once per
-//! connection) and the few bytes of control records.
+//! copied in userspace except the few bytes of control records. (The handshake stops reading at
+//! the client Finished, so application data never passes through userspace; the prefix below
+//! stays empty unless rustls ever hands back plaintext during the handshake.)
 //!
 //! Control records (`TLS_GET_RECORD_TYPE` cmsg) on the plain read path:
 //! - alert close_notify → end of stream (reads return 0 from then on);
