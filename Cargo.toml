@@ -5,6 +5,7 @@ members = [
     "monoio-macros",
     "tokio-shim",
     "tokio-shim-macros",
+    "tokio-shim-tests",
 
     # Internal
     "examples",
