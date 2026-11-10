@@ -207,10 +207,16 @@ where
         trace!("MONOIO DEBUG[Harness]:: wake_by_val");
         let owner_id = self.header().owner_id();
         if is_remote_task(owner_id) {
-            // The owner's driver is draining (it is being dropped): nobody will run the task,
-            // drop the reference instead (see `drop_wakes_of`).
+            // The owner's driver is draining (it is being dropped): nobody will run the task.
+            // Its reference is dropped later, at a point where no driver state is borrowed (see
+            // `drop_wakes_of`): dropping it here could free the task, and the ops its future
+            // owns call back into the driver that may be reaping right now.
             if wakes_dropped(owner_id) {
-                self.drop_reference();
+                let waker = super::waker::raw_waker::<T, S>(self.cell.cast::<Header>().as_ptr());
+                // SAFETY: the waker takes over the reference this call consumes (as on the
+                // remote path below).
+                let waker = unsafe { Waker::from_raw(waker) };
+                defer_waker_drop(waker);
                 return;
             }
             if self.header().state.transition_to_notified_without_submit() {
@@ -370,7 +376,8 @@ thread_local! {
 }
 
 /// Run `f` with every wake of a task of runtime `owner` on this thread dropping its waker
-/// instead of scheduling the task. For the shutdown drain of `owner`'s driver: it wakes the
+/// instead of scheduling the task (the reference a wake by value consumes is kept in a list and
+/// dropped at the end, or earlier by [`flush_dropped_wakes`]). For the shutdown drain of `owner`'s driver: it wakes the
 /// wakers it took out of its tables, so that wakers that forward to tasks (a readiness poll's
 /// waiter list, ...) let go of the task wakers they hold; there is no runtime to run the tasks,
 /// and a waker kept there would keep its task (and the task what it owns) alive forever.
@@ -385,8 +392,39 @@ pub(crate) fn drop_wakes_of<R>(owner: usize, f: impl FnOnce() -> R) -> R {
             let _ = WAKES_DROPPED.try_with(|w| w.set(self.0));
         }
     }
-    let _restore = Restore(WAKES_DROPPED.with(|w| w.replace(owner)));
-    f()
+    // `try_with`: also called from thread-local destructors (the default context's).
+    let _restore = Restore(WAKES_DROPPED.try_with(|w| w.replace(owner)).unwrap_or(0));
+    let out = f();
+    flush_dropped_wakes();
+    out
+}
+
+thread_local! {
+    /// Task references whose wakes were dropped, see [`drop_wakes_of`].
+    static DROPPED_WAKES: std::cell::RefCell<Vec<Waker>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn defer_waker_drop(waker: Waker) {
+    // If thread-local storage is going away (nothing else runs on this thread any more), the
+    // closure is not called and the waker is dropped with it.
+    let _ = DROPPED_WAKES.try_with(|v| v.borrow_mut().push(waker));
+}
+
+/// Drop the task references of the wakes dropped so far (see [`drop_wakes_of`]); call it only
+/// where no driver state is borrowed, since dropping a task drops its future. Repeats until
+/// none is left (a drop may wake more). Returns whether there were any.
+pub(crate) fn flush_dropped_wakes() -> bool {
+    let mut any = false;
+    loop {
+        let batch = DROPPED_WAKES
+            .try_with(|v| std::mem::take(&mut *v.borrow_mut()))
+            .unwrap_or_default();
+        if batch.is_empty() {
+            return any;
+        }
+        any = true;
+        drop(batch);
+    }
 }
 
 #[inline]

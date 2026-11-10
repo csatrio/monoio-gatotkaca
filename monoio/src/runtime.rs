@@ -87,6 +87,17 @@ pub(crate) struct Context {
     pub(crate) stats: crate::runtime_stats::StatsCell,
 }
 
+impl Drop for Context {
+    fn drop(&mut self) {
+        // The runtime's queued tasks (dropped after its driver drained, see `Runtime`). Their
+        // drops may wake other tasks of this runtime (an fd's `close()` waiter, a buffer
+        // waiter), with no runtime left to schedule them on: those wakes are dropped, as in the
+        // driver's drain.
+        let tasks = std::mem::take(&mut self.tasks);
+        crate::task::drop_wakes_of(self.thread_id, || drop(tasks));
+    }
+}
+
 impl Context {
     #[cfg(feature = "sync")]
     pub(crate) fn new(blocking_handle: crate::blocking::BlockingHandle) -> Self {
