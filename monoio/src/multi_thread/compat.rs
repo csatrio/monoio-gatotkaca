@@ -380,6 +380,7 @@ impl Builder {
             park: self.park_hooks(),
             name: self.name.clone(),
             kind,
+            timer: OnceLock::new(),
         })
     }
 
@@ -438,6 +439,9 @@ impl Builder {
         let user = self.on_start.clone();
         b = b.on_thread_start(move || {
             if let (Some(inner), Some(i)) = (weak.upgrade(), super::worker_index()) {
+                if let Some(timer) = crate::time::driver::Handle::try_current() {
+                    let _ = inner.timer.set(timer);
+                }
                 CONTEXT.with(|c| *c.borrow_mut() = Some((Handle { inner }, Role::Worker(i))));
             }
             if let Some(f) = &user {
@@ -495,6 +499,13 @@ struct Shared {
     /// [`Builder::name`].
     name: Option<String>,
     kind: Kind,
+    /// The wheel that timers created on a thread with this runtime entered but no ring of its own
+    /// (a `spawn_blocking` thread, after [`Handle::enter`]) register with: worker 0's (or the
+    /// first worker to start) for the multi-thread flavor, the first `block_on` ring's for the
+    /// current-thread flavor (it fires while that ring drives a `block_on`, as tokio's driver
+    /// does only while a `block_on` runs). A ring that later polls the timer moves it to its own
+    /// wheel.
+    timer: OnceLock<crate::time::driver::Handle>,
 }
 
 enum Kind {
@@ -965,7 +976,13 @@ impl Shared {
         if self.flavor == RuntimeFlavor::CurrentThread {
             b = b.with_park_hooks(&self.park);
         }
-        b.build()
+        let ring = b.build()?;
+        if self.flavor == RuntimeFlavor::CurrentThread {
+            if let Some(timer) = &ring.context.time_handle {
+                let _ = self.timer.set(timer.clone());
+            }
+        }
+        Ok(ring)
     }
 }
 
@@ -1391,6 +1408,19 @@ where
 /// [`block_in_place`](crate::task::block_in_place) (as in tokio).
 pub fn is_driving_runtime() -> bool {
     CURRENT.is_set() && !crate::task::in_block_in_place()
+}
+
+/// The timer wheel for a timer created on this thread when it runs no ring: the one of the compat
+/// runtime entered here (see `Shared::timer`), if any.
+pub(crate) fn entered_timer() -> Option<crate::time::driver::Handle> {
+    CONTEXT
+        .try_with(|c| {
+            c.borrow()
+                .as_ref()
+                .and_then(|(h, _)| h.inner.timer.get().cloned())
+        })
+        .ok()
+        .flatten()
 }
 
 /// tokio's `runtime::worker_index`: `Some(i)` on worker `i` of a multi-thread runtime, `Some(0)`

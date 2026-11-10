@@ -104,9 +104,15 @@ impl Handle {
     /// panicking.
     #[track_caller]
     pub(crate) fn current() -> Self {
-        // Outside any runtime: tokio's wording (the `tokio` shim's timers are these; tokio's own
-        // tests match the message), instead of the scoped-TLS assertion.
+        // No ring on this thread: the wheel of the compat runtime entered here (a blocking thread,
+        // `Handle::enter`), as tokio's timers work wherever its runtime is entered. Outside any
+        // runtime: tokio's wording (the `tokio` shim's timers are these; tokio's own tests match the
+        // message), instead of the scoped-TLS assertion.
         if !crate::runtime::CURRENT.is_set() {
+            #[cfg(feature = "sync")]
+            if let Some(handle) = crate::multi_thread::compat::entered_timer() {
+                return handle;
+            }
             panic!(
                 "there is no reactor running, must be called from the context of a Tokio 1.x \
                  runtime (no monoio runtime on this thread)"
