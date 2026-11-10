@@ -101,9 +101,13 @@ impl<T> ScopedKey<T> {
         F: FnOnce(&T) -> R,
     {
         let val = self.inner.with(|c| c.get());
+        // Every scoped key of the crate is runtime context, so a missing one means "no runtime on
+        // this thread" (IO, local spawns and ring-bound timers need one). tokio's wording first:
+        // the `tokio` shim's callers and tokio's own tests match it.
         assert!(
             !val.is_null(),
-            "cannot access a scoped thread local variable without calling `set` first"
+            "there is no reactor running, must be called from the context of a Tokio 1.x runtime \
+             (this thread runs no monoio runtime; scoped thread local not set)"
         );
         unsafe { f(&*(val as *const T)) }
     }

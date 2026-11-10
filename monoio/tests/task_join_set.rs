@@ -12,8 +12,8 @@
 // skipped: spawn_local::panic_in_multi_thread_runtime — no multi-thread work-stealing runtime
 // skipped: replace_parent_waker_drops_outside_lock — needs `JoinSet::spawn_on` and `Handle`
 //
-// spawn_local::panic_outside_any_runtime is ported without the expected message: monoio panics
-// with its own ("cannot access a scoped thread local variable ...").
+// spawn_local::panic_outside_any_runtime is ported without the expected message (monoio panics with
+// "there is no reactor running ... (this thread runs no monoio runtime ...)").
 
 use std::{cell::Cell, rc::Rc, time::Duration};
 
