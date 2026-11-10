@@ -45,6 +45,16 @@ tokio-macros = { git = "ssh://git@github.com/csatrio/monoio-gatotkaca-zc.git", t
 | `process` | never implemented (feature exists so dependents resolve) | |
 | `gk` (feature) | shim-only extensions (kTLS, owned fs mode, `bind_per_core`), filled by their tasks | |
 
+### Not provided (tokio 1.54.1 stable items)
+
+- `Handle::id`, `runtime::Id`
+- `LocalSet::enter`, `LocalSet::id`, `task::LocalEnterGuard`
+- runtime metrics: `Handle::metrics`, `Runtime::metrics`, `LocalRuntime::metrics`, `runtime::RuntimeMetrics`
+- `runtime::is_rt_shutdown_err`
+- `Builder::max_io_events_per_busy_tick`
+- `task::coop::{has_budget_remaining, cooperative, Coop}` (coop budget waits for engine E8)
+- paused clock: `time::pause`, `time::resume`, `time::advance` and `start_paused(true)` (panic until engine E5)
+
 Every feature any crate in the tree requests exists (`full`, `fs`, `io-util`, `io-std`, `macros`, `net`,
 `process`, `rt`, `rt-multi-thread`, `signal`, `sync`, `test-util`, `time`, `parking_lot`, `tracing`,
 `stats`, `taskdump`), even when it has no content yet: Cargo fails resolution otherwise. Shim-only:

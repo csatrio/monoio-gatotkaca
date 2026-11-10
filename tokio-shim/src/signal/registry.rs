@@ -190,7 +190,7 @@ mod tests {
                 // This yields many times since the block_on task is only polled every 61
                 // ticks.
                 for _ in 0..100 {
-                    monoio::task::yield_now().await; // gk: the shim's `task` has no `yield_now` yet
+                    monoio::task::yield_now().await; // gk: uses the engine's `yield_now` directly (the same function `tokio::task::yield_now` re-exports).
                 }
 
                 // Send subsequent signal

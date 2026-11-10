@@ -480,8 +480,9 @@ impl Interval {
         // When we arrive here, the internal delay returned `Poll::Ready`.
         // Reset the delay but do not register it. It should be registered with
         // the next call to [`poll_tick`].
-        // gk: the engine's `Sleep` has no `reset_without_timer`; its `reset` only stores the new
-        // deadline (the timer entry is registered by the next poll), as the engine's own `Interval` does.
+        // gk: the engine's `Sleep` has no `reset_without_timer`, so `reset` is used. It moves (or
+        // registers) the timer's wheel entry (`TimerEntry::reset` -> `set_tick`), costing one wheel
+        // move per tick, which tokio avoids.
         self.delay.as_mut().reset(next);
 
         // Return the time when we were scheduled to tick

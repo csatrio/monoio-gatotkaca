@@ -888,7 +888,12 @@ own = ["src/fs.rs", "src/gk/ktls.rs", "src/gk.rs", "src/io/async_fd.rs", "src/io
 #   src/task/join_set.rs     entries are `Entry<T>` (handle + output read at insertion: the engine
 #                            handle has no `set_join_waker`); no `build_task`/`Builder`; spawn* use
 #                            the shim/engine spawn functions.
-#   src/runtime/park.rs      `coop::budget` around the poll removed (SH-RT restores it).
+#   src/runtime/park.rs      `coop::budget` around the poll removed (kept as is).
+#   src/signal/mod.rs        signal driver replaced by the pump thread (`src/signal/pump.rs`); `signal()` works without a runtime; no `windows`.
+#   src/signal/registry.rs   signal driver replaced by the pump thread (`src/signal/pump.rs`); `signal()` works without a runtime; no `windows`.
+#   src/signal/unix.rs       signal driver replaced by the pump thread (`src/signal/pump.rs`); `signal()` works without a runtime; no `windows`.
+#   src/signal/ctrl_c.rs     signal driver replaced by the pump thread (`src/signal/pump.rs`); `signal()` works without a runtime; no `windows`.
+#   src/time/interval.rs     over the engine `Sleep`; `reset` instead of `reset_without_timer`.
 #   src/util/mod.rs          only the helpers io/sync/macros/net use (see "not vendored"); `blocking_check`
 #                            (vendored verbatim) is declared for `net`.
 #   src/net/mod.rs           module docs (gk: engine readiness, differences), `pub(crate) mod sys`, no
@@ -902,7 +907,7 @@ own = ["src/fs.rs", "src/gk/ktls.rs", "src/gk.rs", "src/io/async_fd.rs", "src/io
 #                            `poll_write_ready` (a fresh engine registration is optimistically
 #                            writable); `poll_fn` import dropped.
 #   src/net/addr.rs          `spawn_blocking`/`JoinHandle` come from src/net/sys/resolve.rs (a short-lived
-#                            std thread + one-shot) until SH-RT.
+#                            std thread + one-shot) (lookup_host still runs on a short-lived std thread; moving it to the engine blocking pool is a follow-up).
 #   src/util/rand.rs         `RngSeedGenerator` (runtime-seeded determinism) removed.
 #   src/util/trace.rs        `SpawnMeta` and the `tracing` instrumentation removed (need the tokio
 #                            scheduler or `tokio_unstable` + `tracing`; the shim has neither).
@@ -911,8 +916,8 @@ own = ["src/fs.rs", "src/gk/ktls.rs", "src/gk.rs", "src/io/async_fd.rs", "src/io
 #
 # Not vendored (tokio internals the engine replaces): runtime/{scheduler,task,driver,time,io,signal,
 # metrics,blocking,context except rng}, task/* except join_set and task_local (JoinHandle, LocalSet: engine task
-# header, shim LocalSet), time/* (SH-RT, over the engine timer wheel), net/windows/* (Linux only), fs/* (SH-FS),
-# signal/*, process/*, io/{registration,stdin,stdout,stderr,stdio_common,blocking,bsd,uring},
+# header, shim LocalSet), time/* except interval.rs (SH-RT, over the engine timer wheel), net/windows/* (Linux only), fs/* (SH-FS),
+# process/*, io/{registration,bsd,uring},
 # util/{atomic_cell,sharded_list,sync_wrapper,rc_cell,try_lock,bit,ptr_expose,
 # typeid,as_ref}, loom/mocked.rs is kept (cfg(loom)). io/async_fd.rs and io/poll_evented.rs are shim
 # code (in `OWN` of scripts/vendor.py), not tokio's files: same signatures, over monoio::io::AsyncFd.
