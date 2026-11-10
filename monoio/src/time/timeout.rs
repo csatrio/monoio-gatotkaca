@@ -42,6 +42,7 @@ use crate::time::{error::Elapsed, sleep_until, Duration, Instant, Sleep};
 /// The original future may be obtained by calling [`Timeout::into_inner`]. This
 /// consumes the `Timeout`.
 #[inline(always)]
+#[track_caller]
 pub fn timeout<T>(duration: Duration, future: T) -> Timeout<T>
 where
     T: Future,
@@ -93,6 +94,7 @@ where
 /// # }
 /// ```
 #[inline(always)]
+#[track_caller]
 pub fn timeout_coarse<T>(duration: Duration, future: T) -> Timeout<T>
 where
     T: Future,
@@ -113,6 +115,7 @@ where
 /// The original future may be obtained by calling [`Timeout::into_inner`]. This
 /// consumes the `Timeout`.
 #[inline(always)]
+#[track_caller]
 pub fn timeout_at<T>(deadline: Instant, future: T) -> Timeout<T>
 where
     T: Future,
