@@ -222,7 +222,11 @@ async fn write_all(fd: &SharedFd, mut buf: Bytes, pos: u64) -> (io::Result<()>, 
         // `IoBuf::slice` (an owned view of the same allocation), not `Bytes::slice`.
         let slice = IoBuf::slice(buf, written..len);
         let (res, slice) = match Op::write_at(fd.clone(), slice, pos + written as u64) {
-            Ok(op) => op.result().await,
+            Ok(op) => {
+                // A dropped runtime lets the write finish rather than cancel it (E19).
+                op.finish_on_shutdown();
+                op.result().await
+            }
             Err((e, slice)) => (Err(e), slice),
         };
         buf = slice.into_inner();

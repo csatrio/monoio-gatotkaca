@@ -355,6 +355,51 @@ fn staged_write_lands_at_runtime_drop() {
     }
 }
 
+/// 5b. I1, I3: an owned-mode write (`write_all_at_owned`) whose future was dropped (an orphan)
+///     while its op is in flight also reaches the file when the runtime is dropped.
+#[test]
+fn owned_write_lands_at_runtime_drop() {
+    const LEN: usize = 4 << 20;
+    let _serial = serial();
+    for round in 0..20 {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let path = tmp.path().to_owned();
+        let data: Vec<u8> = (0..LEN).map(|i| (i * 17 + i / 4091) as u8).collect();
+        let expect = data.clone();
+        let (base, after, took) = on_thread(move || {
+            let base = fd_counts();
+            let mut rt = build();
+            rt.block_on(async move {
+                let file = monoio::fs::File::create(&path).await.unwrap();
+                let mut fut = Box::pin(file.write_all_at_owned(bytes::Bytes::from(data), 0));
+                // Started (its task spawned), then the task pushes the SQE; the future is
+                // dropped before the result, so the write is an orphan when `block_on` ends.
+                assert!(poll_once(&mut fut).await.is_pending());
+                monoio::task::yield_now().await;
+                drop(fut);
+                drop(file);
+            });
+            let took = timed_drop(rt);
+            (base, fd_counts(), took)
+        });
+        let mut got = Vec::new();
+        std::fs::File::open(tmp.path())
+            .unwrap()
+            .read_to_end(&mut got)
+            .unwrap();
+        assert_eq!(
+            got.len(),
+            LEN,
+            "round {round}: file length (drop took {took:?})"
+        );
+        assert!(got == expect, "round {round}: file content differs");
+        assert_eq!(
+            after, base,
+            "round {round}: (fds, io_uring fds) != baseline"
+        );
+    }
+}
+
 /// 6. I1, I2, I3: an op future polled once (SQE pushed) is moved out of `block_on` and dropped
 ///    after its runtime: no panic, and then the fds and the ring are gone.
 #[test]
