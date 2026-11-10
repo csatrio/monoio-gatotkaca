@@ -482,3 +482,201 @@ impl<T: IoBuf> fmt::Debug for ZcPending<T> {
         f.debug_struct("ZcPending").field("state", &state).finish()
     }
 }
+
+#[cfg(all(test, feature = "udp-zc"))]
+// `msg_controllen` is `size_t` on glibc but `socklen_t` on musl: the `as usize` casts are
+// needed for the latter.
+#[allow(clippy::unnecessary_cast)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    use super::{cmsg_len, cmsg_space, encode_udp_ctrl, UdpCtrl};
+    use crate::driver::msghdr_pool::{PooledMsgHdr, CTRL_LEN};
+
+    #[test]
+    fn cmsg_len_and_space_match_libc() {
+        for n in 0..=40usize {
+            // SAFETY: `CMSG_LEN`/`CMSG_SPACE` are pure arithmetic on their argument and read no
+            // memory (libc declares them `unsafe` only because the C macros are).
+            let (len, space) = unsafe { (libc::CMSG_LEN(n as _), libc::CMSG_SPACE(n as _)) };
+            assert_eq!(cmsg_len(n), len as usize, "CMSG_LEN({n})");
+            assert_eq!(cmsg_space(n), space as usize, "CMSG_SPACE({n})");
+        }
+    }
+
+    /// One parsed cmsg: level, type and data bytes.
+    type Parsed = (libc::c_int, libc::c_int, Vec<u8>);
+
+    /// Walk the cmsgs of `msg` with the libc macros.
+    fn parse(msg: &PooledMsgHdr) -> Vec<Parsed> {
+        let hdr = msg.hdr();
+        let mut out = Vec::new();
+        // SAFETY: `hdr` is the live `msghdr` of `msg`; `encode_udp_ctrl` pointed `msg_control`
+        // at the node's control area (or left it null with length 0), which `msg` owns and
+        // nothing writes while we read. `CMSG_FIRSTHDR`/`CMSG_NXTHDR` only return headers that
+        // lie inside `msg_control[..msg_controllen]` (or null); each header's `cmsg_len` was
+        // written by `encode_udp_ctrl` and keeps its data inside that area, so reading the
+        // header and its `cmsg_len - CMSG_LEN(0)` data bytes stays in bounds.
+        unsafe {
+            let mut c = libc::CMSG_FIRSTHDR(hdr);
+            while !c.is_null() {
+                let data_len = (*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
+                let data = std::slice::from_raw_parts(libc::CMSG_DATA(c), data_len).to_vec();
+                out.push(((*c).cmsg_level, (*c).cmsg_type, data));
+                c = libc::CMSG_NXTHDR(hdr, c);
+            }
+        }
+        out
+    }
+
+    fn int_bytes(v: libc::c_int) -> Vec<u8> {
+        v.to_ne_bytes().to_vec()
+    }
+
+    #[test]
+    fn encode_v4_all_three() {
+        let mut msg = PooledMsgHdr::take();
+        let ctrl = UdpCtrl {
+            segment_size: Some(1200),
+            src_ip: Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))),
+            tos: Some((true, 2)),
+        };
+        encode_udp_ctrl(&mut msg, &ctrl);
+        let expect_len = cmsg_space(size_of::<u16>())
+            + cmsg_space(size_of::<libc::in_pktinfo>())
+            + cmsg_space(size_of::<libc::c_int>());
+        assert!(expect_len <= CTRL_LEN);
+        assert!(!msg.hdr().msg_control.is_null());
+        assert_eq!(msg.hdr().msg_controllen as usize, expect_len);
+
+        let cmsgs = parse(&msg);
+        assert_eq!(cmsgs.len(), 3, "{cmsgs:?}");
+        assert_eq!(
+            cmsgs[0],
+            (
+                libc::SOL_UDP,
+                libc::UDP_SEGMENT,
+                1200u16.to_ne_bytes().to_vec()
+            )
+        );
+        let (level, ty, data) = &cmsgs[1];
+        assert_eq!((*level, *ty), (libc::IPPROTO_IP, libc::IP_PKTINFO));
+        assert_eq!(data.len(), size_of::<libc::in_pktinfo>());
+        // SAFETY: `data` holds exactly `size_of::<in_pktinfo>()` bytes (asserted above);
+        // `read_unaligned` copies them into a plain-old-data struct, valid for any bytes.
+        let info = unsafe { data.as_ptr().cast::<libc::in_pktinfo>().read_unaligned() };
+        assert_eq!(info.ipi_ifindex, 0);
+        assert_eq!(info.ipi_spec_dst.s_addr.to_ne_bytes(), [127, 0, 0, 2]);
+        assert_eq!(info.ipi_addr.s_addr, 0);
+        assert_eq!(cmsgs[2], (libc::IPPROTO_IP, libc::IP_TOS, int_bytes(2)));
+    }
+
+    #[test]
+    fn encode_v6_all_three() {
+        let mut msg = PooledMsgHdr::take();
+        let ip = Ipv6Addr::new(0xfd00, 1, 2, 3, 4, 5, 6, 7);
+        let ctrl = UdpCtrl {
+            segment_size: Some(1400),
+            src_ip: Some(IpAddr::V6(ip)),
+            tos: Some((false, 3)),
+        };
+        encode_udp_ctrl(&mut msg, &ctrl);
+        let expect_len = cmsg_space(size_of::<u16>())
+            + cmsg_space(size_of::<libc::in6_pktinfo>())
+            + cmsg_space(size_of::<libc::c_int>());
+        assert!(expect_len <= CTRL_LEN);
+        assert!(!msg.hdr().msg_control.is_null());
+        assert_eq!(msg.hdr().msg_controllen as usize, expect_len);
+
+        let cmsgs = parse(&msg);
+        assert_eq!(cmsgs.len(), 3, "{cmsgs:?}");
+        assert_eq!(
+            cmsgs[0],
+            (
+                libc::SOL_UDP,
+                libc::UDP_SEGMENT,
+                1400u16.to_ne_bytes().to_vec()
+            )
+        );
+        let (level, ty, data) = &cmsgs[1];
+        assert_eq!((*level, *ty), (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO));
+        assert_eq!(data.len(), size_of::<libc::in6_pktinfo>());
+        // SAFETY: `data` holds exactly `size_of::<in6_pktinfo>()` bytes (asserted above);
+        // `read_unaligned` copies them into a plain-old-data struct, valid for any bytes.
+        let info = unsafe { data.as_ptr().cast::<libc::in6_pktinfo>().read_unaligned() };
+        assert_eq!(info.ipi6_addr.s6_addr, ip.octets());
+        assert_eq!(info.ipi6_ifindex, 0);
+        assert_eq!(
+            cmsgs[2],
+            (libc::IPPROTO_IPV6, libc::IPV6_TCLASS, int_bytes(3))
+        );
+    }
+
+    /// Each cmsg alone, so no one of them depends on another's position.
+    #[test]
+    fn encode_single_cmsgs() {
+        let cases: [(UdpCtrl, Parsed); 3] = [
+            (
+                UdpCtrl {
+                    segment_size: Some(9),
+                    ..Default::default()
+                },
+                (
+                    libc::SOL_UDP,
+                    libc::UDP_SEGMENT,
+                    9u16.to_ne_bytes().to_vec(),
+                ),
+            ),
+            (
+                UdpCtrl {
+                    tos: Some((true, 1)),
+                    ..Default::default()
+                },
+                (libc::IPPROTO_IP, libc::IP_TOS, int_bytes(1)),
+            ),
+            (
+                UdpCtrl {
+                    tos: Some((false, 2)),
+                    ..Default::default()
+                },
+                (libc::IPPROTO_IPV6, libc::IPV6_TCLASS, int_bytes(2)),
+            ),
+        ];
+        for (ctrl, expect) in cases {
+            let mut msg = PooledMsgHdr::take();
+            encode_udp_ctrl(&mut msg, &ctrl);
+            assert_eq!(
+                msg.hdr().msg_controllen as usize,
+                cmsg_space(expect.2.len())
+            );
+            assert_eq!(parse(&msg), vec![expect]);
+        }
+    }
+
+    /// No cmsgs: `msg_control` stays null, also on a node that carried cmsgs before.
+    #[test]
+    fn encode_none_leaves_control_null() {
+        for _ in 0..2 {
+            let mut msg = PooledMsgHdr::take();
+            encode_udp_ctrl(&mut msg, &UdpCtrl::default());
+            assert!(msg.hdr().msg_control.is_null());
+            assert_eq!(msg.hdr().msg_controllen, 0);
+            assert!(parse(&msg).is_empty());
+            drop(msg);
+
+            // Fill a node with cmsgs and drop it last, so the next round takes it back from
+            // the pool (the list is LIFO).
+            let mut msg = PooledMsgHdr::take();
+            encode_udp_ctrl(
+                &mut msg,
+                &UdpCtrl {
+                    segment_size: Some(1),
+                    src_ip: Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+                    tos: Some((false, 1)),
+                },
+            );
+            assert!(!msg.hdr().msg_control.is_null());
+            drop(msg);
+        }
+    }
+}
