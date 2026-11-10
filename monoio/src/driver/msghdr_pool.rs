@@ -16,12 +16,13 @@
 //!   list instead of a `Box` per send. It is returned when the op data is dropped, which the
 //!   driver does only after the CQE (or at once if the SQE was never pushed).
 //!
-//! A pooled node is a `msghdr` plus one `iovec` and one `sockaddr_storage` next to it, for the
-//! datagram ops: `recvmsg`/`sendmsg` of one buffer point `msg_iov` at the inline iovec and
-//! `msg_name` at the inline address, so they allocate nothing either (the kernel reads and
-//! writes all three until the CQE, the same lifetime as the `msghdr`). A node goes back on the
-//! list with its `msghdr` zeroed, so a name or control pointer set by one op never reaches the
-//! next.
+//! A pooled node is a `msghdr` plus one `iovec`, one `sockaddr_storage` and a small control
+//! (cmsg) area next to it, for the datagram ops: `recvmsg`/`sendmsg` of one buffer point
+//! `msg_iov` at the inline iovec and `msg_name` at the inline address, and the UDP zero-copy
+//! send (`UdpSocket::send_msg_zc`) points `msg_control` at the inline control area, so they
+//! allocate nothing either (the kernel reads and writes all of them until the CQE, the same
+//! lifetime as the `msghdr`). A node goes back on the list with its `msghdr` zeroed, so a name
+//! or control pointer set by one op never reaches the next.
 //!
 //! Which one a thread uses is decided once per process by a probe ([`vectorized_send`]: a
 //! throwaway ring, since there is no feature bit) and can be overridden per thread
@@ -34,17 +35,24 @@ use std::{cell::Cell, ptr::NonNull, sync::atomic::AtomicU8};
 /// `io-uring` 0.7.15 has no constant for it.
 pub(crate) const IORING_SEND_VECTORIZED: u16 = 1 << 5;
 
-/// Idle nodes a thread keeps. 256 × 208 bytes; a burst of ops beyond that frees the surplus
+/// Idle nodes a thread keeps. 256 × 304 bytes; a burst of ops beyond that frees the surplus
 /// on completion instead of pinning it.
 const MAX_IDLE: usize = 256;
 
-/// A `msghdr`, the one iovec and the address a single-buffer `recvmsg`/`sendmsg` points it at,
-/// and a `next` link, so an idle one is its own free-list node.
+/// Bytes of the inline control area: room for the cmsgs of one UDP send (`UDP_SEGMENT`,
+/// `IPV6_PKTINFO` or `IP_PKTINFO`, and `IPV6_TCLASS` or `IP_TOS`: 24 + 40 + 24 = 88 bytes on
+/// 64-bit Linux), rounded up to whole `u64`s.
+pub(crate) const CTRL_LEN: usize = 96;
+
+/// A `msghdr`, the one iovec, the address and the control area a single-buffer
+/// `recvmsg`/`sendmsg` (or the UDP zero-copy send) points it at, and a `next` link, so an idle
+/// one is its own free-list node. `ctrl` is made of `u64`s so cmsg headers in it are aligned.
 #[repr(C)]
 struct Node {
     hdr: libc::msghdr,
     iov: libc::iovec,
     name: libc::sockaddr_storage,
+    ctrl: [u64; CTRL_LEN / 8],
     next: *mut Node,
 }
 
@@ -211,6 +219,31 @@ impl PooledMsgHdr {
         unsafe { &(*self.0.as_ptr()).name }
     }
 
+    /// The inline control area ([`CTRL_LEN`] bytes, aligned for a `cmsghdr`), a raw pointer
+    /// like [`iov_ptr`](Self::iov_ptr).
+    #[inline]
+    #[cfg_attr(not(feature = "udp-zc"), allow(dead_code))]
+    pub(crate) fn ctrl_ptr(&mut self) -> *mut u8 {
+        // SAFETY: a field projection inside the live node `self` owns; nothing is read.
+        unsafe { (&raw mut (*self.0.as_ptr()).ctrl).cast() }
+    }
+
+    /// Point `msg_control` at the first `len` bytes of the inline control area, which the
+    /// caller filled with cmsgs through [`ctrl_ptr`](Self::ctrl_ptr). `len` 0 leaves
+    /// `msg_control` null.
+    #[inline]
+    #[cfg_attr(not(feature = "udp-zc"), allow(dead_code))]
+    pub(crate) fn set_control_len(&mut self, len: usize) {
+        assert!(len <= CTRL_LEN, "control data longer than the inline area");
+        if len == 0 {
+            return;
+        }
+        let ctrl = self.ctrl_ptr();
+        let hdr = self.get_mut();
+        hdr.msg_control = ctrl.cast();
+        hdr.msg_controllen = len as _;
+    }
+
     /// Point the `msghdr` at the inline iovec, set to one buffer of `len` bytes at `base`.
     #[inline]
     pub(crate) fn set_single_iov(&mut self, base: *mut libc::c_void, len: usize) {
@@ -263,7 +296,7 @@ impl PooledMsgHdr {
 #[inline(never)]
 fn alloc() -> NonNull<Node> {
     // SAFETY: all zero is a valid `Node`: a `msghdr` with no iovecs, name or control data, an
-    // empty iovec, an `AF_UNSPEC` address, and a null `next`.
+    // empty iovec, an `AF_UNSPEC` address, an empty control area, and a null `next`.
     let node = unsafe { Box::<Node>::new_zeroed().assume_init() };
     NonNull::from(Box::leak(node))
 }
