@@ -19,9 +19,12 @@ HERE = pathlib.Path(__file__).resolve().parent.parent  # tokio-shim/
 REPO = os.environ.get("TOKIO_REPO", "/home/csatrio/rust-dev/tokio")
 # Shim-written files (not copies of an upstream file of the same path).
 OWN = {
-    "src/lib.rs", "src/net.rs", "src/fs.rs", "src/signal.rs", "src/process.rs", "src/gk.rs",
+    "src/lib.rs", "src/fs.rs", "src/signal.rs", "src/process.rs", "src/gk.rs",
     "src/time.rs", "src/task/mod.rs", "src/task/coop.rs", "src/runtime/mod.rs",
-    "src/runtime/context.rs", "src/io/async_fd.rs",
+    "src/runtime/context.rs", "src/io/async_fd.rs", "src/io/poll_evented.rs",
+    # net: the shim's mio replacement (SH-NET)
+    "src/net/sys/mod.rs", "src/net/sys/tcp.rs", "src/net/sys/udp.rs", "src/net/sys/uds.rs",
+    "src/net/sys/pipe.rs", "src/net/sys/resolve.rs",
 }
 # Files derived from another upstream crate (tokio-test 0.4.6, MIT).
 TOKIO_TEST = "src/tokio_test/"

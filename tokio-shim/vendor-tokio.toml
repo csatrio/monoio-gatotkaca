@@ -408,6 +408,111 @@ upstream = "tokio/src/macros/try_join.rs"
 status = "verbatim"
 
 [[file]]
+path = "src/net/addr.rs"
+upstream = "tokio/src/net/addr.rs"
+status = "patched"
+
+[[file]]
+path = "src/net/lookup_host.rs"
+upstream = "tokio/src/net/lookup_host.rs"
+status = "verbatim"
+
+[[file]]
+path = "src/net/mod.rs"
+upstream = "tokio/src/net/mod.rs"
+status = "patched"
+
+[[file]]
+path = "src/net/tcp/listener.rs"
+upstream = "tokio/src/net/tcp/listener.rs"
+status = "patched"
+
+[[file]]
+path = "src/net/tcp/mod.rs"
+upstream = "tokio/src/net/tcp/mod.rs"
+status = "verbatim"
+
+[[file]]
+path = "src/net/tcp/socket.rs"
+upstream = "tokio/src/net/tcp/socket.rs"
+status = "patched"
+
+[[file]]
+path = "src/net/tcp/split.rs"
+upstream = "tokio/src/net/tcp/split.rs"
+status = "verbatim"
+
+[[file]]
+path = "src/net/tcp/split_owned.rs"
+upstream = "tokio/src/net/tcp/split_owned.rs"
+status = "verbatim"
+
+[[file]]
+path = "src/net/tcp/stream.rs"
+upstream = "tokio/src/net/tcp/stream.rs"
+status = "patched"
+
+[[file]]
+path = "src/net/udp.rs"
+upstream = "tokio/src/net/udp.rs"
+status = "patched"
+
+[[file]]
+path = "src/net/unix/datagram/mod.rs"
+upstream = "tokio/src/net/unix/datagram/mod.rs"
+status = "verbatim"
+
+[[file]]
+path = "src/net/unix/datagram/socket.rs"
+upstream = "tokio/src/net/unix/datagram/socket.rs"
+status = "patched"
+
+[[file]]
+path = "src/net/unix/listener.rs"
+upstream = "tokio/src/net/unix/listener.rs"
+status = "patched"
+
+[[file]]
+path = "src/net/unix/mod.rs"
+upstream = "tokio/src/net/unix/mod.rs"
+status = "verbatim"
+
+[[file]]
+path = "src/net/unix/pipe.rs"
+upstream = "tokio/src/net/unix/pipe.rs"
+status = "patched"
+
+[[file]]
+path = "src/net/unix/socket.rs"
+upstream = "tokio/src/net/unix/socket.rs"
+status = "patched"
+
+[[file]]
+path = "src/net/unix/socketaddr.rs"
+upstream = "tokio/src/net/unix/socketaddr.rs"
+status = "verbatim"
+
+[[file]]
+path = "src/net/unix/split.rs"
+upstream = "tokio/src/net/unix/split.rs"
+status = "verbatim"
+
+[[file]]
+path = "src/net/unix/split_owned.rs"
+upstream = "tokio/src/net/unix/split_owned.rs"
+status = "verbatim"
+
+[[file]]
+path = "src/net/unix/stream.rs"
+upstream = "tokio/src/net/unix/stream.rs"
+status = "patched"
+
+[[file]]
+path = "src/net/unix/ucred.rs"
+upstream = "tokio/src/net/unix/ucred.rs"
+status = "verbatim"
+
+[[file]]
 path = "src/runtime/park.rs"
 upstream = "tokio/src/runtime/park.rs"
 status = "patched"
@@ -633,6 +738,11 @@ upstream = "tokio-test-0.4.6/src/task.rs"
 status = "tokio-test"
 
 [[file]]
+path = "src/util/blocking_check.rs"
+upstream = "tokio/src/util/blocking_check.rs"
+status = "verbatim"
+
+[[file]]
 path = "src/util/cacheline.rs"
 upstream = "tokio/src/util/cacheline.rs"
 status = "verbatim"
@@ -683,7 +793,7 @@ upstream = "tokio/src/util/wake_list.rs"
 status = "verbatim"
 
 # Shim-written files (derived from upstream where the name says so, but not copies):
-own = ["src/fs.rs", "src/gk.rs", "src/io/async_fd.rs", "src/io/engine.rs", "src/lib.rs", "src/net.rs", "src/process.rs", "src/runtime/context.rs", "src/runtime/mod.rs", "src/signal.rs", "src/task/coop.rs", "src/task/mod.rs", "src/time.rs"]
+own = ["src/fs.rs", "src/gk.rs", "src/io/async_fd.rs", "src/io/engine.rs", "src/io/poll_evented.rs", "src/lib.rs", "src/net/sys/mod.rs", "src/net/sys/pipe.rs", "src/net/sys/resolve.rs", "src/net/sys/tcp.rs", "src/net/sys/udp.rs", "src/net/sys/uds.rs", "src/process.rs", "src/runtime/context.rs", "src/runtime/mod.rs", "src/signal.rs", "src/task/coop.rs", "src/task/mod.rs", "src/time.rs"]
 
 # --- patch notes (hand-written; `scripts/vendor.py manifest` keeps everything from this line down) ---
 #
@@ -694,13 +804,27 @@ own = ["src/fs.rs", "src/gk.rs", "src/io/async_fd.rs", "src/io/engine.rs", "src/
 # Local edits (`status = "patched"`):
 #   src/io/mod.rs            only the traits, util, split/join, `ReadBuf`, `Interest`/`Ready`, and
 #                            `unix::AsyncFd` from the shim's own src/io/async_fd.rs (over the engine's
-#                            AsyncFd); no PollEvented/stdio/blocking/uring/bsd (the engine replaces the driver).
+#                            AsyncFd), `PollEvented` (net) from the shim's own src/io/poll_evented.rs;
+#                            no stdio/blocking/uring/bsd (the engine replaces the driver).
 #   src/io/interest.rs      `to_mio` removed (no mio).
 #   src/io/ready.rs         `from_mio` removed.
 #   src/future/block_on.rs   always parks the thread; tokio's panic when called inside a runtime comes
 #                            back with the runtime shim (SH-RT).
 #   src/runtime/park.rs      `coop::budget` around the poll removed (SH-RT restores it).
-#   src/util/mod.rs          only the helpers io/sync/macros use (see "not vendored").
+#   src/util/mod.rs          only the helpers io/sync/macros/net use (see "not vendored"); `blocking_check`
+#                            (vendored verbatim) is declared for `net`.
+#   src/net/mod.rs           module docs (gk: engine readiness, differences), `pub(crate) mod sys`, no
+#                            `windows` module.
+#   src/net/{tcp/listener,tcp/socket,tcp/stream,udp,unix/socket,unix/stream,unix/listener,unix/pipe,
+#            unix/datagram/socket}.rs
+#                            `use crate::net::sys as mio;` (the shim's mio replacement, src/net/sys/*,
+#                            own code: non-blocking std sockets/pipes, one syscall per read/write,
+#                            `writev` for vectored writes, accept4/socket/pipe2 with NONBLOCK|CLOEXEC).
+#   src/net/tcp/stream.rs    also `connect_mio` waits with `readiness(WRITABLE)` instead of
+#                            `poll_write_ready` (a fresh engine registration is optimistically
+#                            writable); `poll_fn` import dropped.
+#   src/net/addr.rs          `spawn_blocking`/`JoinHandle` come from src/net/sys/resolve.rs (a short-lived
+#                            std thread + one-shot) until SH-RT.
 #   src/util/rand.rs         `RngSeedGenerator` (runtime-seeded determinism) removed.
 #   src/util/trace.rs        `SpawnMeta` and the `tracing` instrumentation removed (need the tokio
 #                            scheduler or `tokio_unstable` + `tracing`; the shim has neither).
@@ -710,10 +834,10 @@ own = ["src/fs.rs", "src/gk.rs", "src/io/async_fd.rs", "src/io/engine.rs", "src/
 #
 # Not vendored (tokio internals the engine replaces): runtime/{scheduler,task,driver,time,io,signal,
 # metrics,blocking,context except rng}, task/* (JoinHandle, JoinSet, LocalSet: SH-RT, native engine task
-# header), time/* (SH-RT, over the engine timer wheel), net/* (SH-NET), fs/* (SH-FS), signal/*,
-# process/*, io/{poll_evented,registration,stdin,stdout,stderr,stdio_common,blocking,bsd,uring},
+# header), time/* (SH-RT, over the engine timer wheel), net/windows/* (Linux only), fs/* (SH-FS),
+# signal/*, process/*, io/{registration,stdin,stdout,stderr,stdio_common,blocking,bsd,uring},
 # util/{atomic_cell,idle_notified_set,sharded_list,wake,sync_wrapper,rc_cell,try_lock,bit,ptr_expose,
-# typeid,as_ref,blocking_check}, loom/mocked.rs is kept (cfg(loom)). io/async_fd.rs is shim code (in
-# `OWN` of scripts/vendor.py), not tokio's file: same public signatures, over monoio::io::AsyncFd.
+# typeid,as_ref}, loom/mocked.rs is kept (cfg(loom)). io/async_fd.rs and io/poll_evented.rs are shim
+# code (in `OWN` of scripts/vendor.py), not tokio's files: same signatures, over monoio::io::AsyncFd.
 #
 # tokio-test 0.4.6 (MIT) subset in src/tokio_test: macros.rs and task.rs, `Stream` from `futures`.
