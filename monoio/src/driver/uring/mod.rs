@@ -1331,13 +1331,13 @@ impl UringInner {
             .build()
             .user_data(u64::MAX);
         // SAFETY: a cancel points at no memory. Can't fail: `reserve_sqe` made room.
-        if unsafe { self.uring.submission().push(&cancel) }.is_ok() {
+        let pushed = unsafe { self.uring.submission().push(&cancel) }.is_ok();
+        if pushed {
             metric!(self.stats.cancels_pushed += 1);
-            true
         } else {
             metric!(self.stats.cancels_lost += 1);
-            false
         }
+        pushed
     }
 
     fn submit(&mut self) -> io::Result<()> {
