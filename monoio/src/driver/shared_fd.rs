@@ -463,7 +463,8 @@ impl SharedFd {
     /// Take the fd out without closing it (`into_raw_fd`), if this is the only handle.
     ///
     /// The readiness polls are released and a fixed slot leaves its table first (both on their
-    /// ring). A direct-only file has no fd: `Err`. Never panics: the public `try_into_raw_fd`
+    /// ring; the slot through a ring close ordered after the polls, see the body). A
+    /// direct-only file has no fd: `Err`. Never panics: the public `try_into_raw_fd`
     /// methods are this, and `into_raw_fd` panics on its `Err`.
     ///
     /// The fd handed out is never closed or named by the engine again: `released` stops the
@@ -487,8 +488,18 @@ impl SharedFd {
             Ok(mut inner) => {
                 inner.io.shutdown();
                 if let Some(fixed) = inner.fixed.take() {
-                    // No op uses the slot any more (we hold the only reference).
-                    fixed.release(true);
+                    // Every op whose data holds a handle is gone (we hold the only one), but a
+                    // readiness poll names the slot without one (`FdRef::Fixed`), and its
+                    // POLL_ADD may still sit unsubmitted in the SQ. So the slot is not cleared
+                    // synchronously: an `IORING_OP_CLOSE` on it is pushed to its ring behind that
+                    // POLL_ADD and the poll's `AsyncCancel` (`shutdown` above), and the slot goes
+                    // back to the free list only on the close's CQE. The kernel takes the SQEs in
+                    // order, so every SQE that names the slot has its file before the slot is
+                    // emptied or reused. The close only drops the table's reference: the fd
+                    // handed out stays open. (If the close cannot be pushed, the SQ stayed full
+                    // after being submitted, so the POLL_ADD already went in; the slot is then
+                    // cleared synchronously, `Close::fixed`.)
+                    drop(close_fixed(fixed));
                 }
                 inner.released = true;
                 Ok(inner.fd)

@@ -361,22 +361,6 @@ impl FixedSlot {
             slot,
         }
     }
-
-    /// Give the slot back to its table (clearing it first if `clear`), on the table's ring:
-    /// at once on its thread, posted from another (see `driver::ring`). Nothing to do if the
-    /// ring is gone.
-    pub(crate) fn release(self, clear: bool) {
-        let FixedSlot { ring, slot } = self;
-        super::ring::run_on(ring, move |_| {
-            if let Some(table) = FileTable::of_ring(ring) {
-                if clear {
-                    table.clear_and_release(slot);
-                } else {
-                    table.release(slot);
-                }
-            }
-        });
-    }
 }
 
 /// Returns a slot to its table when dropped: held by the data of the op that closes or fills

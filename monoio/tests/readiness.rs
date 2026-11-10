@@ -935,3 +935,57 @@ fn drop_outside_block_on_armed() {
 fn drop_outside_block_on_armed_fixed() {
     drop_outside_block_on(true, true);
 }
+
+/// `try_into_raw_fd` on a stream in the fixed table whose read poll was just armed (its
+/// POLL_ADD names the slot and is still unsubmitted in the SQ): the slot must not be free for
+/// another stream until the ring has taken the SQEs that name it, so a POLL_ADD can never
+/// find it empty or holding another file. Once the ring went round, the slot is back.
+/// (Issue #117.)
+#[test]
+fn try_into_raw_fd_keeps_slot_until_ring_ran() {
+    let mut rt = match monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
+        .with_fixed_files(8)
+        .enable_timer()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) => {
+            eprintln!("skipped: fixed file table unsupported: {e}");
+            return;
+        }
+        Err(e) => panic!("{e}"),
+    };
+    rt.block_on(async {
+        let (a, _peer_a) = tcp_pair().await;
+        let (b, _peer_b) = tcp_pair().await;
+        let (c, _peer_c) = tcp_pair().await;
+        a.register_fixed().unwrap();
+        let slot = a.fixed_slot().unwrap();
+        drain_read(&a);
+        // Arm the poll; no park until the slot is taken by `b` below, so its POLL_ADD is
+        // still in the SQ.
+        let mut wait = Box::pin(poll_fn(|cx| a.poll_read_ready(cx)));
+        assert!(poll_once(&mut wait).is_pending());
+        drop(wait);
+        let fd = a
+            .try_into_raw_fd()
+            .unwrap_or_else(|_| panic!("only handle"));
+        b.register_fixed().unwrap();
+        assert_ne!(
+            b.fixed_slot().unwrap(),
+            slot,
+            "slot reused while a POLL_ADD naming it was unsubmitted"
+        );
+        // The ring takes the close and the slot goes back to the free list.
+        sleep(Duration::from_millis(20)).await;
+        c.register_fixed().unwrap();
+        assert_eq!(
+            c.fixed_slot().unwrap(),
+            slot,
+            "slot given back after the close"
+        );
+        // The fd handed out is still open and ours.
+        // SAFETY: handed over by `try_into_raw_fd`: ours alone to close.
+        assert_eq!(unsafe { libc::close(fd) }, 0);
+    });
+}
