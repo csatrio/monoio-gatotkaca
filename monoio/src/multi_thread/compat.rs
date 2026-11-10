@@ -1275,9 +1275,10 @@ where
 /// Whether this thread is driving a runtime right now: a worker, or inside any `block_on` (compat
 /// or native). tokio's blocking calls (`blocking_recv`, `blocking_lock`, …) and `block_on` panic
 /// then, because blocking would stall the tasks of that ring. `spawn_blocking` threads and threads
-/// that only [`Handle::enter`]ed a runtime are not driving one.
+/// that only [`Handle::enter`]ed a runtime are not driving one, nor is a thread inside
+/// [`block_in_place`](crate::task::block_in_place) (as in tokio).
 pub fn is_driving_runtime() -> bool {
-    CURRENT.is_set()
+    CURRENT.is_set() && !crate::task::in_block_in_place()
 }
 
 // ===== runtime =====

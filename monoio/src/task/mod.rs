@@ -34,6 +34,8 @@ pub use self::join_set::JoinSet;
 
 mod local;
 pub use self::local::{block_in_place, spawn_local, LocalSet};
+#[cfg(feature = "sync")]
+pub(crate) use self::local::in_block_in_place;
 
 #[cfg(feature = "sync")]
 pub use crate::blocking::spawn_blocking;

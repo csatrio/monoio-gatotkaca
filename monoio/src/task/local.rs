@@ -25,11 +25,34 @@ where
 /// Run `f` here, now. The runtime has no other thread to move its tasks to, so `f` stalls
 /// every task of this thread until it returns; use [`spawn_blocking`](crate::spawn_blocking)
 /// for long work.
+///
+/// Inside `f` the thread does not count as driving a runtime (as in tokio), so blocking calls
+/// such as the `tokio` shim's `blocking_recv` are allowed there. A blocking call that waits for
+/// a task of this same thread never returns: that task cannot run until `f` does.
 pub fn block_in_place<F, R>(f: F) -> R
 where
     F: FnOnce() -> R,
 {
+    struct Depth;
+    impl Drop for Depth {
+        fn drop(&mut self) {
+            IN_PLACE.with(|d| d.set(d.get() - 1));
+        }
+    }
+    IN_PLACE.with(|d| d.set(d.get() + 1));
+    let _depth = Depth;
     f()
+}
+
+thread_local! {
+    /// How many [`block_in_place`] calls this thread is inside.
+    static IN_PLACE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether this thread is inside [`block_in_place`].
+#[cfg(feature = "sync")]
+pub(crate) fn in_block_in_place() -> bool {
+    IN_PLACE.try_with(|d| d.get() > 0).unwrap_or(false)
 }
 
 /// A set of tasks bound to the current thread (tokio's `task::LocalSet`).

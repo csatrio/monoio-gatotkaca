@@ -344,3 +344,7 @@ required-features = ["rt-multi-thread", "macros", "sync", "time", "test-util"]
 [[example]]
 name = "main_flavor"
 required-features = ["rt-multi-thread", "macros"]
+
+[[test]]
+name = "rt_blocking_shim"
+required-features = ["rt-multi-thread", "macros", "sync"]
