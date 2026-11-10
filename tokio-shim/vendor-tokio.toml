@@ -748,6 +748,11 @@ upstream = "tokio/src/sync/watch.rs"
 status = "verbatim"
 
 [[file]]
+path = "src/time/interval.rs"
+upstream = "tokio/src/time/interval.rs"
+status = "patched"
+
+[[file]]
 path = "src/tokio_test/macros.rs"
 upstream = "tokio-test-0.4.6/src/macros.rs"
 status = "tokio-test"
@@ -818,7 +823,7 @@ upstream = "tokio/src/util/wake_list.rs"
 status = "verbatim"
 
 # Shim-written files (derived from upstream where the name says so, but not copies):
-own = ["src/fs.rs", "src/gk/ktls.rs", "src/gk.rs", "src/io/async_fd.rs", "src/io/engine.rs", "src/io/poll_evented.rs", "src/lib.rs", "src/net/sys/mod.rs", "src/net/sys/pipe.rs", "src/net/sys/resolve.rs", "src/net/sys/tcp.rs", "src/net/sys/udp.rs", "src/net/sys/uds.rs", "src/process.rs", "src/runtime/context.rs", "src/runtime/mod.rs", "src/signal/pump.rs", "src/task/coop.rs", "src/task/mod.rs", "src/time.rs"]
+own = ["src/fs.rs", "src/gk/ktls.rs", "src/gk.rs", "src/io/async_fd.rs", "src/io/engine.rs", "src/io/poll_evented.rs", "src/lib.rs", "src/net/sys/mod.rs", "src/net/sys/pipe.rs", "src/net/sys/resolve.rs", "src/net/sys/tcp.rs", "src/net/sys/udp.rs", "src/net/sys/uds.rs", "src/process.rs", "src/runtime/context.rs", "src/runtime/mod.rs", "src/signal/pump.rs", "src/task/coop.rs", "src/task/mod.rs", "src/time/mod.rs"]
 
 # --- patch notes (hand-written; `scripts/vendor.py manifest` keeps everything from this line down) ---
 #
