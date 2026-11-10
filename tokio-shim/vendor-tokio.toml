@@ -53,6 +53,11 @@ upstream = "tokio/src/io/async_write.rs"
 status = "verbatim"
 
 [[file]]
+path = "src/io/blocking.rs"
+upstream = "tokio/src/io/blocking.rs"
+status = "verbatim"
+
+[[file]]
 path = "src/io/interest.rs"
 upstream = "tokio/src/io/interest.rs"
 status = "patched"
@@ -85,6 +90,26 @@ status = "verbatim"
 [[file]]
 path = "src/io/split.rs"
 upstream = "tokio/src/io/split.rs"
+status = "verbatim"
+
+[[file]]
+path = "src/io/stderr.rs"
+upstream = "tokio/src/io/stderr.rs"
+status = "verbatim"
+
+[[file]]
+path = "src/io/stdin.rs"
+upstream = "tokio/src/io/stdin.rs"
+status = "verbatim"
+
+[[file]]
+path = "src/io/stdio_common.rs"
+upstream = "tokio/src/io/stdio_common.rs"
+status = "verbatim"
+
+[[file]]
+path = "src/io/stdout.rs"
+upstream = "tokio/src/io/stdout.rs"
 status = "verbatim"
 
 [[file]]

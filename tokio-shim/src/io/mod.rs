@@ -196,6 +196,10 @@
 
 #![cfg_attr(not(feature = "net"), allow(dead_code, unused_imports))]
 
+cfg_io_blocking! {
+    pub(crate) mod blocking;
+}
+
 mod async_buf_read;
 pub use self::async_buf_read::AsyncBufRead;
 
@@ -248,7 +252,18 @@ cfg_net_unix! {
     }
 }
 
-// gk: `stdin`/`stdout`/`stderr` (`io-std`) need the blocking pool and arrive with the runtime shim (SH-RT).
+cfg_io_std! {
+    mod stdio_common;
+
+    mod stderr;
+    pub use stderr::{stderr, Stderr};
+
+    mod stdin;
+    pub use stdin::{stdin, Stdin};
+
+    mod stdout;
+    pub use stdout::{stdout, Stdout};
+}
 
 cfg_io_util! {
     mod split;
@@ -262,4 +277,26 @@ cfg_io_util! {
         copy, copy_bidirectional, copy_bidirectional_with_sizes, copy_buf, duplex, empty, repeat, sink, simplex, AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt,
         BufReader, BufStream, BufWriter, Chain, DuplexStream, Empty, Lines, Repeat, Sink, Split, Take, SimplexStream,
     };
+}
+
+cfg_io_blocking! {
+    /// Types in this module can be mocked out in tests.
+    mod sys {
+        // gk: tokio's `crate::blocking::{spawn_blocking, spawn_mandatory_blocking, JoinHandle}` are the
+        // engine's blocking pool: `monoio::multi_thread::compat::spawn_blocking` (panics outside a
+        // runtime, as tokio's) and its `JoinHandle`, whose output is `Result<R, JoinError>`.
+        pub(crate) use monoio::multi_thread::compat::spawn_blocking as run;
+        pub(crate) use monoio::task::JoinHandle as Blocking;
+
+        // gk: the engine pool has no separate mandatory spawn. When the runtime is already closed it
+        // hands back a cancelled `JoinHandle` (the closure is dropped and awaiting it yields a
+        // `JoinError`, which `io/blocking.rs` turns into an `io::Error`), where tokio returns `None`.
+        pub(crate) fn spawn_mandatory_blocking<F, R>(f: F) -> Option<Blocking<R>>
+        where
+            F: FnOnce() -> R + Send + 'static,
+            R: Send + 'static,
+        {
+            Some(run(f))
+        }
+    }
 }
