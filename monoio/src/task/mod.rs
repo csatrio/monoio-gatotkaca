@@ -46,8 +46,6 @@ pub mod compat {
     /// Without `sync` nothing crosses threads: the local [`spawn`](crate::spawn).
     #[cfg(not(feature = "sync"))]
     pub use super::spawn;
-    #[cfg(feature = "sync")]
-    pub use super::spawn_blocking;
     pub use super::{
         block_in_place, consume_budget, id, spawn_local, try_id, unconstrained, yield_now,
         AbortHandle, Id, JoinError, JoinHandle, JoinSet, LocalSet, Unconstrained,
@@ -57,6 +55,12 @@ pub mod compat {
     /// [`multi_thread::compat::spawn`](crate::multi_thread::compat::spawn).
     #[cfg(feature = "sync")]
     pub use crate::multi_thread::compat::spawn;
+    /// tokio's `spawn_blocking`: the current [`compat::Runtime`](crate::multi_thread::compat::Runtime)'s
+    /// pool, also from a thread that only entered it (`Handle::enter`) or a blocking thread; on a
+    /// plain monoio runtime the ring's pool. See
+    /// [`multi_thread::compat::spawn_blocking`](crate::multi_thread::compat::spawn_blocking).
+    #[cfg(feature = "sync")]
+    pub use crate::multi_thread::compat::spawn_blocking;
 }
 
 mod owned;
