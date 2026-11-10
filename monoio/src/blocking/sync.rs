@@ -11,25 +11,6 @@ mod imp {
         thread,
     };
 
-    /// `std::cell::UnsafeCell` with loom's closure API.
-    pub(crate) struct UnsafeCell<T>(std::cell::UnsafeCell<T>);
-
-    impl<T> UnsafeCell<T> {
-        pub(crate) fn new(value: T) -> Self {
-            Self(std::cell::UnsafeCell::new(value))
-        }
-
-        #[inline]
-        pub(crate) fn with<R>(&self, f: impl FnOnce(*const T) -> R) -> R {
-            f(self.0.get())
-        }
-
-        #[inline]
-        pub(crate) fn with_mut<R>(&self, f: impl FnOnce(*mut T) -> R) -> R {
-            f(self.0.get())
-        }
-    }
-
     /// A busy-wait step (another thread is in the middle of a two-step operation).
     #[inline]
     pub(crate) fn spin_hint() {
@@ -72,7 +53,6 @@ mod imp {
 #[cfg(loom)]
 mod imp {
     pub(crate) use loom::{
-        cell::UnsafeCell,
         sync::{
             atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize},
             Arc, Mutex, MutexGuard,
@@ -127,6 +107,8 @@ mod imp {
 }
 
 pub(crate) use imp::*;
+
+pub(crate) use crate::utils::cell::UnsafeCell;
 
 /// Lock, ignoring poison: every critical section of the pool leaves its data consistent, and jobs
 /// run outside of them.
