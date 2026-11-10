@@ -102,7 +102,16 @@ impl Handle {
     /// And this is because wrapping the function on an async makes it lazy,
     /// and so gets executed inside the runtime successfully without
     /// panicking.
+    #[track_caller]
     pub(crate) fn current() -> Self {
+        // Outside any runtime: tokio's wording (the `tokio` shim's timers are these; tokio's own
+        // tests match the message), instead of the scoped-TLS assertion.
+        if !crate::runtime::CURRENT.is_set() {
+            panic!(
+                "there is no reactor running, must be called from the context of a Tokio 1.x \
+                 runtime (no monoio runtime on this thread)"
+            );
+        }
         crate::runtime::CURRENT.with(|c| {
             c.time_handle.clone().expect(
                 "unable to get time handle, maybe you have not enable_timer on creating runtime?",
