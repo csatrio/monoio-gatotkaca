@@ -66,6 +66,8 @@ taskdump = []
 gk = ["fs", "bytes", "monoio/bytes"]
 # Public UDP `send_msg_zc` (Z2).
 gk-udp-zc = ["gk"]
+# kTLS under `tokio::gk::ktls`: `into_ktls` and AsyncRead/AsyncWrite for `KtlsStream`.
+gk-ktls = ["gk", "net", "monoio/ktls"]
 
 [dependencies]
 monoio = { package = "adaptif-gatotkaca-monoio", path = "../monoio", default-features = false, features = ["sync", "min-kernel-6-13"] }
@@ -177,8 +179,14 @@ required-features = ["fs", "macros", "io-util", "time"]
 [[test]]
 name = "fs_shim"
 required-features = ["fs", "gk", "macros", "io-util", "time"]
+# `tokio::gk::ktls` against a rustls client (needs a kernel with the `tls` module).
+[[test]]
+name = "gk_ktls"
+required-features = ["net", "macros", "io-util", "rt", "gk-ktls"]
 
 [dev-dependencies]
 # `futures` is used by the vendored unit tests (`src/tokio_test`). The real `tokio-test` is not used:
 # it needs the full `time` module (SH-RT).
 futures = { version = "0.3", default-features = false, features = ["std", "async-await", "executor"] }
+# tests/gk_ktls.rs: the ring provider for the server config and the client.
+rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "ring"] }

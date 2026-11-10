@@ -11,6 +11,8 @@ version = "0.0.0"
 [features]
 # forward the runtime counters (`cargo run -p monoio-examples --features metrics --example ..`)
 metrics = ["monoio/metrics"]
+# kernel TLS (`ktls-server`): `cargo run -p monoio-examples --features ktls --example ktls-server`
+ktls = ["monoio/ktls"]
 
 [dev-dependencies]
 monoio = { workspace = true, features = [
@@ -88,3 +90,7 @@ path = "tls_rustls_server.rs"
 name = "tls-rustls-client"
 path = "tls_rustls_client.rs"
 
+[[example]]
+name = "ktls-server"
+path = "ktls_server.rs"
+required-features = ["ktls"]

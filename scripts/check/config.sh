@@ -7,7 +7,7 @@
 #   tls-rustls-aws-lc-rs  alternative crypto provider to tls-rustls-ring (pick one).
 # Not listed because they are implied or default: async-cancel, macros, utils (default), tls-rustls,
 # min-kernel-6-1 and 6-7 (implied by min-kernel-6-13).
-GK_FEATURES="${GK_FEATURES-metrics,sync,splice,mkdirat,unlinkat,renameat,symlinkat,signal,signal-termination,zero-copy,udp-zc,debug,min-kernel-6-13,tls-rustls-ring}"
+GK_FEATURES="${GK_FEATURES-metrics,sync,splice,mkdirat,unlinkat,renameat,symlinkat,signal,signal-termination,zero-copy,udp-zc,debug,min-kernel-6-13,tls-rustls-ring,ktls}"
 GK_FEATURE_ARGS=(); [ -n "$GK_FEATURES" ] && GK_FEATURE_ARGS=(--features "$GK_FEATURES")
 
 # Extra arguments for `cargo test` (after the workspace flags).
@@ -22,4 +22,5 @@ GK_FORBIDDEN_RUNTIMES=(async-std smol glommio tokio-uring actix-rt)
 GK_TREE_KNOWN_FILE="${GK_TREE_KNOWN_FILE:-$GK_SCRIPTS_DIR/check/tree-guard.known}"
 
 # Features for the `tokio` shim's own test run (scripts/check/test.sh runs it after the workspace tests).
-GK_SHIM_TEST_FEATURES="${GK_SHIM_TEST_FEATURES:-full,test-util,gk}"
+# gk-ktls: tests/gk_ktls.rs (`tokio::gk::ktls`).
+GK_SHIM_TEST_FEATURES="${GK_SHIM_TEST_FEATURES:-full,test-util,gk,gk-ktls}"

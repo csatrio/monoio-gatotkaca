@@ -793,7 +793,7 @@ upstream = "tokio/src/util/wake_list.rs"
 status = "verbatim"
 
 # Shim-written files (derived from upstream where the name says so, but not copies):
-own = ["src/fs.rs", "src/gk.rs", "src/io/async_fd.rs", "src/io/engine.rs", "src/io/poll_evented.rs", "src/lib.rs", "src/net/sys/mod.rs", "src/net/sys/pipe.rs", "src/net/sys/resolve.rs", "src/net/sys/tcp.rs", "src/net/sys/udp.rs", "src/net/sys/uds.rs", "src/process.rs", "src/runtime/context.rs", "src/runtime/mod.rs", "src/signal.rs", "src/task/coop.rs", "src/task/mod.rs", "src/time.rs"]
+own = ["src/fs.rs", "src/gk/ktls.rs", "src/gk.rs", "src/io/async_fd.rs", "src/io/engine.rs", "src/io/poll_evented.rs", "src/lib.rs", "src/net/sys/mod.rs", "src/net/sys/pipe.rs", "src/net/sys/resolve.rs", "src/net/sys/tcp.rs", "src/net/sys/udp.rs", "src/net/sys/uds.rs", "src/process.rs", "src/runtime/context.rs", "src/runtime/mod.rs", "src/signal.rs", "src/task/coop.rs", "src/task/mod.rs", "src/time.rs"]
 
 # --- patch notes (hand-written; `scripts/vendor.py manifest` keeps everything from this line down) ---
 #

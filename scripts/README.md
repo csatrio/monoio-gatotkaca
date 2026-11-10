@@ -41,7 +41,8 @@ is not valid for a merge.
 2. **Cases** `zc/cases/*.sh`, each started with the server command in an env var and traced with
    `strace -ff -yy -s 8` (`ZC_PORT` is exported to the server): `ZC_H1_SERVER` (HTTP/1 head+body flush is one
    `writev`/`sendmsg` with >= 2 iovecs and never a flattened write >= `ZC_FLATTEN_BYTES`, default 16384),
-   `ZC_HTTPS_SERVER` (`TCP_ULP "tls"` + `SOL_TLS` TX/RX), `ZC_ZC_SERVER` (`MSG_ZEROCOPY`, or io_uring `SEND_ZC`
+   `ZC_HTTPS_SERVER` (`TCP_ULP "tls"` + `SOL_TLS` TX/RX, head + body in one `sendmsg`; unset: the engine's
+   `ktls-server` example, built by the case), `ZC_ZC_SERVER` (`MSG_ZEROCOPY`, or io_uring `SEND_ZC`
    from a tracepoint log in `ZC_URING_TRACE`). A case without its server is SKIPPED; `--require` (used by
    `check.sh --zc`) turns a skip into a failure, so the proof cannot pass by running nothing.
 3. Copy counters: servers print `ZC <name>=<n>` lines, checked with `zc_assert_counter` against

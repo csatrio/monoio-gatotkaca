@@ -46,7 +46,7 @@
 //! Every feature any crate in the tree requests exists (Cargo fails resolution otherwise), even when it
 //! has no content: `full`, `fs`, `io-util`, `io-std`, `macros`, `net`, `process`, `rt`,
 //! `rt-multi-thread`, `signal`, `sync`, `time`, `test-util`, `parking_lot`, `tracing`, `stats`,
-//! `taskdump`. Shim-only: `gk`, `gk-udp-zc`.
+//! `taskdump`. Shim-only: `gk`, `gk-udp-zc`, `gk-ktls`.
 
 // Includes re-exports used by macros.
 //
