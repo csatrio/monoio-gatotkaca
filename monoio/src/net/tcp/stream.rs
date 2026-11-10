@@ -366,7 +366,8 @@ impl TcpStream {
     /// caller's buffer). One waker per direction: a reader and a writer can wait at once; two
     /// tasks polling the same direction are last-poller-wins. Do not mix with ring receives
     /// (`read`, `recv_op`, ...) on the same socket: `try_recv` returns `WouldBlock` while one is
-    /// in flight.
+    /// in flight, and that `WouldBlock` does not clear the readiness (it says nothing about the
+    /// socket), so polling again returns at once.
     ///
     /// Must be polled on the runtime thread that owns the socket.
     ///
@@ -386,7 +387,8 @@ impl TcpStream {
     /// [`try_send_vectored`](Self::try_send_vectored). On `WouldBlock` from those calls the
     /// readiness is cleared by the call itself, so just poll again;
     /// [`clear_readiness(r)`](Self::clear_readiness) is only needed after a `WouldBlock` from a
-    /// syscall you make on the raw fd yourself.
+    /// syscall you make on the raw fd yourself. As for reads, a `WouldBlock` because a ring send
+    /// is in flight does not clear it.
     ///
     /// [`WRITABLE`]: crate::io::Ready::WRITABLE
     /// [`WRITE_CLOSED`]: crate::io::Ready::WRITE_CLOSED
