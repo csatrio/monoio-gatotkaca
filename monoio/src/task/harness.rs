@@ -153,6 +153,10 @@ where
     }
 
     // ===== join handle =====
+    //
+    // `task::loom_tests` (`join_*`) mirrors `complete`, `can_read_output`, `set_join_waker`,
+    // `try_read_output`, `drop_join_handle_slow` and `drop_reference` step for step: keep them in
+    // step when changing these.
 
     /// Read the task output into `dst`.
     pub(super) fn try_read_output(
