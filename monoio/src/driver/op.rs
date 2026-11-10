@@ -174,9 +174,9 @@ impl<T: OpAble> Op<T> {
     /// If polled again after `Ready`.
     #[inline]
     pub(crate) fn poll_meta(&mut self, cx: &mut Context<'_>) -> Poll<CompletionMeta> {
-        // Coop budget (off: one TLS load). When spent, yield even if the result is ready: it
-        // stays in the op slot and is returned on the next poll.
-        let budget = ready!(crate::task::coop::poll_proceed(cx));
+        // Coop budget (one TLS load; one store per result, none when off). When spent, yield
+        // even if the result is ready: it stays in the op slot and is returned on the next poll.
+        let budget = ready!(crate::task::coop::poll_budget(cx));
         if self.index == usize::MAX {
             unexpected_state();
         }

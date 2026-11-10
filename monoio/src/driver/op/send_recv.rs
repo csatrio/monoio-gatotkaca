@@ -317,7 +317,7 @@ impl<D: PairOp> PairFuture<D> {
                 data,
             } => {
                 // Coop budget: the pair is one result.
-                let budget = ready!(crate::task::coop::poll_proceed(cx));
+                let budget = ready!(crate::task::coop::poll_budget(cx));
                 let (send, recv) = loop {
                     let meta = ready!(UringInner::poll_op(&driver.0, *index, cx));
                     // `Ready` freed the slot.

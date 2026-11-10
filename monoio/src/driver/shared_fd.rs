@@ -378,13 +378,15 @@ impl SharedFd {
 
     /// Readiness of the read direction (`READABLE`, `READ_CLOSED`, `ERROR`); see
     /// `driver/readiness.rs`. Must be polled inside a runtime; on another runtime than before,
-    /// the direction's poll moves to it.
+    /// the direction's poll moves to it. A `Ready` spends one unit of the coop budget; with the
+    /// budget spent this wakes the task and returns `Pending` (as tokio's `poll_read_ready`).
     #[inline]
     pub(crate) fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<Ready>> {
         self.inner.io.poll_ready(self.fd_ref(), Direction::Read, cx)
     }
 
-    /// Readiness of the write direction (`WRITABLE`, `WRITE_CLOSED`, `ERROR`).
+    /// Readiness of the write direction (`WRITABLE`, `WRITE_CLOSED`, `ERROR`); coop budget as
+    /// [`poll_read_ready`](Self::poll_read_ready).
     #[inline]
     pub(crate) fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<Ready>> {
         self.inner

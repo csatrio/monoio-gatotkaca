@@ -311,8 +311,11 @@ impl<D> Runtime<D> {
                 set_poll();
                 let coop = self.context.coop_budget;
                 let lifo = self.context.lifo_slot;
-                // A runtime without coop must not inherit a budget left by an earlier one.
+                // A runtime without coop must not inherit a budget left by an earlier one, and
+                // code that runs on this thread after `block_on` (another executor) must not see
+                // a spent one: unconstrained now and again on the way out (also on a panic).
                 crate::task::coop::set(crate::task::coop::UNCONSTRAINED);
+                let _coop_reset = crate::task::coop::ResetOnDrop;
                 // Same for the small-I/O priority threshold the driver reads.
                 crate::scheduler::set_small_io_max(self.context.small_io_max);
                 self.context.tasks.set_prio(self.context.small_io_max != 0);

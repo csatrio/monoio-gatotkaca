@@ -29,6 +29,10 @@ where
 /// Inside `f` the thread does not count as driving a runtime (as in tokio), so blocking calls
 /// such as the `tokio` shim's `blocking_recv` are allowed there. A blocking call that waits for
 /// a task of this same thread never returns: that task cannot run until `f` does.
+///
+/// `f` runs without a coop budget (as tokio): a nested executor inside it (such as
+/// `futures::executor::block_on`) would otherwise see the caller's spent budget forever, since
+/// only the runtime resets it. The caller's budget is back when `f` returns.
 pub fn block_in_place<F, R>(f: F) -> R
 where
     F: FnOnce() -> R,
@@ -41,7 +45,7 @@ where
     }
     IN_PLACE.with(|d| d.set(d.get() + 1));
     let _depth = Depth;
-    f()
+    super::coop::with_unconstrained(f)
 }
 
 thread_local! {

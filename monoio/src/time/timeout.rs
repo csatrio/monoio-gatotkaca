@@ -168,15 +168,24 @@ where
     fn poll(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Self::Output> {
         let me = self.project();
 
+        let had_budget_before = crate::task::coop::has_budget_remaining();
+
         // First, try polling the future
         if let Poll::Ready(v) = me.value.poll(cx) {
             return Poll::Ready(Ok(v));
         }
 
-        // Now check the timer
-        match me.delay.poll(cx) {
+        // Now check the timer. If the future spent the last of the coop budget, poll the timer
+        // without one (as tokio): a future that always spends the whole budget would otherwise
+        // keep the timer from ever being checked.
+        let poll_delay = move || match me.delay.poll(cx) {
             Poll::Ready(()) => Poll::Ready(Err(Elapsed::new())),
             Poll::Pending => Poll::Pending,
+        };
+        if had_budget_before && !crate::task::coop::has_budget_remaining() {
+            crate::task::coop::with_unconstrained(poll_delay)
+        } else {
+            poll_delay()
         }
     }
 }

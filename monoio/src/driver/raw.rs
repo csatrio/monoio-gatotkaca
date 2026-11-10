@@ -281,7 +281,7 @@ impl<T: Unpin + 'static> MultiOp<T> {
     /// With [`coop_budget`](crate::RuntimeBuilder::coop_budget), each CQE taken spends one unit
     /// of the task's budget; once it is spent this yields (the CQE stays queued).
     pub fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Cqe>> {
-        let budget = ready!(crate::task::coop::poll_proceed(cx));
+        let budget = ready!(crate::task::coop::poll_budget(cx));
         let next = ready!(self.0.poll_next(cx));
         crate::task::coop::consume(budget);
         Poll::Ready(next)

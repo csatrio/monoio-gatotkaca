@@ -379,7 +379,7 @@ impl ScheduledIo {
         dir: Direction,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<Ready>> {
-        let budget = ready!(coop::poll_proceed(cx));
+        let budget = ready!(coop::poll_budget(cx));
         let res = ready!(self.poll_dir(fd, dir, dir.mask(), Waiter::Dedicated, cx));
         coop::consume(budget);
         Poll::Ready(res)
@@ -509,7 +509,7 @@ impl ScheduledIo {
     ) -> io::Result<R> {
         loop {
             let ev = self.readiness(fd, interest).await?;
-            let budget = std::future::poll_fn(coop::poll_proceed).await;
+            let budget = std::future::poll_fn(coop::poll_budget).await;
             match f() {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.clear(ev),
                 res => {

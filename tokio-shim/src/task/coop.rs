@@ -1,38 +1,63 @@
-//! Cooperative scheduling hooks.
+//! Cooperative scheduling: tokio's `task::coop` API.
 //!
-//! gk: `poll_proceed` and `RestoreOnPending` are placeholders: the budget the vendored `sync`/`io` code
-//! checks is not enforced yet, so every poll makes progress (E8 replaces them with the engine's budget).
-//! `consume_budget` and `unconstrained` are the engine's.
+//! gk: not vendored. The budget is the engine's (`monoio::task::coop`): 128 units per task poll by
+//! default, reset by the engine before each task poll, spent by its op futures, readiness polls
+//! and timers. This module re-exports it and builds tokio's `poll_budget_available` and
+//! `cooperative` on top (as tokio does on its own budget), so the vendored `sync`/`io` code that
+//! calls `crate::task::coop::*` charges the same budget as the engine's resources.
 
-use std::task::{Context, Poll};
+use std::{
+    future::Future,
+    pin::Pin,
+    task::{ready, Context, Poll},
+};
 
-/// Value returned by [`poll_proceed`]; restores the budget unit when dropped without progress.
-#[derive(Debug)]
-pub struct RestoreOnPending(());
+pub use monoio::task::coop::{
+    consume_budget, has_budget_remaining, poll_proceed, unconstrained, RestoreOnPending,
+    Unconstrained,
+};
 
-impl RestoreOnPending {
-    /// Signals that the poll made progress, so the budget unit stays consumed.
-    pub fn made_progress(&self) {}
-}
-
-/// Returns `Poll::Ready` while the task still has budget left.
-#[inline]
-pub fn poll_proceed(cx: &mut Context<'_>) -> Poll<RestoreOnPending> {
-    let _ = cx;
-    Poll::Ready(RestoreOnPending(()))
-}
-
+/// `Ready` while the task has budget left, without spending any; otherwise wakes the task and
+/// returns `Pending` (used by `select!` before it polls its branches).
 #[doc(hidden)]
 #[inline]
-pub fn poll_budget_available(_cx: &mut Context<'_>) -> Poll<()> {
-    Poll::Ready(())
+pub fn poll_budget_available(cx: &mut Context<'_>) -> Poll<()> {
+    if has_budget_remaining() {
+        Poll::Ready(())
+    } else {
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
 }
 
-// gk: the engine's `consume_budget` and `unconstrained` (its per-task budget is opt-in,
-// `RuntimeBuilder::coop_budget`; the shim's runtimes leave it off until E8).
-pub use monoio::task::{consume_budget, unconstrained, Unconstrained};
+pin_project_lite::pin_project! {
+    /// Future wrapper to ensure cooperative scheduling created by [`cooperative`].
+    #[must_use = "futures do nothing unless polled"]
+    #[derive(Debug)]
+    pub struct Coop<F: Future> {
+        #[pin]
+        fut: F,
+    }
+}
 
-#[allow(dead_code)]
-pub(crate) fn cooperative<F: std::future::Future>(fut: F) -> F {
-    fut
+impl<F: Future> Future for Coop<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let coop = ready!(poll_proceed(cx));
+        let me = self.project();
+        if let Poll::Ready(ret) = me.fut.poll(cx) {
+            coop.made_progress();
+            Poll::Ready(ret)
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+/// Wraps `fut` so that each poll first spends a unit of the task's budget (yielding when it is
+/// spent), and keeps the unit only when `fut` completes.
+#[inline]
+pub fn cooperative<F: Future>(fut: F) -> Coop<F> {
+    Coop { fut }
 }

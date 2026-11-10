@@ -204,7 +204,7 @@ impl<T: Unpin + 'static, const N: usize> ChainOp<T, N> {
     /// The skip shape: resolve on the chain's one CQE.
     fn poll_shared(&mut self, cx: &mut Context<'_>) -> Poll<([Cqe; N], T)> {
         // Coop budget: the whole chain counts as one result.
-        let budget = ready!(crate::task::coop::poll_proceed(cx));
+        let budget = ready!(crate::task::coop::poll_budget(cx));
         let meta = ready!(UringInner::poll_op(&self.driver.0, self.slots[0], cx));
         // Polling `Ready` freed the slot.
         self.slots[0] = usize::MAX;
@@ -246,7 +246,7 @@ impl<T: Unpin + 'static, const N: usize> Future for ChainOp<T, N> {
             return me.poll_shared(cx);
         }
         // Coop budget: the whole chain counts as one result.
-        let budget = ready!(crate::task::coop::poll_proceed(cx));
+        let budget = ready!(crate::task::coop::poll_budget(cx));
         let mut pending = false;
         for (slot, cqe) in me.slots.iter_mut().zip(me.cqes.iter_mut()) {
             if *slot == usize::MAX {

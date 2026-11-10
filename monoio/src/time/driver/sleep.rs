@@ -282,7 +282,12 @@ impl Future for Sleep {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Self::Output> {
+        // Coop budget, as tokio: an elapsed sleep polled in a loop (or an `Interval` that keeps
+        // missing ticks) yields once the budget is spent; a unit is spent only when it is ready.
+        let budget = ready!(crate::task::coop::poll_budget(cx));
         let me = self.project();
-        me.entry.poll_elapsed(cx, *me.deadline)
+        ready!(me.entry.poll_elapsed(cx, *me.deadline));
+        crate::task::coop::consume(budget);
+        Poll::Ready(())
     }
 }

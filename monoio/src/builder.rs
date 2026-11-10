@@ -144,7 +144,7 @@ impl<T> RuntimeBuilder<T> {
             urb: io_uring::IoUring::builder(),
             opts: DriverOptions::default(),
             task_budget: None,
-            coop_budget: None,
+            coop_budget: Some(crate::task::coop::DEFAULT_BUDGET),
             lifo_slot: false,
             small_io_max: 0,
             iowq_max_workers: None,
@@ -518,18 +518,22 @@ impl<D> RuntimeBuilder<D> {
         self
     }
 
-    /// Cooperative budget per task poll (off by default). With `Some(n)`, a task may take `n`
-    /// ready results from I/O futures (op futures, `uring::MultiOp::next`, `uring::submit_chain`)
-    /// and [`task::consume_budget`](crate::task::consume_budget) calls per poll; the next one
-    /// wakes the task and returns `Pending`, so it goes to the back of the ready queue (the
-    /// result stays queued, nothing is lost). `Some(0)` is treated as `Some(1)`.
+    /// Cooperative budget per task poll: `Some(128)` by default (tokio's budget), `None` turns
+    /// it off. With `Some(n)`, a task may take `n` ready results per poll from I/O futures (op
+    /// futures, `uring::MultiOp::next`, `uring::submit_chain`), `poll_read_ready` /
+    /// `poll_write_ready`, timers ([`Sleep`](crate::time::Sleep), so also `Interval` ticks and
+    /// `timeout`) and [`task::consume_budget`](crate::task::consume_budget) calls (and
+    /// [`task::coop::poll_proceed`](crate::task::coop::poll_proceed) in your own futures); the
+    /// next one wakes the task and returns `Pending`, so it goes to the back of the ready queue
+    /// (the result stays queued, nothing is lost). `Some(0)` is treated as `Some(1)`.
     ///
     /// An op future is always `Pending` on its first poll, so this only limits tasks that keep
-    /// finding results already queued: multishot `MultiOp`s, chains, CPU loops with
-    /// `consume_budget`. The typed multishot streams (`AcceptStream`, `RecvStream`) are not
-    /// budgeted. Exempt a future with [`task::unconstrained`](crate::task::unconstrained).
-    /// Without `sync`, the main future of `block_on` is polled again right away when it yields,
-    /// so the budget does not help there.
+    /// finding results already queued: multishot `MultiOp`s, chains, readiness loops, elapsed
+    /// timers, CPU loops with `consume_budget`. The typed multishot streams (`AcceptStream`,
+    /// `RecvStream`) are not budgeted. Exempt a future with
+    /// [`task::unconstrained`](crate::task::unconstrained). Without `sync`, the main future of
+    /// `block_on` is not a task: it is polled at most once per round, and when it woke itself
+    /// the runtime reaps completions and fires due timers before polling it again.
     #[must_use]
     pub fn coop_budget(mut self, n: Option<u32>) -> Self {
         self.coop_budget = n.map(|n| n.clamp(1, crate::task::coop::UNCONSTRAINED - 1));
