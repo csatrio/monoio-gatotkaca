@@ -19,15 +19,21 @@ pub(super) mod sleep;
 #[cfg(all(test, feature = "sync"))]
 mod thread_tests;
 
+#[cfg(all(test, feature = "sync", loom))]
+mod loom_tests;
+
 use std::{
     fmt, io,
     ptr::NonNull,
-    sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
-        Arc, OnceLock,
-    },
+    sync::{atomic::Ordering::Relaxed, Arc, OnceLock},
     task::Waker,
 };
+
+// loom atomics under `--cfg loom` (`loom_tests`), like the entries' state words.
+#[cfg(loom)]
+use loom::sync::atomic::{AtomicBool, AtomicU64};
+#[cfg(not(loom))]
+use std::sync::atomic::{AtomicBool, AtomicU64};
 
 use crate::{
     driver::{ring::RingId, Driver},
@@ -509,6 +515,22 @@ impl Inner {
             wheel: SpinLock::new(wheel::Wheel::new(elapsed)),
             gone: AtomicBool::new(false),
         }
+    }
+}
+
+#[cfg(all(test, loom))]
+impl Handle {
+    /// A wheel without a driver or runtime, at the tick `elapsed`, for the loom models: they run
+    /// it with `process_at_time` themselves. `ring` must not be the current thread's (none, on a
+    /// model thread), so every entry takes the foreign-thread path.
+    pub(super) fn for_model(ring: RingId, elapsed: u64) -> Handle {
+        Handle::new(Arc::new(Inner {
+            time_source: ClockTime::new(Clock::new()),
+            ring,
+            next_wake: AtomicU64::new(0),
+            wheel: SpinLock::new(wheel::Wheel::new(elapsed)),
+            gone: AtomicBool::new(false),
+        }))
     }
 }
 

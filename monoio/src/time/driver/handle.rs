@@ -47,7 +47,9 @@ impl Handle {
     /// Wakes the runtime that runs this wheel, so it computes its park timeout again: another
     /// thread registered a timer earlier than any it had.
     pub(super) fn wake_ring(&self) {
-        #[cfg(feature = "sync")]
+        // Not under loom: the models' wheels belong to no runtime, and the wake would reach for
+        // the thread's runtime context (plain thread-locals, which loom does not model).
+        #[cfg(all(feature = "sync", not(loom)))]
         crate::runtime::wake_remote(self.ring(), std::task::Waker::noop().clone());
     }
 }

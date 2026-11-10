@@ -71,12 +71,23 @@ use std::{
     marker::PhantomPinned,
     pin::Pin,
     ptr::NonNull,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    sync::atomic::Ordering::Relaxed,
     task::{Context, Poll, Waker},
 };
 
+// Under loom (`time::driver::loom_tests`) the state words are loom atomics and the waker and
+// list links loom-checked cells, so the model sees every access the owner and the wheel make.
+#[cfg(loom)]
+use loom::sync::atomic::AtomicU64;
+#[cfg(not(loom))]
+use std::sync::atomic::AtomicU64;
+
 use super::{coarse, wheel::Wheel, Handle};
-use crate::{driver::ring, time::Instant, utils::linked_list};
+use crate::{
+    driver::ring,
+    time::Instant,
+    utils::{cell, linked_list},
+};
 
 /// Not in the wheel, and fired: a `Sleep` that completed, a `Deadline` that expired while armed.
 const STATE_DEREGISTERED: u64 = u64::MAX;
@@ -155,10 +166,10 @@ pub(crate) struct TimerShared {
 
     /// A link within the doubly-linked list of timers on a particular level and
     /// slot. Valid only while registered. Only touched under the wheel's lock.
-    pointers: UnsafeCell<linked_list::Pointers<TimerShared>>,
+    pointers: cell::UnsafeCell<linked_list::Pointers<TimerShared>>,
 
     /// The waker of the task that last got `Pending` from this timer.
-    waker: UnsafeCell<Option<Waker>>,
+    waker: cell::UnsafeCell<Option<Waker>>,
 
     _p: PhantomPinned,
 }
@@ -177,8 +188,8 @@ impl TimerShared {
         Self {
             state: AtomicU64::new(state),
             cached_when: AtomicU64::new(0),
-            pointers: UnsafeCell::new(linked_list::Pointers::new()),
-            waker: UnsafeCell::new(None),
+            pointers: cell::UnsafeCell::new(linked_list::Pointers::new()),
+            waker: cell::UnsafeCell::new(None),
             _p: PhantomPinned,
         }
     }
@@ -311,14 +322,21 @@ impl TimerShared {
     fn register_waker(&self, waker: &Waker) -> Option<Waker> {
         // SAFETY: the owner's access (see `poll`); the reference ends before the cell is written,
         // and `same_waker` only compares pointers (it calls nothing).
-        match unsafe { (*self.waker.get()).as_ref() } {
+        let same = self
+            .waker
+            .with(|w| unsafe { (*w).as_ref() }.map(|old| same_waker(old, waker)));
+        match same {
             // A timer made for one request: its first `Pending`.
             None => {
-                unsafe { *self.waker.get() = Some(waker.clone()) };
+                // The clone is a call into the waker's vtable; it happens before the cell is
+                // touched.
+                let new = waker.clone();
+                // SAFETY: as above; the stored `None` needs no drop.
+                self.waker.with_mut(|w| unsafe { *w = Some(new) });
                 None
             }
-            Some(old) if same_waker(old, waker) => None,
-            Some(_) => self.replace_waker(waker),
+            Some(true) => None,
+            Some(false) => self.replace_waker(waker),
         }
     }
 
@@ -327,7 +345,8 @@ impl TimerShared {
     fn replace_waker(&self, waker: &Waker) -> Option<Waker> {
         // The clone is a call into the waker's vtable; it happens before the cell is touched.
         let new = waker.clone();
-        unsafe { (*self.waker.get()).replace(new) }
+        // SAFETY: the owner's access (see `poll`).
+        self.waker.with_mut(|w| unsafe { (*w).replace(new) })
     }
 
     /// Marks this timer as being moved to the pending list, if its scheduled
@@ -370,7 +389,7 @@ impl TimerShared {
         }
         // SAFETY: under the wheel's lock; the owner touches the waker only when local (this
         // thread, not now) or under the same lock.
-        let waker = unsafe { (*self.waker.get()).take() };
+        let waker = self.waker.with_mut(|w| unsafe { (*w).take() });
         if state == STATE_PENDING_SILENT {
             self.set_state(STATE_INIT);
             return (waker, false);
@@ -440,7 +459,9 @@ unsafe impl linked_list::Link for TimerShared {
     unsafe fn pointers(
         target: NonNull<Self::Target>,
     ) -> NonNull<linked_list::Pointers<Self::Target>> {
-        unsafe { NonNull::new_unchecked(target.as_ref().pointers.get()) }
+        // Under loom this counts as a write of the links: the list works on them through the
+        // pointer right after (always under the wheel's lock).
+        unsafe { NonNull::new_unchecked(target.as_ref().pointers.with_mut(|p| p)) }
     }
 }
 
@@ -775,7 +796,40 @@ impl Drop for TimerEntry {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, loom))]
+impl TimerEntry {
+    /// `reset` to a tick, as the model's clock (the same path, without the real clock).
+    pub(super) fn set_tick_for_test(self: Pin<&mut Self>, tick: u64) {
+        self.set_tick(|_| tick);
+    }
+
+    /// Whether the entry is linked into its wheel.
+    pub(super) fn is_registered(&self) -> bool {
+        self.inner().is_registered()
+    }
+
+    /// Not registered and not fired (`STATE_INIT`).
+    pub(super) fn is_init(&self) -> bool {
+        self.inner().state() == STATE_INIT
+    }
+
+    /// Whether the entry holds a waker (the wheel did not take it yet), read under the wheel's
+    /// lock.
+    pub(super) fn has_waker(&self) -> bool {
+        let _wheel = self.driver.lock();
+        // SAFETY: the owner's access, with the wheel locked.
+        self.inner().waker.with(|w| unsafe { (*w).is_some() })
+    }
+
+    /// The true expiration tick, if the entry is scheduled.
+    pub(super) fn scheduled_tick(&self) -> Option<u64> {
+        let state = self.inner().state();
+        (state < STATE_MIN_VALUE).then_some(state)
+    }
+}
+
+// Sizes of the std build (loom's atomics and cells are larger).
+#[cfg(all(test, not(loom)))]
 mod tests {
     use std::mem::{align_of, size_of};
 
