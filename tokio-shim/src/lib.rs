@@ -93,6 +93,9 @@ cfg_not_sync! {
 
 // gk: `task` holds the coop budget hooks the vendored `sync` needs; the rest is SH-RT.
 pub mod task;
+cfg_rt! {
+    pub use task::spawn;
+}
 cfg_time! {
     pub mod time;
 }

@@ -190,3 +190,7 @@ required-features = ["net", "macros", "io-util", "rt", "gk-ktls"]
 futures = { version = "0.3", default-features = false, features = ["std", "async-await", "executor"] }
 # tests/gk_ktls.rs: the ring provider for the server config and the client.
 rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "ring"] }
+
+[[test]]
+name = "rt_smoke"
+required-features = ["rt-multi-thread", "macros"]
