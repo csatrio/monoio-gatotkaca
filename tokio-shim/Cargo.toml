@@ -99,6 +99,28 @@ name = "async_fd"
 # `tokio::io::unix::AsyncFd` on a monoio runtime (no tokio runtime yet, SH-RT).
 required-features = ["net", "macros", "sync", "time"]
 
+# tokio 1.54.1's net tests and the shim's own (`tests/support` holds their runtime and helpers).
+# scripts/check/test.sh fails if one of them runs fewer tests than it has.
+[[test]]
+name = "tcp_stream"
+required-features = ["net", "macros", "io-util", "time"]
+
+[[test]]
+name = "tcp_split"
+required-features = ["net", "macros", "io-util", "time"]
+
+[[test]]
+name = "tcp_into_split"
+required-features = ["net", "macros", "io-util", "time"]
+
+[[test]]
+name = "udp"
+required-features = ["net", "macros", "io-util", "time", "sync"]
+
+[[test]]
+name = "uds_stream"
+required-features = ["net", "macros", "io-util", "time"]
+
 [dev-dependencies]
 # `futures` is used by the vendored unit tests (`src/tokio_test`). The real `tokio-test` is not used:
 # it needs the full `time` module (SH-RT).
