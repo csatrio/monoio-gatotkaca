@@ -31,6 +31,9 @@ cfg_rt! {
 
     use monoio::multi_thread::compat::Builder as Engine;
 
+    mod local_runtime;
+    pub use local_runtime::{LocalOptions, LocalRuntime};
+
     /// Builds a [`Runtime`] with custom settings (tokio's `runtime::Builder`).
     ///
     /// ```
@@ -204,6 +207,19 @@ cfg_rt! {
                 self.start_paused = start_paused;
                 self
             }
+        }
+
+        /// Creates a [`LocalRuntime`] (current-thread builders only).
+        ///
+        /// # Panics
+        /// On a multi-thread builder, as tokio.
+        pub fn build_local(&mut self, options: LocalOptions) -> io::Result<LocalRuntime> {
+            let _ = options;
+            let rt = self.build()?;
+            if rt.handle().runtime_flavor() != RuntimeFlavor::CurrentThread {
+                panic!("Only current_thread and local runtimes are supported by `build_local`");
+            }
+            Ok(LocalRuntime::from_runtime(rt))
         }
 
         /// Creates the runtime (the multi-thread flavor starts its workers here).
