@@ -462,7 +462,7 @@ enum NoWait {
     /// Nothing read and the cursor did not move: the data is not in the page cache (`EAGAIN`),
     /// end of file, or another error. The ring read decides (and reports the error).
     Miss,
-    /// The file or kernel does not take `RWF_NOWAIT` (`EOPNOTSUPP`, `EINVAL`, `ENOSYS`); the
+    /// The file or kernel does not take `RWF_NOWAIT` (`EOPNOTSUPP`, `EINVAL`, `ENOSYS`, or `EPERM`/`EACCES` from a seccomp/LSM policy); the
     /// cursor did not move. Stop trying on this file.
     Unsupported,
 }
