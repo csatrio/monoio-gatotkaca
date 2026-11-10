@@ -21,6 +21,7 @@ GK_SHIM_SIGNAL_MIN="${GK_SHIM_SIGNAL_MIN:-signal_ctrl_c:1 signal_usr1:1 signal_t
 GK_SHIM_TIME_MIN="${GK_SHIM_TIME_MIN:-time_sleep:9 time_timeout:2 time_interval:6 time_rt:4 time_panic:4 time_shim:29 io_std_shim:6}"
 # The same for the shim's task/runtime tests (SH-RT): "<file>:<tests that run, ignored ones excluded>".
 GK_SHIM_RT_MIN="${GK_SHIM_RT_MIN:-rt_smoke:2 rt_local:6 rt_handle:6 task_abort:8 task_blocking:9 task_id:12 task_join_set:15 task_local:6 task_local_set:18 task_shim:17 task_yield_now:2}"
+GK_SHIM_MACROS_MIN="${GK_SHIM_MACROS_MIN:-macros_select:32 macros_join:14 macros_try_join:15 macros_pin:1 macros_test:6 macros_rename_test:3 macros_flavor:8}"
 
 run_tests() {
   local rc=0 log
@@ -31,7 +32,7 @@ run_tests() {
   [ "${PIPESTATUS[0]}" = 0 ] || rc=1
   # The libtest summary that follows "Running tests/<file>.rs".
   local n entry file min
-  for entry in "vendored_smoke:$GK_SHIM_SMOKE_MIN" $GK_SHIM_NET_MIN $GK_SHIM_FS_MIN $GK_SHIM_SIGNAL_MIN $GK_SHIM_TIME_MIN $GK_SHIM_RT_MIN; do
+  for entry in "vendored_smoke:$GK_SHIM_SMOKE_MIN" $GK_SHIM_NET_MIN $GK_SHIM_FS_MIN $GK_SHIM_SIGNAL_MIN $GK_SHIM_TIME_MIN $GK_SHIM_RT_MIN $GK_SHIM_MACROS_MIN; do
     file="${entry%%:*}" min="${entry##*:}"
     n="$(awk -v f="Running tests/$file.rs" 'index($0, f) {s=1} s && /^test result:/ {
              for (i=1;i<=NF;i++) if ($i ~ /^passed;?$/) { print $(i-1); exit } }' "$log")"

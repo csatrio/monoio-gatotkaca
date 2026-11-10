@@ -312,3 +312,35 @@ required-features = ["rt-multi-thread", "macros", "sync", "time"]
 [[test]]
 name = "rt_local"
 required-features = ["rt-multi-thread", "macros", "sync"]
+
+[[test]]
+name = "macros_select"
+required-features = ["rt-multi-thread", "macros", "sync", "time", "full"]
+
+[[test]]
+name = "macros_join"
+required-features = ["rt-multi-thread", "macros", "sync", "time", "full"]
+
+[[test]]
+name = "macros_try_join"
+required-features = ["rt-multi-thread", "macros", "sync", "time", "full"]
+
+[[test]]
+name = "macros_pin"
+required-features = ["rt-multi-thread", "macros", "sync", "time", "full"]
+
+[[test]]
+name = "macros_test"
+required-features = ["rt-multi-thread", "macros", "sync", "time", "full"]
+
+[[test]]
+name = "macros_rename_test"
+required-features = ["rt-multi-thread", "macros", "sync", "time", "full"]
+
+[[test]]
+name = "macros_flavor"
+required-features = ["rt-multi-thread", "macros", "sync", "time", "test-util"]
+
+[[example]]
+name = "main_flavor"
+required-features = ["rt-multi-thread", "macros"]
