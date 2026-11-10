@@ -194,7 +194,9 @@ impl<T: IoBufMut> Op<RecvMsg<T>> {
 
 impl<T: IoBufMut> OpAble for RecvMsg<T> {
     fn uring_op(&mut self) -> io_uring::squeue::Entry {
-        let msg = self.msg.get_mut() as *mut libc::msghdr;
+        // From the node's root pointer, as the sends do: the kernel writes through it until the
+        // CQE, and `hdr()`/`name()` read through the same root afterwards.
+        let msg = self.msg.as_ptr().cast_mut();
         sqe_fd!(self.fd, |fd| opcode::RecvMsg::new(fd, msg).build())
     }
 }
@@ -242,7 +244,9 @@ impl<T: IoBufMut> Op<RecvMsgUnix<T>> {
 
 impl<T: IoBufMut> OpAble for RecvMsgUnix<T> {
     fn uring_op(&mut self) -> io_uring::squeue::Entry {
-        let msg = self.msg.get_mut() as *mut libc::msghdr;
+        // From the node's root pointer, as the sends do: the kernel writes through it until the
+        // CQE, and `hdr()`/`name()` read through the same root afterwards.
+        let msg = self.msg.as_ptr().cast_mut();
         sqe_fd!(self.fd, |fd| opcode::RecvMsg::new(fd, msg).build())
     }
 }

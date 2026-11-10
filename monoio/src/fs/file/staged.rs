@@ -232,10 +232,11 @@ impl Completion {
     /// Takes the result, or registers `cx`'s waker (every distinct waker is woken).
     ///
     /// Polled away from the op's ring (the file moved threads, or another runtime on this
-    /// thread), it also checks that the ring still exists: until the engine drains a ring
-    /// before dropping it (E19), a runtime dropped with the op in flight leaks the op's task, so
-    /// nothing would ever complete this. The probe completes it with the "dropped" error if the
-    /// ring is gone (now, or by the time the probe arrives).
+    /// thread), it also checks that the ring still exists. A runtime dropped with the op in
+    /// flight drains its ring (E19) and drops the op's task, whose guard completes this; the
+    /// probe is the fallback for a task that outlives the drain (kept alive by another
+    /// reference): it completes this with the "dropped" error if the ring is gone (now, or by
+    /// the time the probe arrives).
     pub(crate) fn poll_take(
         self: &Arc<Self>,
         cx: &mut Context<'_>,
