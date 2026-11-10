@@ -4,8 +4,8 @@
 //!
 //! tokio delivers signals through its IO driver and panics (or errors) when `signal()` is called
 //! without a runtime that has a signal driver ("there is no signal driver running"). The shim has no
-//! IO driver: one process-global *pump thread* (`tokio-shim-signal`, started by the first successful
-//! registration, living for the rest of the process) blocks on the self-pipe that the signal handler
+//! IO driver: one process-global *pump thread* (`tokio-shim-signal`, started before the first
+//! OS handler is installed, retried if starting it failed, living for the rest of the process) blocks on the self-pipe that the signal handler
 //! writes to and wakes the listeners. So `signal()` and `ctrl_c()` work from any thread, inside or
 //! outside a runtime (strictly more permissive than tokio), and a `Signal` created in one runtime
 //! can be awaited in another. Unix only (the shim has no Windows support).

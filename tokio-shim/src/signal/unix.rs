@@ -283,6 +283,10 @@ fn signal_enable(signal: SignalKind) -> io::Result<()> {
         None => return Err(io::Error::other("signal too large")),
     };
 
+    // gk: start the pump thread that replaces tokio's signal driver before any handler is installed:
+    // a handler without a reader would swallow the signal (its default action is replaced).
+    super::pump::ensure_started()?;
+
     siginfo
         .init
         .get_or_init(|| {
@@ -299,10 +303,7 @@ fn signal_enable(signal: SignalKind) -> io::Result<()> {
                 || Error::other("registering signal handler failed"),
                 Error::from_raw_os_error,
             )
-        })?;
-
-    // gk: the first successful registration starts the pump thread that replaces tokio's signal driver
-    super::pump::ensure_started()
+        })
 }
 
 /// An listener for receiving a particular type of OS signal.

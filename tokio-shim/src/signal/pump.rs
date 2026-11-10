@@ -5,32 +5,28 @@
 //! process-global std thread named `tokio-shim-signal` blocks in `read(2)` on the receiving end, drains
 //! it, and calls `globals().broadcast()`, which wakes the `watch` receivers behind every `Signal`.
 //!
-//! The thread is started by the first successful registration and lives for the rest of the process.
+//! The thread is started before the first OS handler is installed (so no handler ever writes to a pipe
+//! nobody reads) and lives for the rest of the process.
 //! It holds no lock the signal handler needs (the handler takes none).
 
 use crate::signal::registry::globals;
 
 use std::io::{self, Read};
-use std::sync::OnceLock;
+use std::sync::Mutex;
 
-/// Starts the pump thread once; later calls return the first outcome.
+/// Starts the pump thread unless it runs already. A failed start is not remembered: the next
+/// registration tries again.
 pub(super) fn ensure_started() -> io::Result<()> {
-    static STARTED: OnceLock<Result<(), Option<i32>>> = OnceLock::new();
+    static STARTED: Mutex<bool> = Mutex::new(false);
 
-    STARTED
-        .get_or_init(|| {
-            std::thread::Builder::new()
-                .name("tokio-shim-signal".into())
-                .spawn(run)
-                .map(|_| ())
-                .map_err(|e| e.raw_os_error())
-        })
-        .map_err(|e| {
-            e.map_or_else(
-                || io::Error::other("starting the signal thread failed"),
-                io::Error::from_raw_os_error,
-            )
-        })
+    let mut started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+    if !*started {
+        std::thread::Builder::new()
+            .name("tokio-shim-signal".into())
+            .spawn(run)?;
+        *started = true;
+    }
+    Ok(())
 }
 
 fn run() {
