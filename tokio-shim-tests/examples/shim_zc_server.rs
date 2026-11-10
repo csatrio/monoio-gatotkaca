@@ -95,7 +95,9 @@ async fn main() {
                     // A port probe closes before the handshake: nothing to serve.
                     Err((e, _)) if e.kind() == std::io::ErrorKind::NotConnected => {}
                     Err((e, Some(_))) => {
-                        eprintln!("shim_zc_server: WARNING: kTLS unavailable, connection closed: {e}")
+                        eprintln!(
+                            "shim_zc_server: WARNING: kTLS unavailable, connection closed: {e}"
+                        )
                     }
                     Err((e, None)) => eprintln!("shim_zc_server: handshake: {e}"),
                 }
@@ -119,23 +121,20 @@ mod ktls {
     /// A kTLS-ready config (as the engine's `ktls-server` example): secret extraction on, extended
     /// master secret required for TLS 1.2, ring's default suites (all kernel-runnable AEADs).
     pub fn config() -> Arc<ServerConfig> {
-        let chain = CertificateDer::pem_slice_iter(include_bytes!(
-            "../../monoio/tests/certs/server.crt"
-        ))
-        .collect::<Result<Vec<_>, _>>()
-        .expect("invalid certificate");
-        let key = PrivateKeyDer::from_pem_slice(include_bytes!(
-            "../../monoio/tests/certs/server.key"
-        ))
-        .expect("invalid private key");
-        let mut cfg = ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
-        .expect("protocol versions")
-        .with_no_client_auth()
-        .with_single_cert(chain, key)
-        .expect("invalid cert chain or key");
+        let chain =
+            CertificateDer::pem_slice_iter(include_bytes!("../../monoio/tests/certs/server.crt"))
+                .collect::<Result<Vec<_>, _>>()
+                .expect("invalid certificate");
+        let key =
+            PrivateKeyDer::from_pem_slice(include_bytes!("../../monoio/tests/certs/server.key"))
+                .expect("invalid private key");
+        let mut cfg =
+            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+                .expect("protocol versions")
+                .with_no_client_auth()
+                .with_single_cert(chain, key)
+                .expect("invalid cert chain or key");
         cfg.enable_secret_extraction = true;
         cfg.require_ems = true;
         cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
