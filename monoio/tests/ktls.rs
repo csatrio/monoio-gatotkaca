@@ -405,14 +405,21 @@ fn control_records_surface_via_cmsg() {
         drop(s);
         join(client).await;
 
-        // The same KeyUpdate on the plain read path: not supported yet.
+        // The same KeyUpdate on the plain read path: consumed (receive rekey), no data comes
+        // after it, so the read stays pending; the requested reply goes out on flush.
         let (tcp, client) = accept_with(control_client(suite, Act::KeyUpdate)).await;
         let mut s = tcp.into_ktls(Arc::new(server_config(suite))).await.unwrap();
         let mut hello = [0u8; 5];
         read_exact(&mut s, &mut hello).await;
         s.write_all(b"go").await.unwrap();
-        let e = s.read(&mut buf).await.unwrap_err();
-        assert_eq!(e.kind(), io::ErrorKind::Unsupported, "{e}");
+        monoio::select! {
+            r = s.read(&mut buf) => panic!("read ended: {r:?}"),
+            _ = monoio::time::sleep(Duration::from_millis(200)) => {}
+        }
+        assert_eq!(s.rx_key_updates(), 1);
+        assert_eq!(s.tx_key_updates(), 0);
+        s.flush().await.unwrap();
+        assert_eq!(s.tx_key_updates(), 1);
         drop(s);
         join(client).await;
 
@@ -727,50 +734,66 @@ fn handshake_drain_stops_at_record_boundary() {
     drain_split(cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, false);
 }
 
-/// Client: Finished + KeyUpdate(update_requested) + data in one write, then wait for the close.
-fn keyupdate_behind_finished_client(addr: SocketAddr) {
+const AFTER_KEY_UPDATE: &[u8] = b"data after the key update";
+const REPLY: &[u8] = b"reply under the new keys";
+
+/// Client: Finished + KeyUpdate(update_requested) + data in one write. With `read_reply`, read
+/// the server's reply (sent behind the server's KeyUpdate answer, under its next key); else wait
+/// for the close.
+fn keyupdate_behind_finished_client(addr: SocketAddr, read_reply: bool) {
     let mut c = Client::connect(addr, client_config(cs::TLS13_AES_128_GCM_SHA256));
     let mut flight = handshake_holding_last_flight(&mut c);
     c.conn.refresh_traffic_keys().unwrap();
-    c.conn
-        .writer()
-        .write_all(b"data after the key update")
-        .unwrap();
+    c.conn.writer().write_all(AFTER_KEY_UPDATE).unwrap();
     while c.conn.wants_write() {
         c.conn.write_tls(&mut flight).unwrap();
     }
     c.sock.write_all(&flight).unwrap();
-    wait_closed(&mut c.sock);
+    if read_reply {
+        let mut got = vec![0u8; REPLY.len()];
+        c.read_exact(&mut got).unwrap();
+        assert_eq!(got, REPLY);
+    } else {
+        wait_closed(&mut c.sock);
+    }
 }
 
 /// A KeyUpdate pipelined right behind the client Finished must reach the kernel path (the
 /// handshake never reads past the Finished record), not be consumed by rustls in userspace.
-/// Rekeying is not implemented yet: the record surfaces as-is and plain reads fail with
-/// `Unsupported`. KTLS-KEYS will extend this test to a full round trip under the new keys.
+/// Raw `recv_record` surfaces it uninterpreted; the plain read path rekeys, returns the data
+/// behind it, and answers the request before the server's next data (the client decrypts the
+/// reply under its next receive key).
 #[test]
 fn keyupdate_pipelined_behind_finished() {
     let suite = cs::TLS13_AES_128_GCM_SHA256;
     run(async move {
         // recv_record: the raw KeyUpdate comes first.
-        let (tcp, client) = accept_with(keyupdate_behind_finished_client).await;
+        let (tcp, client) = accept_with(|a| keyupdate_behind_finished_client(a, false)).await;
         let mut s = tcp.into_ktls(Arc::new(server_config(suite))).await.unwrap();
         assert_eq!(s.prefix_len(), 0);
         let mut buf = [0u8; 64];
         let (n, ty) = s.recv_record(&mut buf).await.unwrap();
         assert_eq!((n, ty), (5, RecordType::HANDSHAKE));
         assert_eq!(&buf[..5], &[24, 0, 0, 1, 1]);
+        assert_eq!(s.rx_key_updates(), 0);
         drop(s);
         join(client).await;
 
-        // Plain read: an error, never the data and never a silent success.
-        let (tcp, client) = accept_with(keyupdate_behind_finished_client).await;
+        // Plain read: the data behind the KeyUpdate, then a reply under the new keys.
+        let (tcp, client) = accept_with(|a| keyupdate_behind_finished_client(a, true)).await;
         let mut s = tcp.into_ktls(Arc::new(server_config(suite))).await.unwrap();
-        match s.read(&mut buf).await {
-            Ok(n) => panic!("read returned {:?}", &buf[..n]),
-            Err(e) => assert_eq!(e.kind(), io::ErrorKind::Unsupported, "{e}"),
-        }
-        drop(s);
+        assert_eq!(s.prefix_len(), 0);
+        let mut got = vec![0u8; AFTER_KEY_UPDATE.len()];
+        read_exact(&mut s, &mut got).await;
+        assert_eq!(got, AFTER_KEY_UPDATE);
+        assert_eq!(s.rx_key_updates(), 1);
+        // The answer is queued, not sent, until our next data.
+        assert_eq!(s.tx_key_updates(), 0);
+        s.write_all(REPLY).await.unwrap();
+        assert_eq!(s.tx_key_updates(), 1);
+        assert_eq!(s.rx_key_updates(), 1);
         join(client).await;
+        drop(s);
     });
 }
 
@@ -1004,4 +1027,639 @@ fn shutdown_linger_after_full_send_buffer_loses_nothing() {
     ] {
         full_send_buffer_close(suite, CloseKind::ShutdownLinger);
     }
+}
+
+// ---- KeyUpdate and the record limit (KTLS-KEYS) ----
+
+const TLS13_SUITES: [SupportedCipherSuite; 3] = [
+    cs::TLS13_AES_128_GCM_SHA256,
+    cs::TLS13_AES_256_GCM_SHA384,
+    cs::TLS13_CHACHA20_POLY1305_SHA256,
+];
+
+/// Echo sizes around the 16 KiB record boundary and past rustls' 64 KiB buffer.
+const ECHO_SIZES: [usize; 6] = [1, 100, 16 * 1024, 16 * 1024 + 1, 40_000, 70_000];
+
+/// The client rekeys (`refresh_traffic_keys`: KeyUpdate(update_requested)) before every echo;
+/// the server rekeys its receive side and answers each request before its echo. Finally two
+/// requests in a row get one answer.
+fn client_keyupdates(suite: SupportedCipherSuite) {
+    let ccfg = client_config(suite);
+    run(async move {
+        let (tcp, client) = accept_with(move |addr| {
+            let mut c = Client::connect(addr, ccfg);
+            c.handshake().unwrap();
+            client_echo(&mut c, 1, 1000);
+            for (i, &len) in ECHO_SIZES.iter().enumerate() {
+                c.conn.refresh_traffic_keys().unwrap();
+                client_echo(&mut c, 100 + i as u64, len);
+            }
+            c.conn.refresh_traffic_keys().unwrap();
+            c.conn.refresh_traffic_keys().unwrap();
+            client_echo(&mut c, 2, 50_000);
+            c.conn.send_close_notify();
+            c.flush().unwrap();
+            assert_eq!(c.read_some(&mut [0u8; 16]).unwrap(), 0);
+        })
+        .await;
+        let mut s = tcp.into_ktls(Arc::new(server_config(suite))).await.unwrap();
+        server_echo(&mut s, 1, 1000).await;
+        assert_eq!((s.rx_key_updates(), s.tx_key_updates()), (0, 0));
+        for (i, &len) in ECHO_SIZES.iter().enumerate() {
+            server_echo(&mut s, 100 + i as u64, len).await;
+            let k = i as u64 + 1;
+            assert_eq!(
+                (s.rx_key_updates(), s.tx_key_updates()),
+                (k, k),
+                "{:?} after echo {i}",
+                suite.suite()
+            );
+        }
+        server_echo(&mut s, 2, 50_000).await;
+        let k = ECHO_SIZES.len() as u64;
+        // Two requests, one answer (I3).
+        assert_eq!((s.rx_key_updates(), s.tx_key_updates()), (k + 2, k + 1));
+        assert_eq!(s.read(&mut [0u8; 16]).await.unwrap(), 0);
+        s.shutdown().await.unwrap();
+        join(client).await;
+    });
+}
+
+#[test]
+fn tls13_client_keyupdate_roundtrips() {
+    for suite in TLS13_SUITES {
+        client_keyupdates(suite);
+    }
+}
+
+/// `request_key_update(true)`: sent before the next write (or on flush), the client answers
+/// with its own KeyUpdate; `request_key_update(false)`: the client only rekeys its receive side.
+fn server_keyupdates(suite: SupportedCipherSuite) {
+    let ccfg = client_config(suite);
+    run(async move {
+        let (tcp, client) = accept_with(move |addr| {
+            let mut c = Client::connect(addr, ccfg);
+            c.handshake().unwrap();
+            c.write_all(b"hello").unwrap();
+            for i in 1..=3 {
+                let mut b = [0u8; 5];
+                c.read_exact(&mut b).unwrap();
+                assert_eq!(b, *format!("ping{i}").as_bytes());
+                c.write_all(format!("pong{i}").as_bytes()).unwrap();
+            }
+            client_echo(&mut c, 3, 70_000);
+            c.conn.send_close_notify();
+            c.flush().unwrap();
+            assert_eq!(c.read_some(&mut [0u8; 16]).unwrap(), 0);
+        })
+        .await;
+        let mut s = tcp.into_ktls(Arc::new(server_config(suite))).await.unwrap();
+        let mut b = [0u8; 5];
+        read_exact(&mut s, &mut b).await;
+        assert_eq!(&b, b"hello");
+
+        // Requested, sent with the next write.
+        s.request_key_update(true).unwrap();
+        assert_eq!(s.tx_key_updates(), 0, "queued, not sent");
+        s.write_all(b"ping1").await.unwrap();
+        assert_eq!(s.tx_key_updates(), 1);
+        assert_eq!(s.tx_records(), 1, "only ping1 under the new key");
+        read_exact(&mut s, &mut b).await;
+        assert_eq!(&b, b"pong1");
+        assert_eq!((s.rx_key_updates(), s.tx_key_updates()), (1, 1));
+
+        // Requested, sent by flush.
+        s.request_key_update(true).unwrap();
+        s.flush().await.unwrap();
+        assert_eq!(s.tx_key_updates(), 2);
+        assert_eq!(s.tx_records(), 0);
+        s.flush().await.unwrap();
+        assert_eq!(s.tx_key_updates(), 2, "nothing queued: flush sends nothing");
+        s.write_all(b"ping2").await.unwrap();
+        read_exact(&mut s, &mut b).await;
+        assert_eq!(&b, b"pong2");
+        assert_eq!((s.rx_key_updates(), s.tx_key_updates()), (2, 2));
+
+        // Not requested: the client doesn't answer.
+        s.request_key_update(false).unwrap();
+        s.write_all(b"ping3").await.unwrap();
+        assert_eq!(s.tx_key_updates(), 3);
+        read_exact(&mut s, &mut b).await;
+        assert_eq!(&b, b"pong3");
+        server_echo(&mut s, 3, 70_000).await;
+        assert_eq!((s.rx_key_updates(), s.tx_key_updates()), (2, 3));
+        assert_eq!(s.read(&mut [0u8; 16]).await.unwrap(), 0);
+        s.shutdown().await.unwrap();
+        join(client).await;
+    });
+}
+
+#[test]
+fn tls13_server_keyupdate_roundtrips() {
+    for suite in TLS13_SUITES {
+        server_keyupdates(suite);
+    }
+}
+
+#[test]
+fn tls12_request_key_update_unsupported() {
+    let suite = cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256;
+    run(async move {
+        let (tcp, client) = accept_with(move |addr| {
+            let mut c = Client::connect(addr, client_config(suite));
+            c.handshake().unwrap();
+            client_echo(&mut c, 4, 1000);
+            c.conn.send_close_notify();
+            c.flush().unwrap();
+            wait_closed(&mut c.sock);
+        })
+        .await;
+        let mut s = tcp.into_ktls(Arc::new(server_config(suite))).await.unwrap();
+        let e = s.request_key_update(true).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Unsupported, "{e}");
+        let e = s.request_key_update(false).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Unsupported, "{e}");
+        // Nothing was queued: the stream works as before.
+        server_echo(&mut s, 4, 1000).await;
+        s.flush().await.unwrap();
+        assert_eq!(s.tx_key_updates(), 0);
+        assert_eq!(s.read(&mut [0u8; 16]).await.unwrap(), 0);
+        drop(s);
+        join(client).await;
+    });
+}
+
+/// TLS 1.2 at a lowered record limit: close_notify, then `BrokenPipe` writes; reads go on.
+fn tls12_record_limit(suite: SupportedCipherSuite) {
+    const SMALL: usize = 100;
+    const ALLOWED: u64 = 5;
+    const AFTER: &[u8] = b"client data after the server's close_notify";
+    let big = xorshift(5, 40_000);
+    let ccfg = client_config(suite);
+    run(async move {
+        let (tcp, client) = accept_with({
+            let big = big.clone();
+            move |addr| {
+                let mut c = Client::connect(addr, ccfg);
+                c.handshake().unwrap();
+                c.write_all(b"hello").unwrap();
+                let mut got = vec![0u8; big.len()];
+                c.read_exact(&mut got).unwrap();
+                assert!(got == big, "big write differs");
+                for i in 0..ALLOWED {
+                    let mut b = [0u8; SMALL];
+                    c.read_exact(&mut b).unwrap();
+                    assert!(
+                        b[..] == xorshift(10 + i, SMALL)[..],
+                        "small write {i} differs"
+                    );
+                }
+                // A clean close (close_notify), not a truncation.
+                assert_eq!(c.read_some(&mut [0u8; 16]).unwrap(), 0);
+                c.write_all(AFTER).unwrap();
+                c.conn.send_close_notify();
+                c.flush().unwrap();
+                wait_closed(&mut c.sock);
+            }
+        })
+        .await;
+        let mut s = tcp.into_ktls(Arc::new(server_config(suite))).await.unwrap();
+        let mut b = [0u8; 5];
+        read_exact(&mut s, &mut b).await;
+        assert_eq!(s.tx_records(), 0);
+        // ceil(n / 16384) records per send.
+        let mut sent = 0;
+        let mut records = 0;
+        while sent < big.len() {
+            let n = s.write(&big[sent..]).await.unwrap();
+            sent += n;
+            records += n.div_ceil(16384) as u64;
+            assert_eq!(s.tx_records(), records);
+        }
+        let limit = records + ALLOWED;
+        s.set_tx_record_limit(limit);
+        for i in 0..ALLOWED {
+            let data = xorshift(10 + i, SMALL);
+            assert_eq!(s.write(&data).await.unwrap(), SMALL);
+            assert_eq!(s.tx_records(), records + i + 1);
+        }
+        assert_eq!(s.tx_records(), limit);
+        for _ in 0..2 {
+            let e = s.write(b"over the limit").await.unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::BrokenPipe, "{e}");
+            let e = s.write_all(b"over the limit").await.unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::BrokenPipe, "{e}");
+        }
+        assert_eq!(s.tx_key_updates(), 0);
+        // Reads still work.
+        let mut got = vec![0u8; AFTER.len()];
+        read_exact(&mut s, &mut got).await;
+        assert_eq!(got, AFTER);
+        assert_eq!(s.read(&mut [0u8; 16]).await.unwrap(), 0);
+        drop(s);
+        join(client).await;
+    });
+}
+
+#[test]
+fn tls12_record_limit_closes_write_side() {
+    tls12_record_limit(cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256);
+    tls12_record_limit(cs::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384);
+}
+
+/// TLS 1.2 ChaCha20 has no default limit: lots of records, no close.
+#[test]
+fn tls12_chacha20_default_limit_never_closes() {
+    const WRITES: usize = 3000;
+    const LEN: usize = 300;
+    let suite = cs::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256;
+    let data = xorshift(6, WRITES * LEN);
+    run(async move {
+        let (tcp, client) = accept_with({
+            let data = data.clone();
+            move |addr| {
+                let mut c = Client::connect(addr, client_config(suite));
+                c.handshake().unwrap();
+                c.write_all(b"hello").unwrap();
+                let mut got = vec![0u8; data.len()];
+                c.read_exact(&mut got).unwrap();
+                assert!(got == data, "data differs");
+                assert_eq!(c.read_some(&mut [0u8; 16]).unwrap(), 0);
+            }
+        })
+        .await;
+        let mut s = tcp.into_ktls(Arc::new(server_config(suite))).await.unwrap();
+        let mut b = [0u8; 5];
+        read_exact(&mut s, &mut b).await;
+        let mut records = 0;
+        for chunk in data.chunks(LEN) {
+            let mut at = 0;
+            while at < chunk.len() {
+                let n = s.write(&chunk[at..]).await.unwrap();
+                at += n;
+                records += 1;
+            }
+        }
+        assert_eq!(s.tx_records(), records);
+        assert!(records >= WRITES as u64);
+        s.shutdown().await.unwrap();
+        join(client).await;
+    });
+}
+
+/// TLS 1.3 at a lowered record limit: automatic KeyUpdate(update_not_requested), the count
+/// restarts, data stays bit-exact both ways.
+fn tls13_record_limit(suite: SupportedCipherSuite) {
+    const LIMIT: u64 = 4;
+    let sizes = [
+        100, 100, 100, 100, 40_000, 5, 70_000, 16_384, 1, 1, 1, 1, 1, 33_000,
+    ];
+    let total: usize = sizes.iter().sum();
+    let data = xorshift(7, total);
+    let ccfg = client_config(suite);
+    run(async move {
+        let (tcp, client) = accept_with({
+            let data = data.clone();
+            move |addr| {
+                let mut c = Client::connect(addr, ccfg);
+                c.handshake().unwrap();
+                c.write_all(b"hello").unwrap();
+                let mut got = vec![0u8; data.len()];
+                c.read_exact(&mut got).unwrap();
+                assert!(got == data, "data differs");
+                client_echo(&mut c, 8, 50_000);
+                c.conn.send_close_notify();
+                c.flush().unwrap();
+                assert_eq!(c.read_some(&mut [0u8; 16]).unwrap(), 0);
+            }
+        })
+        .await;
+        let mut s = tcp.into_ktls(Arc::new(server_config(suite))).await.unwrap();
+        let mut b = [0u8; 5];
+        read_exact(&mut s, &mut b).await;
+        s.set_tx_record_limit(LIMIT);
+        let mut at = 0;
+        for len in sizes {
+            let before = s.tx_records();
+            let rekeys = s.tx_key_updates();
+            s.write_all(&data[at..at + len]).await.unwrap();
+            at += len;
+            if before >= LIMIT {
+                assert!(s.tx_key_updates() > rekeys, "no rekey at {before} records");
+            }
+            if len <= 16_384 {
+                // One record: at most the limit afterwards.
+                assert!(s.tx_records() <= LIMIT, "{} records", s.tx_records());
+            }
+        }
+        let rekeys = s.tx_key_updates();
+        assert!(rekeys >= 3, "{:?}: {rekeys} rekeys", suite.suite());
+        server_echo(&mut s, 8, 50_000).await;
+        assert!(s.tx_key_updates() > rekeys);
+        assert_eq!(
+            s.rx_key_updates(),
+            0,
+            "the client was never asked to update"
+        );
+        assert_eq!(s.read(&mut [0u8; 16]).await.unwrap(), 0);
+        s.shutdown().await.unwrap();
+        join(client).await;
+    });
+}
+
+#[test]
+fn tls13_record_limit_rekeys() {
+    tls13_record_limit(cs::TLS13_AES_128_GCM_SHA256);
+    tls13_record_limit(cs::TLS13_CHACHA20_POLY1305_SHA256);
+}
+
+// ---- malformed KeyUpdate: records crafted under the client's extracted keys ----
+
+/// The TLS 1.3 AEAD and key/iv of one direction's extracted secrets.
+fn tls13_keys(
+    suite: SupportedCipherSuite,
+    secrets: rustls::ConnectionTrafficSecrets,
+) -> (
+    &'static dyn rustls::crypto::cipher::Tls13AeadAlgorithm,
+    rustls::crypto::cipher::AeadKey,
+    rustls::crypto::cipher::Iv,
+) {
+    let SupportedCipherSuite::Tls13(s13) = suite else {
+        panic!("TLS 1.3 only")
+    };
+    match secrets {
+        rustls::ConnectionTrafficSecrets::Aes128Gcm { key, iv }
+        | rustls::ConnectionTrafficSecrets::Aes256Gcm { key, iv }
+        | rustls::ConnectionTrafficSecrets::Chacha20Poly1305 { key, iv } => (s13.aead_alg, key, iv),
+        _ => unreachable!(),
+    }
+}
+
+/// Sends `msg` as one handshake record under the client's traffic key; returns the server's
+/// first post-"go" record decrypted: (content type, plaintext), or None at EOF.
+fn malformed_keyupdate_client(addr: SocketAddr, msg: &'static [u8]) -> Option<(u8, Vec<u8>)> {
+    use rustls::crypto::cipher::{InboundOpaqueMessage, OutboundChunks, OutboundPlainMessage};
+    let suite = cs::TLS13_AES_128_GCM_SHA256;
+    let mut cfg = (*client_config(suite)).clone();
+    cfg.enable_secret_extraction = true;
+    let mut c = Client::connect(addr, Arc::new(cfg));
+    c.handshake().unwrap();
+    c.write_all(b"hello").unwrap();
+    let mut go = [0u8; 2];
+    c.read_exact(&mut go).unwrap();
+    assert_eq!(&go, b"go");
+    let Client { conn, mut sock } = c;
+    let secrets = conn.dangerous_extract_secrets().unwrap();
+    let (tx_seq, tx) = secrets.tx;
+    let (rx_seq, rx) = secrets.rx;
+    let (aead, key, iv) = tls13_keys(suite, tx);
+    let mut enc = aead.encrypter(key, iv);
+    let (aead, key, iv) = tls13_keys(suite, rx);
+    let mut dec = aead.decrypter(key, iv);
+    let record = enc
+        .encrypt(
+            OutboundPlainMessage {
+                typ: rustls::ContentType::Handshake,
+                version: rustls::ProtocolVersion::TLSv1_3,
+                payload: OutboundChunks::Single(msg),
+            },
+            tx_seq,
+        )
+        .unwrap()
+        .encode();
+    sock.write_all(&record).unwrap();
+    let mut hdr = [0u8; 5];
+    match sock.read_exact(&mut hdr) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return None,
+        Err(e) => panic!("{e}"),
+    }
+    let len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+    let mut body = vec![0u8; len];
+    sock.read_exact(&mut body).unwrap();
+    let plain = dec
+        .decrypt(
+            InboundOpaqueMessage::new(
+                rustls::ContentType::from(hdr[0]),
+                rustls::ProtocolVersion::from(u16::from_be_bytes([hdr[1], hdr[2]])),
+                &mut body,
+            ),
+            rx_seq,
+        )
+        .unwrap();
+    let out = (u8::from(plain.typ), plain.payload.to_vec());
+    wait_closed(&mut sock);
+    Some(out)
+}
+
+/// A malformed TLS 1.3 KeyUpdate: fatal alert to the peer, sticky `InvalidData` on our reads.
+#[test]
+fn tls13_malformed_keyupdate_is_fatal() {
+    const ALERT: u8 = 21;
+    const UNEXPECTED_MESSAGE: u8 = 10;
+    const ILLEGAL_PARAMETER: u8 = 47;
+    const DECODE_ERROR: u8 = 50;
+    let suite = cs::TLS13_AES_128_GCM_SHA256;
+    let cases: [(&'static [u8], &[u8]); 5] = [
+        // length 0
+        (&[24, 0, 0, 0], &[DECODE_ERROR]),
+        // length 2
+        (&[24, 0, 0, 2, 0, 0], &[DECODE_ERROR]),
+        // request value 2
+        (&[24, 0, 0, 1, 2], &[ILLEGAL_PARAMETER]),
+        // a second message in the same record
+        (
+            &[24, 0, 0, 1, 0, 24, 0, 0, 1, 0],
+            &[DECODE_ERROR, UNEXPECTED_MESSAGE],
+        ),
+        // trailing garbage
+        (&[24, 0, 0, 1, 1, 0xff], &[DECODE_ERROR, UNEXPECTED_MESSAGE]),
+    ];
+    run(async move {
+        for (msg, descs) in cases {
+            let (tcp, client) = accept_with(move |a| malformed_keyupdate_client(a, msg)).await;
+            let mut s = tcp.into_ktls(Arc::new(server_config(suite))).await.unwrap();
+            let mut hello = [0u8; 5];
+            read_exact(&mut s, &mut hello).await;
+            s.write_all(b"go").await.unwrap();
+            let mut buf = [0u8; 64];
+            for _ in 0..2 {
+                let e = s.read(&mut buf).await.unwrap_err();
+                assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{msg:?}: {e}");
+            }
+            assert_eq!(s.rx_key_updates(), 0, "{msg:?}");
+            drop(s);
+            let (ty, alert) = join(client)
+                .await
+                .unwrap_or_else(|| panic!("{msg:?}: no alert before EOF"));
+            assert_eq!(ty, ALERT, "{msg:?}: record type");
+            assert_eq!(alert.len(), 2, "{msg:?}: {alert:?}");
+            assert_eq!(alert[0], 2, "{msg:?}: not fatal: {alert:?}");
+            assert!(descs.contains(&alert[1]), "{msg:?}: alert {alert:?}");
+        }
+    });
+}
+
+// ---- interop: openssl s_client `k`/`K` key updates ----
+
+/// The s_client process, killed on drop (a failed wait must not leave it holding the socket).
+struct SClient {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    stdout: Arc<std::sync::Mutex<Vec<u8>>>,
+    stderr: Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+impl Drop for SClient {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn pump(mut from: impl Read + Send + 'static) -> Arc<std::sync::Mutex<Vec<u8>>> {
+    let out = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = out.clone();
+    thread::spawn(move || {
+        let mut b = [0u8; 4096];
+        while let Ok(n) = from.read(&mut b) {
+            if n == 0 {
+                break;
+            }
+            sink.lock().unwrap().extend_from_slice(&b[..n]);
+        }
+    });
+    out
+}
+
+fn count(hay: &[u8], needle: &str) -> usize {
+    hay.windows(needle.len())
+        .filter(|w| *w == needle.as_bytes())
+        .count()
+}
+
+impl SClient {
+    fn spawn(addr: SocketAddr, suite: &str) -> Self {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("openssl")
+            .args(["s_client", "-connect", &addr.to_string(), "-tls1_3"])
+            .args(["-ciphersuites", suite])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("`openssl` must be installed for this test");
+        let stdout = pump(child.stdout.take().unwrap());
+        let stderr = pump(child.stderr.take().unwrap());
+        let stdin = child.stdin.take();
+        Self {
+            child,
+            stdin,
+            stdout,
+            stderr,
+        }
+    }
+
+    fn send(&mut self, line: &str) {
+        let stdin = self.stdin.as_mut().unwrap();
+        stdin.write_all(line.as_bytes()).unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn dump(&self) -> String {
+        format!(
+            "stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&self.stdout.lock().unwrap()),
+            String::from_utf8_lossy(&self.stderr.lock().unwrap())
+        )
+    }
+
+    /// Wait (bounded) until `needle` shows up `n` times on stdout (or stderr).
+    fn wait_for(&self, stderr: bool, needle: &str, n: usize) {
+        let deadline = Instant::now() + IO_TIMEOUT;
+        loop {
+            let buf = if stderr { &self.stderr } else { &self.stdout };
+            if count(&buf.lock().unwrap(), needle) >= n {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {needle:?} x{n}\n{}",
+                self.dump()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Close stdin (s_client sends close_notify and exits); bounded wait, then kill.
+    fn finish(mut self) -> String {
+        self.stdin = None;
+        let deadline = Instant::now() + IO_TIMEOUT;
+        while self.child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Let the pumps take the last output.
+        thread::sleep(Duration::from_millis(50));
+        self.dump()
+    }
+}
+
+fn openssl_keyupdate(suite: SupportedCipherSuite, name: &'static str) {
+    run(async move {
+        let (tcp, client) = accept_with(move |addr| {
+            let mut sc = SClient::spawn(addr, name);
+            sc.send("hello1\n");
+            sc.wait_for(false, "hello1", 1);
+            // `k`: KeyUpdate(update_not_requested). Wait until s_client took the command, so
+            // the next line isn't read together with it.
+            sc.send("k\n");
+            sc.wait_for(true, "KEYUPDATE", 1);
+            sc.send("hello2\n");
+            sc.wait_for(false, "hello2", 1);
+            // `K`: KeyUpdate(update_requested).
+            sc.send("K\n");
+            sc.wait_for(true, "KEYUPDATE", 2);
+            sc.send("hello3\n");
+            sc.wait_for(false, "hello3", 1);
+            sc.finish()
+        })
+        .await;
+        let mut s = tcp.into_ktls(Arc::new(server_config(suite))).await.unwrap();
+        assert_eq!(s.version(), KtlsVersion::Tls13);
+        let echo = async {
+            let mut buf = vec![0u8; 4096];
+            let mut echoed = Vec::new();
+            let end = loop {
+                match s.read(&mut buf).await {
+                    Ok(0) => break Ok(()),
+                    Ok(n) => {
+                        echoed.extend_from_slice(&buf[..n]);
+                        s.write_all(&buf[..n]).await.unwrap();
+                    }
+                    Err(e) => break Err(e),
+                }
+            };
+            (echoed, end)
+        };
+        let (echoed, end) = monoio::select! {
+            r = echo => r,
+            _ = monoio::time::sleep(Duration::from_secs(30)) => panic!("echo loop hung"),
+        };
+        let out = join(client).await;
+        assert_eq!(echoed, b"hello1\nhello2\nhello3\n", "{name}\n{out}");
+        assert!(end.is_ok(), "{name}: echo loop ended with {end:?}\n{out}");
+        assert_eq!(count(out.as_bytes(), "KEYUPDATE"), 2, "{name}\n{out}");
+        assert_eq!(s.rx_key_updates(), 2, "{name}\n{out}");
+        assert_eq!(s.tx_key_updates(), 1, "{name}\n{out}");
+    });
+}
+
+#[test]
+fn openssl_s_client_keyupdate_interop() {
+    openssl_keyupdate(cs::TLS13_AES_128_GCM_SHA256, "TLS_AES_128_GCM_SHA256");
+    openssl_keyupdate(cs::TLS13_AES_256_GCM_SHA384, "TLS_AES_256_GCM_SHA384");
+    openssl_keyupdate(
+        cs::TLS13_CHACHA20_POLY1305_SHA256,
+        "TLS_CHACHA20_POLY1305_SHA256",
+    );
 }
