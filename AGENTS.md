@@ -13,6 +13,7 @@ Monoio (published as `adaptif-gatotkaca-monoio`, library name `monoio`): a strip
   - Results: `docs/performance-improvement/BASELINE.md` (fork `best` against the base: +17% at 8 connections, +30% at 2000).
 - `monoio-macros/`: separate proc-macro crate (package `adaptif-gatotkaca-monoio-macros`; proc macros cannot live in the runtime crate, so it is published first): proc macros `#[monoio::main]`, `#[monoio::test]`, `#[monoio::test_all]`, and `select!` internals.
 - `tokio-shim/` (package `tokio`, version `1.54.1+gk.N`) and `tokio-shim-macros/` (package `tokio-macros`): the private tokio-compatible API over this runtime, wired into dependent trees with `[patch.crates-io]`; both `publish = false`. Vendors tokio 1.54.1 `io`/`sync`/macros code (MIT; `vendor-tokio.toml`, `tokio-shim/README.md`). Do not edit vendored files without a `gk:` marker and a `scripts/vendor.py manifest` run. Check: `scripts/check/shim-build.sh`.
+- `tokio-shim-tests/`: unpublished; reserved for the shim's test subset and dependency suites (later task). Now: the hyper `TokioIo` adapter and the `hyper_h1_zc` example.
 - `examples/`: unpublished crate, built with default features off. Run one with `cargo run -p monoio-examples --example echo`. Examples: accept, builder, channel, echo, echo-tfo, join, macro, proxy, tcp_uring, timer, timer-select, uds, tls-rustls-{server,client} (certs in `monoio/tests/certs`).
 
 ## Commands
@@ -20,6 +21,7 @@ Monoio (published as `adaptif-gatotkaca-monoio`, library name `monoio`): a strip
 - Test: `cargo test -p adaptif-gatotkaca-monoio` (add `--features splice,mkdirat,...` for the optional ops; they need a new enough kernel)
 - Format and lint: `cargo fmt`, `cargo clippy --workspace` (style is in `rustfmt.toml`; some options are nightly-only)
 - Local checks before a merge to `main` (no CI): `scripts/check.sh` (kernel, fmt, clippy `-D warnings`, tests under `/tmp/test.lock`, tree guard); `scripts/check.sh --zc` adds the zero-copy proof for IO-path changes. Details: `scripts/README.md`.
+- Zero-copy proof of the shim's `tokio::net::TcpStream`: `scripts/zc/shim-h1.sh` builds `tokio-shim-tests`' `hyper_h1_zc` example (hyper HTTP/1 over the shim on a monoio runtime, `TokioIo` adapter in `tokio-shim-tests/src/lib.rs`) and runs the `h1-writev` case with it: the 64 KiB `GET /big` response must leave as one `writev` with head + body iovecs, no flattened write.
 - Stable Rust 1.85+ (the `adaptif-gatotkaca-utils` dependency uses edition 2024). Only the `unstable` feature needs nightly.
 
 ## Core concepts
