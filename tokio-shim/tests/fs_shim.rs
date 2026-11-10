@@ -53,6 +53,41 @@ fn futures_are_send() {
         assert_send(&tokio::fs::try_exists(&path));
         assert_send(&tokio::fs::OpenOptions::new().open(&path));
 
+        assert_send(&tokio::fs::remove_dir_all(&path));
+        assert_send(&tokio::fs::remove_dir(&path));
+        assert_send(&tokio::fs::create_dir(&path));
+        assert_send(&tokio::fs::hard_link(&path, &path));
+        assert_send(&tokio::fs::symlink(&path, &path));
+        assert_send(&tokio::fs::read_link(&path));
+        assert_send(&tokio::fs::symlink_metadata(&path));
+        assert_send(&tokio::fs::set_permissions(
+            &path,
+            std::fs::metadata(&path).unwrap().permissions(),
+        ));
+        assert_send(&tokio::fs::DirBuilder::new().create(&path));
+        let mut rd = tokio::fs::read_dir(dir.path()).await.unwrap();
+        assert_send(&rd.next_entry());
+        let entry = rd.next_entry().await.unwrap().unwrap();
+        assert_send(&entry.metadata());
+        assert_send(&entry.file_type());
+        assert_send(&file.sync_all());
+        assert_send(&file.sync_data());
+        assert_send(&file.set_len(3));
+        assert_send(&file.try_clone());
+        assert_send(&file.set_permissions(std::fs::metadata(&path).unwrap().permissions()));
+        assert_send(&file.set_times(tokio::fs::FileTimes::new()));
+        assert_send(&file.set_modified(std::time::SystemTime::now()));
+        file.sync_all().await.unwrap();
+        file.sync_data().await.unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000)
+        );
+        assert_eq!(file.max_buf_size(), 2 * 1024 * 1024);
+
         let meta = file.metadata();
         assert_send(&meta);
         meta.await.unwrap();
@@ -66,6 +101,28 @@ fn futures_are_send() {
         let c = file.write_all_at(Bytes::new(), 0);
         assert_send(&c);
         drop(c);
+        // Last: consumes the file.
+        let into = file.into_std();
+        assert_send(&into);
+        into.await;
+    });
+}
+
+#[test]
+fn write_moves_owned_contents() {
+    run(async {
+        let dir = support::tempdir().unwrap();
+        let path = dir.path().join("w");
+        fs::write(&path, vec![1u8, 2, 3]).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), [1, 2, 3]);
+        fs::write(&path, String::from("text")).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"text");
+        fs::write(&path, Bytes::from_static(b"bytes"))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"bytes");
+        fs::write(&path, "str").await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"str");
     });
 }
 
@@ -155,6 +212,29 @@ fn uring_ext_positional_round_trip() {
         let (res, back) = file.write_all_at(Bytes::from_static(b"ABC"), 5).await;
         res.unwrap();
         assert_eq!(&back[..], b"ABC");
+
+        // Zero copy: the ring reads and writes the caller's allocation itself.
+        let big = Bytes::from(vec![9u8; 64 * 1024]);
+        let ptr = big.as_ptr();
+        let (res, back) = file.write_all_at(big, 100).await;
+        res.unwrap();
+        assert_eq!(back.as_ptr(), ptr, "write_all_at must not copy the payload");
+        let dst = BytesMut::zeroed(64 * 1024);
+        let (ptr, cap) = (dst.as_ptr(), dst.capacity());
+        let (res, dst) = file.read_at_owned(dst, 100).await;
+        assert_eq!(res.unwrap(), 64 * 1024);
+        assert_eq!(
+            dst.as_ptr(),
+            ptr,
+            "read_at_owned must fill the caller's allocation"
+        );
+        assert_eq!(dst.capacity(), cap);
+        assert!(dst.iter().all(|&b| b == 9));
+        file.set_len(10).await.unwrap();
+        file.write_all_at(Bytes::from_static(b"01234ABC89"), 0)
+            .await
+            .0
+            .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"01234ABC89");
 
         let got = file.read_bytes_at(4, 4).await.unwrap();

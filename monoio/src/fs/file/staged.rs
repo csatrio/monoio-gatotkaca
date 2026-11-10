@@ -831,6 +831,24 @@ impl File {
     /// the `sync` feature). Waits for a staged op in flight first; the cursor is not moved.
     pub async fn set_len(&self, size: u64) -> io::Result<()> {
         let size = i64::try_from(size).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        self.with_exclusive_fd(move |fd| {
+            // SAFETY: plain syscall on an fd the `SharedFd` moved into the closure keeps open.
+            if unsafe { libc::ftruncate64(fd, size) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Waits for a staged op in flight, then runs `f` with the raw descriptor on the blocking
+    /// pool while the file is busy for other ops. The future is `Send`; the cursor is not
+    /// moved (unread staged bytes go back to it). `f` must not close the descriptor.
+    pub async fn with_exclusive_fd<R, F>(&self, f: F) -> io::Result<R>
+    where
+        F: FnOnce(std::os::fd::RawFd) -> io::Result<R> + Send + 'static,
+        R: Send + 'static,
+    {
         let guard = poll_fn(|cx| {
             let mut inner = self.lock_inner();
             std::task::ready!(inner.poll_complete_inflight(cx));
@@ -853,11 +871,7 @@ impl File {
             if fd.is_direct() {
                 return Err(direct_only_error());
             }
-            // SAFETY: plain syscall on an fd the `SharedFd` moved into this closure keeps open.
-            if unsafe { libc::ftruncate64(fd.raw_fd(), size) } < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
+            f(fd.raw_fd())
         })
         .await
     }

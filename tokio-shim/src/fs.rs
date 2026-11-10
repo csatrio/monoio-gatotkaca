@@ -107,12 +107,18 @@ impl File {
 
     /// Attempts to sync all OS-internal metadata to disk.
     pub async fn sync_all(&self) -> io::Result<()> {
-        self.inner.sync_all().await
+        // gk: the engine's ring fsync future is not `Send`; run it on the blocking pool after the
+        // staged op in flight (the future must be `Send` for tus' `#[async_trait]` store).
+        self.inner
+            .with_exclusive_fd(|fd| with_borrowed_std(fd, |f| f.sync_all()))
+            .await
     }
 
     /// This function is similar to `sync_all`, except that it may not synchronize file metadata.
     pub async fn sync_data(&self) -> io::Result<()> {
-        self.inner.sync_data().await
+        self.inner
+            .with_exclusive_fd(|fd| with_borrowed_std(fd, |f| f.sync_data()))
+            .await
     }
 
     /// Creates a new `File` on the same open file (`dup(2)`); the cursor is shared.
@@ -137,14 +143,17 @@ impl File {
             .map_err(|inner| File { inner })
     }
 
-    /// Changes the timestamps of the underlying file.
-    ///
-    /// Unlike tokio this does not wait for a buffered write in flight: `flush` first if the
-    /// write must not land after the new times.
+    /// Changes the timestamps of the underlying file, after the operation in flight.
     pub async fn set_times(&self, times: FileTimes) -> io::Result<()> {
-        let std = self.dup_std()?;
         let times = times.into_std();
-        asyncify(move || std.set_times(times)).await
+        self.inner
+            .with_exclusive_fd(move |fd| with_borrowed_std(fd, |f| f.set_times(times)))
+            .await
+    }
+
+    /// Changes the modification time of the underlying file.
+    pub async fn set_modified(&self, time: std::time::SystemTime) -> io::Result<()> {
+        self.set_times(FileTimes::new().set_modified(time)).await
     }
 
     /// Changes the permissions on the underlying file.
@@ -159,6 +168,11 @@ impl File {
         self.inner.set_max_buf_size(max_buf_size);
     }
 
+    /// Returns the maximum buffer size for the staging buffer.
+    pub fn max_buf_size(&self) -> usize {
+        self.inner.max_buf_size()
+    }
+
     /// A private duplicate of the descriptor, for blocking calls that must not borrow `self`.
     fn dup_std(&self) -> io::Result<std::fs::File> {
         let fd = self.inner.as_raw_fd();
@@ -170,6 +184,14 @@ impl File {
         let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
         borrowed.try_clone_to_owned().map(std::fs::File::from)
     }
+}
+
+/// Runs `f` on a `std::fs::File` that borrows `fd` (never closed here).
+fn with_borrowed_std<R>(fd: RawFd, f: impl FnOnce(&std::fs::File) -> io::Result<R>) -> io::Result<R> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: the engine keeps `fd` open while the closure runs; `ManuallyDrop` never closes it.
+    let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+    f(&file)
 }
 
 impl AsyncRead for File {
@@ -427,10 +449,11 @@ pub async fn read_to_string(path: impl AsRef<Path>) -> io::Result<String> {
 }
 
 /// Creates a future that will open a file for writing and write the entire contents of `contents`
-/// to it (one staging copy of `contents`).
+/// to it. An owned `Vec<u8>`, `String` or `Bytes` is moved to the blocking pool without a copy
+/// (as in tokio); any other `contents` is copied once.
 pub async fn write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<()> {
     let path = path.as_ref().to_owned();
-    let contents = contents.as_ref().to_vec();
+    let contents = crate::util::as_ref::upgrade(contents);
     asyncify(move || std::fs::write(path, contents)).await
 }
 

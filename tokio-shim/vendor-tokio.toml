@@ -803,6 +803,11 @@ upstream = "tokio-test-0.4.6/src/task.rs"
 status = "tokio-test"
 
 [[file]]
+path = "src/util/as_ref.rs"
+upstream = "tokio/src/util/as_ref.rs"
+status = "verbatim"
+
+[[file]]
 path = "src/util/blocking_check.rs"
 upstream = "tokio/src/util/blocking_check.rs"
 status = "verbatim"
@@ -856,6 +861,11 @@ status = "patched"
 path = "src/util/trace.rs"
 upstream = "tokio/src/util/trace.rs"
 status = "patched"
+
+[[file]]
+path = "src/util/typeid.rs"
+upstream = "tokio/src/util/typeid.rs"
+status = "verbatim"
 
 [[file]]
 path = "src/util/wake.rs"
@@ -918,8 +928,8 @@ own = ["src/fs.rs", "src/gk/ktls.rs", "src/gk.rs", "src/io/async_fd.rs", "src/io
 # metrics,blocking,context except rng}, task/* except join_set and task_local (JoinHandle, LocalSet: engine task
 # header, shim LocalSet), time/* except interval.rs (SH-RT, over the engine timer wheel), net/windows/* (Linux only), fs/* (SH-FS),
 # process/*, io/{registration,bsd,uring},
-# util/{atomic_cell,sharded_list,sync_wrapper,rc_cell,try_lock,bit,ptr_expose,
-# typeid,as_ref}, loom/mocked.rs is kept (cfg(loom)). io/async_fd.rs and io/poll_evented.rs are shim
+# util/{atomic_cell,sharded_list,sync_wrapper,rc_cell,try_lock,bit,ptr_expose
+# }, loom/mocked.rs is kept (cfg(loom)). io/async_fd.rs and io/poll_evented.rs are shim
 # code (in `OWN` of scripts/vendor.py), not tokio's files: same signatures, over monoio::io::AsyncFd.
 #
 # tokio-test 0.4.6 (MIT) subset in src/tokio_test: macros.rs and task.rs, `Stream` from `futures`.

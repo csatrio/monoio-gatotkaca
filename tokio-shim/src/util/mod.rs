@@ -1,13 +1,19 @@
 // gk: tokio's `util` also holds the scheduler/IO-driver internals (`atomic_cell`,
-// `sharded_list`, `sync_wrapper`, `rc_cell`, `try_lock`, `bit`, `ptr_expose`, `typeid`, `as_ref`,
+// `sharded_list`, `sync_wrapper`, `rc_cell`, `try_lock`, `bit`, `ptr_expose`,
 // `rand::rt`, the `RngSeedGenerator`). The engine replaces all of those, so they are not vendored;
 // `vendor-tokio.toml` lists them as skipped. `blocking_check` is vendored for `net` (SH-NET).
+// gk: `typeid` and `as_ref` are vendored for `fs::write` (owned `Vec`/`String`/`Bytes` move, no copy).
 
 #[cfg(feature = "net")]
 mod blocking_check;
 #[cfg(feature = "net")]
 #[allow(unused_imports)]
 pub(crate) use blocking_check::check_socket_for_blocking;
+
+#[cfg(feature = "fs")]
+pub(crate) mod as_ref;
+#[cfg(feature = "fs")]
+mod typeid;
 
 pub(crate) mod metric_atomics;
 
