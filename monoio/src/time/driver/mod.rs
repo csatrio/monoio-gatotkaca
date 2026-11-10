@@ -275,6 +275,10 @@ struct Inner {
 
     /// The `TimeDriver` is gone: nothing advances this wheel any more.
     gone: AtomicBool,
+
+    /// `Handle::wake_ring` calls, for the loom models (no runtime to wake there).
+    #[cfg(loom)]
+    ring_wakes: loom::sync::atomic::AtomicUsize,
 }
 
 // ===== impl Driver =====
@@ -514,11 +518,13 @@ impl Inner {
             next_wake: AtomicU64::new(0),
             wheel: SpinLock::new(wheel::Wheel::new(elapsed)),
             gone: AtomicBool::new(false),
+            #[cfg(loom)]
+            ring_wakes: loom::sync::atomic::AtomicUsize::new(0),
         }
     }
 }
 
-#[cfg(all(test, loom))]
+#[cfg(all(test, feature = "sync", loom))]
 impl Handle {
     /// A wheel without a driver or runtime, at the tick `elapsed`, for the loom models: they run
     /// it with `process_at_time` themselves. `ring` must not be the current thread's (none, on a
@@ -530,6 +536,7 @@ impl Handle {
             next_wake: AtomicU64::new(0),
             wheel: SpinLock::new(wheel::Wheel::new(elapsed)),
             gone: AtomicBool::new(false),
+            ring_wakes: loom::sync::atomic::AtomicUsize::new(0),
         }))
     }
 }

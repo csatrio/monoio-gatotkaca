@@ -459,6 +459,10 @@ unsafe impl linked_list::Link for TimerShared {
     unsafe fn pointers(
         target: NonNull<Self::Target>,
     ) -> NonNull<linked_list::Pointers<Self::Target>> {
+        // SAFETY: the caller (the wheel's list) passes a pointer to a live, pinned entry: one it
+        // links or that is linked into one of its lists, which the entry's owner unlinks under
+        // the wheel's lock before it goes away. `with_mut` only yields the field's address, never
+        // null.
         // Under loom this counts as a write of the links: the list works on them through the
         // pointer right after (always under the wheel's lock).
         unsafe { NonNull::new_unchecked(target.as_ref().pointers.with_mut(|p| p)) }
@@ -796,7 +800,7 @@ impl Drop for TimerEntry {
     }
 }
 
-#[cfg(all(test, loom))]
+#[cfg(all(test, feature = "sync", loom))]
 impl TimerEntry {
     /// `reset` to a tick, as the model's clock (the same path, without the real clock).
     pub(super) fn set_tick_for_test(self: Pin<&mut Self>, tick: u64) {

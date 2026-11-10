@@ -154,7 +154,9 @@ fn poll_races_fire() {
 /// 2. The owner resets the registered entry to a later tick while the wheel's thread passes the
 ///    old one: either it fired at the old tick and the reset registered it again, or it stayed
 ///    registered and moved. Either way it ends registered at the new tick (not fired), and fires
-///    there once.
+///    there once. `next_wake` ends at the new tick, and when the wheel's pass left it at 0 (the
+///    driver would park without a timeout), the reset that registered the entry again woke the
+///    wheel's runtime (`wake_ring`).
 #[test]
 fn reset_races_fire() {
     const LATER: u64 = 120;
@@ -162,14 +164,27 @@ fn reset_races_fire() {
         let (handle, mut entry) = registered_entry();
         let counts = Arc::new(Counts::default());
         let own = counting_waker(&counts);
+        let ring_wakes = handle.get().ring_wakes.load(SeqCst);
 
         let wheel = {
             let handle = handle.clone();
-            thread::spawn(move || handle.process_at_time(NOW))
+            thread::spawn(move || {
+                handle.process_at_time(NOW);
+                // What the driver parks on after the pass.
+                handle.get().next_wake.load(SeqCst) == 0
+            })
         };
         entry.as_mut().set_tick_for_test(LATER);
         assert!(poll(entry.as_mut(), &own).is_pending());
-        wheel.join().unwrap();
+        let parked_without_timer = wheel.join().unwrap();
+
+        assert_eq!(handle.get().next_wake.load(SeqCst), LATER);
+        if parked_without_timer {
+            assert!(
+                handle.get().ring_wakes.load(SeqCst) > ring_wakes,
+                "the wheel's runtime sleeps with a timer due and was not woken"
+            );
+        }
 
         // Never both fired and still linked, never lost from the wheel.
         assert!(!entry.is_elapsed(), "reported fired after the reset");
@@ -265,5 +280,100 @@ fn drop_races_fire() {
         assert!(counts.wakes.load(SeqCst) <= 1);
         drop(slot);
         check_last_waker(&counts, own);
+    });
+}
+
+/// Two entries due at `DUE`, registered and polled by their owner on this (foreign) thread. The
+/// wheel fires one entry per lock: the other waits on its pending list (`STATE_PENDING_FIRE`)
+/// between the two.
+fn two_polled_entries(
+    counts: &[Arc<Counts>; 2],
+) -> (Handle, [Pin<Box<TimerEntry>>; 2], [Waker; 2]) {
+    let handle = Handle::for_model(RING, START);
+    let wakers = [counting_waker(&counts[0]), counting_waker(&counts[1])];
+    let entries = [0, 1].map(|i| {
+        let mut entry = Box::pin(TimerEntry::new(handle.clone()));
+        entry.as_mut().set_tick_for_test(DUE);
+        assert!(poll(entry.as_mut(), &wakers[i]).is_pending());
+        entry
+    });
+    (handle, entries, wakers)
+}
+
+/// 5. The owner disarms one of two entries due at the same tick while the wheel fires them, also
+///    while it sits on the pending list between the wheel's locks (`STATE_PENDING_FIRE` becomes
+///    `STATE_PENDING_SILENT`): no wake for it once the disarm got it first, it ends `STATE_INIT`;
+///    the other one fires once.
+#[test]
+fn disarm_while_pending() {
+    loom::model(|| {
+        let counts = [Arc::new(Counts::default()), Arc::new(Counts::default())];
+        let (handle, [mut kept, mut disarmed], [own_kept, own_disarmed]) =
+            two_polled_entries(&counts);
+
+        let wheel = {
+            let handle = handle.clone();
+            thread::spawn(move || handle.process_at_time(NOW))
+        };
+        disarmed.as_mut().disarm();
+        // The waker is still there if the disarm got the entry before its fire did.
+        let disarmed_first = disarmed.has_waker();
+        wheel.join().unwrap();
+
+        if disarmed_first {
+            assert_eq!(
+                counts[1].wakes.load(SeqCst),
+                0,
+                "a disarmed entry woke its task"
+            );
+        }
+        assert!(counts[1].wakes.load(SeqCst) <= 1);
+        assert!(
+            disarmed.is_init(),
+            "a disarmed entry must end not registered and not fired"
+        );
+        assert!(kept.is_elapsed());
+        assert_eq!(counts[0].wakes.load(SeqCst), 1);
+        assert!(poll(kept.as_mut(), &own_kept).is_ready());
+        assert!(wheel_is_empty(&handle));
+        assert_eq!(handle.get().next_wake.load(SeqCst), 0);
+        drop((kept, disarmed));
+        check_last_waker(&counts[0], own_kept);
+        check_last_waker(&counts[1], own_disarmed);
+    });
+}
+
+/// 6. The owner polls one of two entries due at the same tick with another task's waker while
+///    the wheel fires them, also while it is pending between the wheel's locks: it sees `Ready`
+///    (the fire woke the old waker), or `Pending` and the fire wakes the new waker, not the old
+///    one (replaced).
+#[test]
+fn poll_while_pending() {
+    loom::model(|| {
+        let counts = [Arc::new(Counts::default()), Arc::new(Counts::default())];
+        let (handle, [mut other, mut polled], [own_other, own_old]) = two_polled_entries(&counts);
+        let new_counts = Arc::new(Counts::default());
+        let own_new = counting_waker(&new_counts);
+
+        let wheel = {
+            let handle = handle.clone();
+            thread::spawn(move || handle.process_at_time(NOW))
+        };
+        let res = poll(polled.as_mut(), &own_new);
+        wheel.join().unwrap();
+
+        let (old, new) = (counts[1].wakes.load(SeqCst), new_counts.wakes.load(SeqCst));
+        match res {
+            Poll::Ready(()) => assert_eq!((old, new), (1, 0), "the fire woke the wrong waker"),
+            Poll::Pending => assert_eq!((old, new), (0, 1), "the fire missed the new waker"),
+        }
+        assert!(polled.is_elapsed() && other.is_elapsed());
+        assert_eq!(counts[0].wakes.load(SeqCst), 1);
+        assert!(poll(other.as_mut(), &own_other).is_ready());
+        assert!(wheel_is_empty(&handle));
+        drop((other, polled));
+        check_last_waker(&counts[0], own_other);
+        check_last_waker(&counts[1], own_old);
+        check_last_waker(&new_counts, own_new);
     });
 }
