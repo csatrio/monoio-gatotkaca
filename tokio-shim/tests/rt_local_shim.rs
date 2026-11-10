@@ -57,7 +57,7 @@ fn spawn_blocking_and_enter() {
 }
 
 #[test]
-#[should_panic(expected = "build_local")]
+#[should_panic(expected = "multi_thread is not supported for LocalRuntime")]
 fn build_local_on_multi_thread_panics() {
     let _ = Builder::new_multi_thread()
         .worker_threads(1)

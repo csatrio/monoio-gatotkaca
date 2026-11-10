@@ -311,6 +311,10 @@ required-features = ["rt-multi-thread", "macros", "sync", "time"]
 
 [[test]]
 name = "rt_local"
+required-features = ["full"]
+
+[[test]]
+name = "rt_local_shim"
 required-features = ["rt-multi-thread", "macros", "sync"]
 
 [[test]]
