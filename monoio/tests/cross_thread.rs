@@ -40,7 +40,7 @@ use std::{
     mem::MaybeUninit,
     net::SocketAddr,
     os::{
-        fd::{AsRawFd, OwnedFd, RawFd},
+        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::net::UnixStream as StdUnixStream,
     },
     pin::Pin,
@@ -224,24 +224,34 @@ impl FdId {
         eventually(&format!("fd {} closed", self.fd), || !self.is_open());
     }
 
-    /// Opens `/dev/null` until one lands on this (closed) fd number: a second close of the
-    /// number would now close a sentinel, which [`Sentinels::check`] sees.
+    /// Opens sentinels until one lands on this (closed) fd number: a second close of the
+    /// number after this would close a sentinel, which [`Sentinels::check`] sees. Each sentinel
+    /// is its own memfd (its own inode), so one closed and the number reused by another
+    /// sentinel is seen too.
+    ///
+    /// A second close that runs before `occupy` hits `EBADF` unseen. The cases keep the thread
+    /// that is not the closer blocked until `occupy` returned where they can; where the closer
+    /// is the runtime that must run for the close (a ring `Close` op) the check is best-effort.
     fn occupy(&self) -> Sentinels {
         assert!(!self.is_open());
-        let mut files = Vec::new();
+        let mut fds = Vec::new();
         for _ in 0..4096 {
-            let f = std::fs::File::open("/dev/null").unwrap();
-            let fd = f.as_raw_fd();
-            files.push((FdId::of(fd), f));
+            // SAFETY: a valid NUL-terminated name; the flags are valid.
+            let fd =
+                unsafe { libc::memfd_create(c"cross_thread_sentinel".as_ptr(), libc::MFD_CLOEXEC) };
+            assert!(fd >= 0, "memfd_create: {}", io::Error::last_os_error());
+            // SAFETY: `fd` was just created and is owned by nothing else.
+            let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+            fds.push((FdId::of(fd), owned));
             if fd == self.fd {
-                return Sentinels(files);
+                return Sentinels(fds);
             }
         }
         panic!("fd number {} was taken by another file", self.fd);
     }
 }
 
-struct Sentinels(Vec<(FdId, std::fs::File)>);
+struct Sentinels(Vec<(FdId, OwnedFd)>);
 
 impl Sentinels {
     fn check(&self) {
@@ -462,12 +472,15 @@ async fn ready_recv<S: Sock>(s: &S, want: usize) -> Vec<u8> {
 fn sock_moves<S: Sock>() {
     let (raw, peer) = S::pair();
     let (to_b, from_a) = mpsc::channel::<S>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
     let (done_tx, done_rx) = mpsc::channel::<()>();
     let a = on_rt(move || async move {
         let s = S::wrap(raw);
         arm(&s).await;
         to_b.send(s).unwrap();
-        // Keep A running: B's first poll posts the release of A's poll here.
+        // Block A until the sentinels are in place: B's first poll posts the release of A's
+        // poll here, and A runs it (a chance to close the fd again) only after `occupy`.
+        go_rx.recv_timeout(T5).unwrap();
         until(&done_rx).await;
     });
     let (on_b_tx, on_b_rx) = mpsc::channel::<()>();
@@ -489,7 +502,12 @@ fn sock_moves<S: Sock>() {
     let id = b.join().unwrap();
     id.wait_closed();
     let sentinels = id.occupy();
+    // A's poll still holds the socket in the kernel until A runs its release.
+    assert!(!peer.released(), "socket released before A ran");
+    go_tx.send(()).unwrap();
     peer.wait_released();
+    thread::sleep(Duration::from_millis(30));
+    sentinels.check();
     done_tx.send(()).unwrap();
     a.join().unwrap();
     sentinels.check();
@@ -602,9 +620,13 @@ fn async_fd_dropped_on_runtime_thread() {
     });
 }
 
-/// (R) A ring recv dropped in flight on A (its slot keeps the fd until the kernel is done),
-/// then the stream dropped on another runtime thread: the last of the two closes the fd, once,
-/// and the peer sees EOF. The plain-thread variant is `send_handles::drop_on_foreign_thread_closes_once`.
+/// (R) A ring recv submitted on A, its future dropped (the cancel is queued on A, not yet
+/// run), then the stream dropped on another runtime thread while A does not run: the recv is
+/// still in flight, so its slot keeps the fd open and the socket alive. Once A runs, the
+/// cancel ends the recv, the slot's handle (the last one) closes the fd once on A, and the
+/// peer sees EOF. The plain-thread variant is `send_handles::drop_on_foreign_thread_closes_once`.
+/// The closer is A, which must run for its `Close` op: the double-close check is best-effort.
+#[cfg(feature = "async-cancel")]
 #[test]
 fn tcp_ring_recv_orphan_dropped_on_runtime_thread() {
     case("tcp_ring_recv_orphan_dropped_on_runtime_thread", || {
@@ -612,6 +634,7 @@ fn tcp_ring_recv_orphan_dropped_on_runtime_thread() {
 
         let (raw, peer) = <TcpStream as Sock>::pair();
         let (to_main, from_a) = mpsc::channel::<TcpStream>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
         let (done_tx, done_rx) = mpsc::channel::<()>();
         let a = on_rt(move || async move {
             let mut s = TcpStream::from_std(raw).unwrap();
@@ -622,17 +645,28 @@ fn tcp_ring_recv_orphan_dropped_on_runtime_thread() {
                     Poll::Ready(())
                 })
                 .await;
+                // Park with the future alive: the recv's SQE reaches the kernel.
+                sleep(Duration::from_millis(20)).await;
             }
             to_main.send(s).unwrap();
+            // Block A: the queued cancel does not run until the test says so.
+            go_rx.recv_timeout(T5).unwrap();
             until(&done_rx).await;
         });
         let s = from_a.recv_timeout(T5).unwrap();
         let id = FdId::of(s.as_raw_fd());
         drop_on(Dropper::Runtime, s);
+        assert!(id.is_open(), "fd closed while A's recv was in flight");
+        assert!(
+            !peer.released(),
+            "socket released while A's recv was in flight"
+        );
+        go_tx.send(()).unwrap();
         id.wait_closed();
         let sentinels = id.occupy();
         peer.wait_released();
         thread::sleep(Duration::from_millis(30));
+        sentinels.check();
         done_tx.send(()).unwrap();
         a.join().unwrap();
         sentinels.check();
@@ -731,10 +765,12 @@ fn timers_dropped(how: Dropper) {
     wake_peer.write_all(b"x").unwrap();
     let (parks, waited) = a.join().unwrap();
     assert!(waited >= Duration::from_millis(500), "{waited:?}");
-    // One park for the wait (two if a round ends just before the write); nine dropped timers
-    // left on the wheel would add about one each.
+    // Removing a timer does not move the wheel's `next_wake` later, so A wakes once early at
+    // the stale bound and then parks for the write: 2, plus one if a round ends just before
+    // the write. The margin of 2 is for spurious wakes (EINTR, a remote wake). Nine dropped
+    // timers left on the wheel add about one each (13 when leaked with `mem::forget`).
     assert!(
-        parks <= 3,
+        parks <= 5,
         "A woke {parks} times: dropped timers still on its wheel"
     );
 }
@@ -834,7 +870,8 @@ fn file_staged_read_moves() {
 
 /// (P)/(R) Borrowed mode: a staged write in flight on A (its task on A keeps the fd), the file
 /// dropped on another thread while A does not run. Once A runs the write lands, and the fd
-/// is closed once.
+/// is closed once. The closer is A, which must run for its `Close` op: the double-close
+/// check is best-effort (see [`FdId::occupy`]).
 fn file_dropped(how: Dropper) {
     let t = tempfile_with(b"");
     let path = t.path().to_owned();
@@ -854,6 +891,8 @@ fn file_dropped(how: Dropper) {
     let file = from_a.recv_timeout(T5).unwrap();
     let id = FdId::of(file.as_raw_fd());
     drop_on(how, file);
+    // A has not run since: the write's task (spawned on A, not yet run) holds the fd.
+    assert!(id.is_open(), "fd closed with a staged write still to run");
     go_tx.send(()).unwrap();
     id.wait_closed();
     let sentinels = id.occupy();
@@ -930,7 +969,8 @@ fn owned_futures_move() {
 
 /// (P)/(R) Owned mode: a `write_all_at_owned` future polled once on A, dropped mid-write on
 /// another thread together with the last `File` handle while A does not run: the write keeps
-/// going once A runs, lands, and the fd is closed once.
+/// going once A runs, lands, and the fd is closed once. The closer is A (best-effort
+/// double-close check, see [`FdId::occupy`]).
 #[cfg(feature = "bytes")]
 fn owned_write_dropped(how: Dropper) {
     use bytes::Bytes;
@@ -959,6 +999,8 @@ fn owned_write_dropped(how: Dropper) {
     let (wr, fd) = from_a.recv_timeout(T5).unwrap();
     let id = FdId::of(fd);
     drop_on(how, wr);
+    // A has not run since: the write's task (spawned on A, not yet run) holds the fd.
+    assert!(id.is_open(), "fd closed with an owned write still to run");
     go_tx.send(()).unwrap();
     id.wait_closed();
     let sentinels = id.occupy();
@@ -997,19 +1039,28 @@ fn join_handle_awaited_on_other_runtime() {
         type H = monoio::task::JoinHandle<u32>;
         let (to_b, from_a) = mpsc::channel::<(H, H)>();
         let (done_tx, done_rx) = mpsc::channel::<()>();
+        // The running task ends only once B polled its handle (so B's waker is the one A wakes).
+        let release = Arc::new(AtomicBool::new(false));
+        let r = release.clone();
         let a = on_rt(move || async move {
-            let running = monoio::spawn(async {
-                sleep(Duration::from_millis(30)).await;
+            let running = monoio::spawn(async move {
+                while !r.load(Ordering::SeqCst) {
+                    sleep(Duration::from_millis(1)).await;
+                }
                 42
             });
             let finished = monoio::spawn(async { 7 });
-            sleep(Duration::from_millis(1)).await;
-            assert!(finished.is_finished());
+            while !finished.is_finished() {
+                sleep(Duration::from_millis(1)).await;
+            }
             to_b.send((running, finished)).unwrap();
             until(&done_rx).await;
         });
         let b = on_rt(move || async move {
-            let (running, finished) = from_a.recv_timeout(T5).unwrap();
+            let (mut running, finished) = from_a.recv_timeout(T5).unwrap();
+            assert!(!running.is_finished());
+            assert!(poll_fn(|cx| Poll::Ready(Pin::new(&mut running).poll(cx).is_pending())).await);
+            release.store(true, Ordering::SeqCst);
             assert_eq!(timeout(T5, running).await.unwrap().unwrap(), 42);
             assert_eq!(timeout(T5, finished).await.unwrap().unwrap(), 7);
         });
@@ -1064,12 +1115,17 @@ fn join_handle_aborted_from_other_runtime() {
 /// and still runs to completion on A.
 fn join_handle_dropped(how: Dropper) {
     let finished = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
     let (to_main, from_a) = mpsc::channel::<monoio::task::JoinHandle<u32>>();
     let f = finished.clone();
+    let r = release.clone();
     let a = on_rt(move || async move {
         let f2 = f.clone();
+        // Ends only after the handle was dropped.
         let h = monoio::spawn(async move {
-            sleep(Duration::from_millis(50)).await;
+            while !r.load(Ordering::SeqCst) {
+                sleep(Duration::from_millis(1)).await;
+            }
             f2.store(true, Ordering::SeqCst);
             1
         });
@@ -1082,6 +1138,8 @@ fn join_handle_dropped(how: Dropper) {
     });
     let h = from_a.recv_timeout(T5).unwrap();
     drop_on(how, h);
+    assert!(!finished.load(Ordering::SeqCst));
+    release.store(true, Ordering::SeqCst);
     a.join().unwrap();
     assert!(finished.load(Ordering::SeqCst));
 }
@@ -1110,16 +1168,18 @@ fn rt_with_pool() -> Rt {
         .unwrap()
 }
 
-/// (M) A `spawn_blocking` handle made on A (its closure still running), awaited on B.
+/// (M) A `spawn_blocking` handle made on A (its closure held until B polled), awaited on B.
 #[test]
 fn blocking_handle_awaited_on_other_runtime() {
     case("blocking_handle_awaited_on_other_runtime", || {
         let (to_b, from_a) = mpsc::channel::<monoio::task::JoinHandle<u32>>();
         let (done_tx, done_rx) = mpsc::channel::<()>();
+        // The closure ends only once B polled the handle.
+        let (release_tx, release_rx) = mpsc::channel::<()>();
         let a = thread::spawn(move || {
             rt_with_pool().block_on(async move {
-                let h = monoio::spawn_blocking(|| {
-                    thread::sleep(Duration::from_millis(50));
+                let h = monoio::spawn_blocking(move || {
+                    release_rx.recv_timeout(T5).unwrap();
                     99
                 });
                 to_b.send(h).unwrap();
@@ -1127,7 +1187,10 @@ fn blocking_handle_awaited_on_other_runtime() {
             })
         });
         let b = on_rt(move || async move {
-            let h = from_a.recv_timeout(T5).unwrap();
+            let mut h = from_a.recv_timeout(T5).unwrap();
+            assert!(!h.is_finished());
+            assert!(poll_fn(|cx| Poll::Ready(Pin::new(&mut h).poll(cx).is_pending())).await);
+            release_tx.send(()).unwrap();
             assert_eq!(timeout(T5, h).await.expect("hung").unwrap(), 99);
         });
         b.join().unwrap();
@@ -1136,17 +1199,19 @@ fn blocking_handle_awaited_on_other_runtime() {
     });
 }
 
-/// (P)/(R) A `spawn_blocking` handle dropped on another thread while its closure runs: the
+/// (P)/(R) A `spawn_blocking` handle dropped on another thread before its closure ends: the
 /// closure finishes, nothing hangs.
 fn blocking_handle_dropped(how: Dropper) {
     let finished = Arc::new(AtomicBool::new(false));
     let (to_main, from_a) = mpsc::channel::<monoio::task::JoinHandle<()>>();
     let (done_tx, done_rx) = mpsc::channel::<()>();
     let f = finished.clone();
+    // The closure ends only after the handle was dropped.
+    let (release_tx, release_rx) = mpsc::channel::<()>();
     let a = thread::spawn(move || {
         rt_with_pool().block_on(async move {
             let h = monoio::spawn_blocking(move || {
-                thread::sleep(Duration::from_millis(50));
+                release_rx.recv_timeout(T5).unwrap();
                 f.store(true, Ordering::SeqCst);
             });
             to_main.send(h).unwrap();
@@ -1155,6 +1220,8 @@ fn blocking_handle_dropped(how: Dropper) {
     });
     let h = from_a.recv_timeout(T5).unwrap();
     drop_on(how, h);
+    assert!(!finished.load(Ordering::SeqCst));
+    release_tx.send(()).unwrap();
     eventually("blocking closure finished", || {
         finished.load(Ordering::SeqCst)
     });
