@@ -178,7 +178,7 @@ mod block_in_place_cases {
     }
 
     #[test]
-    #[should_panic = "cannot call `block_in_place` from a `current_thread` runtime or from within a `LocalSet`"]
+    #[should_panic = "can call blocking only when running on the multi-threaded runtime"]
     #[ignore = "known difference: block_in_place never panics (engine runs the closure in place), tokio panics in a LocalSet / current_thread runtime"]
     fn local_threadpool_blocking_in_place() {
         thread_local! {
@@ -203,7 +203,7 @@ mod block_in_place_cases {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[should_panic = "cannot call `block_in_place` from a `current_thread` runtime or from within a `LocalSet`"]
+    #[should_panic = "can call blocking only when running on the multi-threaded runtime"]
     #[ignore = "known difference: block_in_place never panics (engine runs the closure in place), tokio panics in a LocalSet / current_thread runtime"]
     async fn block_in_place_in_run_until_mt() {
         let local_set = LocalSet::new();
@@ -215,7 +215,7 @@ mod block_in_place_cases {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[should_panic = "cannot call `block_in_place` from a `current_thread` runtime or from within a `LocalSet`"]
+    #[should_panic = "can call blocking only when running on the multi-threaded runtime"]
     #[ignore = "known difference: block_in_place never panics (engine runs the closure in place), tokio panics in a LocalSet / current_thread runtime"]
     async fn block_in_place_in_spawn_local_mt() {
         let local_set = LocalSet::new();
@@ -227,7 +227,7 @@ mod block_in_place_cases {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[should_panic = "cannot call `block_in_place` from a `current_thread` runtime or from within a `LocalSet`"]
+    #[should_panic = "can call blocking only when running on the multi-threaded runtime"]
     #[ignore = "known difference: block_in_place never panics (engine runs the closure in place), tokio panics in a LocalSet / current_thread runtime"]
     async fn block_in_place_in_spawn_local_drop_mt() {
         let local_set = LocalSet::new();
@@ -238,7 +238,7 @@ mod block_in_place_cases {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    #[should_panic = "cannot call `block_in_place` from a `current_thread` runtime or from within a `LocalSet`"]
+    #[should_panic = "can call blocking only when running on the multi-threaded runtime"]
     #[ignore = "known difference: block_in_place never panics (engine runs the closure in place), tokio panics in a LocalSet / current_thread runtime"]
     async fn block_in_place_in_run_until_ct() {
         let local_set = LocalSet::new();
@@ -250,7 +250,7 @@ mod block_in_place_cases {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    #[should_panic = "cannot call `block_in_place` from a `current_thread` runtime or from within a `LocalSet`"]
+    #[should_panic = "can call blocking only when running on the multi-threaded runtime"]
     #[ignore = "known difference: block_in_place never panics (engine runs the closure in place), tokio panics in a LocalSet / current_thread runtime"]
     async fn block_in_place_in_spawn_local_ct() {
         let local_set = LocalSet::new();
@@ -262,7 +262,7 @@ mod block_in_place_cases {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    #[should_panic = "cannot call `block_in_place` from a `current_thread` runtime or from within a `LocalSet`"]
+    #[should_panic = "can call blocking only when running on the multi-threaded runtime"]
     #[ignore = "known difference: block_in_place never panics (engine runs the closure in place), tokio panics in a LocalSet / current_thread runtime"]
     async fn block_in_place_in_spawn_local_drop_ct() {
         let local_set = LocalSet::new();

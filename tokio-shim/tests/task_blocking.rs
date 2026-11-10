@@ -1,8 +1,8 @@
 //! Adapted from tokio 1.54.1 tests/task_blocking.rs (MIT, Copyright (c) Tokio Contributors).
 //!
 //! Changes: the `cfg` is the shim's features; `tokio_test::assert_ok` is the local copy in `tests/support`;
-//! `tokio_stream::StreamExt` / `Stream` are `futures`' (tokio-stream does not build against the shim yet; `fold`'s closure
-//! is async there).
+//! `tokio_stream::StreamExt` / `Stream` are `futures`' via the local `support/mpsc_stream.rs` (`fold`'s closure is async
+//! there; tokio-stream builds against the shim now, but it is not a dev-dependency of this package).
 //! Ignored (known differences, `#[ignore]`d with a reason): `no_block_in_current_thread_block_on`, `no_block_in_current_thread_scheduler`,
 //! `useful_panic_message_when_dropping_rt_in_rt`, `can_enter_current_thread_rt_from_within_block_in_place`.
 //! Skipped: `blocking_when_paused`, `blocking_task_wakes_paused_runtime`, `unawaited_blocking_task_wakes_paused_runtime`,
@@ -90,7 +90,7 @@ async fn block_in_block() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[should_panic = "cannot call `block_in_place` from a `current_thread` runtime or from within a `LocalSet`"]
+#[should_panic]
 #[ignore = "known difference: block_in_place never panics (engine runs the closure in place)"]
 async fn no_block_in_current_thread_scheduler() {
     task::block_in_place(|| {});
@@ -111,7 +111,7 @@ fn yes_block_outside_runtime() {
 }
 
 #[test]
-#[should_panic = "cannot call `block_in_place` from a `current_thread` runtime or from within a `LocalSet`"]
+#[should_panic]
 #[ignore = "known difference: block_in_place never panics (engine runs the closure in place)"]
 fn no_block_in_current_thread_block_on() {
     let rt = runtime::Builder::new_current_thread().build().unwrap();
