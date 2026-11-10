@@ -4,9 +4,7 @@
 //! (the API it tests is stable), dropped here.
 //! Ignored (known differences): `join_set_coop` (engine budget opt-in, off in the shim runtime), `spawn_local::panic_in_multi_thread_runtime`
 //! (spawn_local is allowed on any runtime-driving thread).
-//! Skipped: `test_with_sleep`, `abort_tasks`, `task_panics`, `abort_all` (`start_paused = true`: paused clock);
-//! the `spawn_local::local_runtime` and `spawn_local_on::local_runtime` modules (`flavor = "local"`: `LocalRuntime` is
-//! tokio_unstable and not in the shim).
+//! Skipped: `test_with_sleep`, `abort_tasks`, `task_panics`, `abort_all` (`start_paused = true`: paused clock).
 #![warn(rust_2018_idioms)]
 #![allow(clippy::manual_noop_waker)]
 #![cfg(all(
@@ -319,6 +317,54 @@ mod spawn_local {
         set.spawn_local(async {});
     }
 
+    mod local_runtime {
+        use super::*;
+
+        /// Spawn several tasks, and then join all tasks.
+        #[tokio::test(flavor = "local")]
+        async fn spawn_then_join_next() {
+            const N: usize = 8;
+
+            let mut set = JoinSet::new();
+            spawn_index_tasks(&mut set, N, None);
+
+            assert!(set.try_join_next().is_none());
+            drain_joinset_and_assert(set, N).await;
+        }
+
+        /// Spawn several pending-forever tasks, and then shutdown the [`JoinSet`].
+        #[tokio::test(flavor = "local")]
+        async fn spawn_then_shutdown() {
+            const N: usize = 8;
+
+            let mut set = JoinSet::new();
+            let mut receivers = Vec::new();
+
+            spawn_pending_tasks(&mut set, &mut receivers, N, None);
+
+            assert!(set.try_join_next().is_none());
+            set.shutdown().await;
+            assert!(set.is_empty());
+
+            await_receivers_and_assert(receivers).await;
+        }
+
+        /// Spawn several pending-forever tasks, and then drop the [`JoinSet`].
+        #[tokio::test(flavor = "local")]
+        async fn spawn_then_drop() {
+            const N: usize = 8;
+            let mut set = JoinSet::new();
+            let mut receivers = Vec::new();
+
+            spawn_pending_tasks(&mut set, &mut receivers, N, None);
+
+            assert!(set.try_join_next().is_none());
+            drop(set);
+
+            await_receivers_and_assert(receivers).await;
+        }
+    }
+
     mod local_set {
         use super::*;
 
@@ -383,6 +429,28 @@ mod spawn_local {
 
 mod spawn_local_on {
     use super::*;
+
+    mod local_runtime {
+        use super::*;
+
+        /// Spawn several tasks, and then join all tasks.
+        #[tokio::test(flavor = "local")]
+        async fn spawn_then_join_next() {
+            const N: usize = 8;
+
+            let local = LocalSet::new();
+            let mut set = JoinSet::new();
+
+            spawn_index_tasks(&mut set, N, Some(&local));
+            assert!(set.try_join_next().is_none());
+
+            local
+                .run_until(async move {
+                    drain_joinset_and_assert(set, N).await;
+                })
+                .await;
+        }
+    }
 
     mod local_set {
         use super::*;
