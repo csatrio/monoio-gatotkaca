@@ -20,6 +20,12 @@ impl Handle {
         &self.inner
     }
 
+    /// The clock of this wheel's runtime.
+    #[cfg_attr(not(feature = "test-util"), allow(dead_code))]
+    pub(crate) fn clock(&self) -> &crate::time::Clock {
+        &self.inner.time_source.clock
+    }
+
     /// The ring whose thread runs this wheel.
     #[inline]
     pub(super) fn ring(&self) -> RingId {

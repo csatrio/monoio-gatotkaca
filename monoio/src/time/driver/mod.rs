@@ -131,9 +131,12 @@ pub(crate) fn wheel_ops() -> (u64, u64) {
 
 /// The start of tick 0, one for the process: every wheel counts ticks (milliseconds) from it,
 /// so a timer keeps its expiration when it moves to another runtime's wheel.
-fn epoch() -> Instant {
+///
+/// Always a real instant (never a paused clock's): `Clock::new` takes it before its own base, so
+/// virtual time, which only moves forward from a base, is never before it.
+pub(crate) fn epoch() -> Instant {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
-    *EPOCH.get_or_init(super::clock::now)
+    *EPOCH.get_or_init(|| Instant::from_std(std::time::Instant::now()))
 }
 
 /// The tick a timer for the instant `t` expires at: `t` rounded up to the end of its
@@ -224,7 +227,7 @@ pub(crate) mod coarse {
 
     /// One store; the next `recent()` (or the driver, if a timer is pending) reads the clock.
     #[inline]
-    pub(super) fn mark_stale() {
+    pub(crate) fn mark_stale() {
         let _ = COARSE.try_with(|c| c.tick.set(0));
     }
 
@@ -332,6 +335,11 @@ where
                         duration = std::cmp::min(limit, duration);
                     }
 
+                    #[cfg(feature = "test-util")]
+                    if inner.time_source.clock.can_auto_advance() {
+                        return self.park_auto_advance(duration);
+                    }
+
                     self.park.park_timeout(duration)
                 } else {
                     self.park.park_timeout(Duration::from_secs(0))
@@ -345,9 +353,40 @@ where
 
         res
     }
+
+    /// The clock is paused and a timer is `duration` away: instead of sleeping, jump to it, but
+    /// only when nothing can run. Completed IO and remote wakes are reaped first (a park that
+    /// does not wait); if they, or anything else, made a task or the `block_on` future runnable,
+    /// the clock stays where it is and the round runs (stricter than tokio, which only checks
+    /// the driver's own wake-ups).
+    #[cfg(feature = "test-util")]
+    #[cold]
+    fn park_auto_advance(&self, duration: Duration) -> io::Result<()> {
+        let res = self.park.park_timeout(Duration::ZERO);
+        let runnable = crate::task::waker_fn::poll_pending()
+            || crate::runtime::CURRENT.try_with(|ctx| ctx.is_some_and(|c| !c.tasks.is_empty()));
+        let clock = &self.handle.get().time_source.clock;
+        // The wait reaped IO: a `spawn_blocking` may have started or the clock resumed.
+        if !runnable && clock.can_auto_advance() {
+            let _ = clock.advance(duration);
+        }
+        coarse::mark_stale();
+        self.handle.process_if_due();
+        res
+    }
 }
 
 impl Handle {
+    /// After the clock moved (`time::advance`): fire every timer due by the new time, in
+    /// deadline order, and move the wheel to it (a timer registered later with an earlier
+    /// deadline then fires at once).
+    #[cfg(feature = "test-util")]
+    pub(crate) fn fire_at_now(&self) {
+        coarse::mark_stale();
+        let now = coarse::read_clock();
+        self.process_at_time(now);
+    }
+
     /// Fire due timers, cheaply: no clock read without pending timers, no wheel poll before the
     /// earliest deadline (`next_wake` is never later than it).
     pub(self) fn process_if_due(&self) {
@@ -531,7 +570,7 @@ impl Handle {
     /// model thread), so every entry takes the foreign-thread path.
     pub(super) fn for_model(ring: RingId, elapsed: u64) -> Handle {
         Handle::new(Arc::new(Inner {
-            time_source: ClockTime::new(Clock::new()),
+            time_source: ClockTime::new(Clock::new(crate::time::clock::ClockConfig::default())),
             ring,
             next_wake: AtomicU64::new(0),
             wheel: SpinLock::new(wheel::Wheel::new(elapsed)),

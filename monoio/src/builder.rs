@@ -2,7 +2,7 @@ use std::{io, marker::PhantomData, time::Duration};
 
 use crate::{
     driver::{Driver, DriverOptions, IoUringDriver},
-    time::{driver::TimeDriver, Clock},
+    time::{clock::ClockConfig, driver::TimeDriver, Clock},
     utils::thread_id::gen_id,
     Runtime,
 };
@@ -47,6 +47,9 @@ pub struct RuntimeBuilder<D> {
 
     // what `build()` adds by itself on kernels that support it, see `kernel_defaults`
     defaults: KernelDefaults,
+
+    // the timer's clock: `start_paused`, and whether it may be paused (not on `multi_thread`)
+    clock: ClockConfig,
 
     // blocking handle
     #[cfg(feature = "sync")]
@@ -154,6 +157,7 @@ impl<T> RuntimeBuilder<T> {
                 wait_set: false,
                 cq_set: false,
             },
+            clock: ClockConfig::default(),
 
             #[cfg(feature = "sync")]
             blocking_handle: crate::blocking::BlockingStrategy::ExecuteLocal.into(),
@@ -637,12 +641,13 @@ where
             sqpoll: this.sqpoll,
             park_hooks: this.park_hooks,
             defaults: this.defaults,
+            clock: this.clock,
             #[cfg(feature = "sync")]
             blocking_handle: this.blocking_handle,
             _mark: PhantomData,
         })?;
 
-        let timer_driver = TimeDriver::new(driver, Clock::new(), context.thread_id);
+        let timer_driver = TimeDriver::new(driver, Clock::new(this.clock), context.thread_id);
         context.time_handle = Some(timer_driver.handle.clone());
         Ok(Runtime {
             driver: timer_driver,
@@ -674,6 +679,7 @@ impl<D: time_wrap::TimeWrapable> RuntimeBuilder<D> {
             sqpoll,
             park_hooks,
             defaults,
+            clock,
             #[cfg(feature = "sync")]
             blocking_handle,
             ..
@@ -691,6 +697,7 @@ impl<D: time_wrap::TimeWrapable> RuntimeBuilder<D> {
             sqpoll,
             park_hooks,
             defaults,
+            clock,
             #[cfg(feature = "sync")]
             blocking_handle,
             _mark: PhantomData,
@@ -750,10 +757,50 @@ impl<D> RuntimeBuilder<D> {
             sqpoll: self.sqpoll,
             park_hooks: self.park_hooks.clone(),
             defaults: self.defaults,
+            clock: self.clock,
             #[cfg(feature = "sync")]
             blocking_handle: crate::blocking::BlockingStrategy::ExecuteLocal.into(),
             _mark: PhantomData,
         }
+    }
+
+    /// Start the timer's clock paused (with [`enable_timer`](RuntimeBuilder::enable_timer); no
+    /// effect without it): time only moves with `time::advance` and by auto-advance, see
+    /// `time::pause`. As tokio's `Builder::start_paused`; current-thread runtimes only: a
+    /// [`multi_thread`](Self::multi_thread) runtime built with it panics.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// let mut rt = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
+    ///     .enable_timer()
+    ///     .start_paused(true)
+    ///     .build()
+    ///     .unwrap();
+    /// let real = std::time::Instant::now();
+    /// rt.block_on(async {
+    ///     let start = monoio::time::Instant::now();
+    ///     // Auto-advance: completes at once in real time.
+    ///     monoio::time::sleep(Duration::from_secs(3600)).await;
+    ///     assert!(start.elapsed() >= Duration::from_secs(3600));
+    /// });
+    /// assert!(real.elapsed() < Duration::from_secs(60));
+    /// ```
+    #[cfg(feature = "test-util")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "test-util")))]
+    #[must_use]
+    pub fn start_paused(mut self, start_paused: bool) -> Self {
+        self.clock.start_paused = start_paused;
+        self
+    }
+
+    /// The clock of this runtime cannot be paused: the runtimes of `multi_thread` (as tokio's
+    /// multi-thread flavor).
+    pub(crate) fn disable_pausing(mut self) -> Self {
+        self.clock.enable_pausing = false;
+        self
     }
 
     /// Attach thread pool, this will overwrite blocking strategy.

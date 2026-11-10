@@ -16,6 +16,10 @@
 //!   request of a connection. Arming and disarming it are single stores; it uses the coarse clock
 //!   [`Instant::recent`]. [`timeout_coarse()`] is [`timeout()`] with that clock.
 //!
+//! * With the `test-util` feature, `pause`, `resume`, `advance` and
+//!   `RuntimeBuilder::start_paused` give each runtime a virtual clock, as tokio's paused clock
+//!   (see `pause` for auto-advance and its limits).
+//!
 //! These types are sufficient for handling a large number of scenarios
 //! involving time.
 //!
@@ -90,8 +94,10 @@
 // Heavily borrowed from tokio.
 // Copyright (c) 2021 Tokio Contributors, licensed under the MIT license.
 
-mod clock;
+pub(crate) mod clock;
 pub(crate) use self::clock::Clock;
+#[cfg(feature = "test-util")]
+pub use self::clock::{advance, pause, resume};
 
 mod deadline;
 pub use deadline::{with_deadline, Deadline, WithDeadline};

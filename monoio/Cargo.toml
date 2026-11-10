@@ -21,7 +21,7 @@ name = "monoio"
 features = [
     "async-cancel", "bytes", "macros", "utils", "sync", "signal", "signal-termination",
     "metrics", "zero-copy", "splice", "mkdirat", "unlinkat", "renameat", "symlinkat",
-    "tls-rustls-ring",
+    "tls-rustls-ring", "test-util",
 ]
 rustdoc-args = ["--cfg", "docsrs"]
 targets = ["x86_64-unknown-linux-gnu"]
@@ -101,6 +101,9 @@ min-kernel-6-7 = ["min-kernel-6-1"]
 min-kernel-6-13 = ["min-kernel-6-7"]
 # compile in the runtime counters (driver_stats, runtime_stats, pool counters); off: no instrumentation on hot paths
 metrics = []
+# virtual clock for tests: `time::{pause, resume, advance}`, `RuntimeBuilder::start_paused`,
+# auto-advance (tokio's `test-util`); off: the clock is a plain `std::time::Instant::now()`
+test-util = []
 # enable debug if you want to know what runtime does
 debug = ["tracing"]
 # signal enables setting ctrl_c handler
@@ -150,6 +153,11 @@ required-features = ["sync"]
 name = "reqresp"
 path = "examples/reqresp/main.rs"
 required-features = ["bytes", "utils"]
+
+# paused clock (tests/time_pause.rs)
+[[test]]
+name = "time_pause"
+required-features = ["test-util", "sync"]
 
 [[example]]
 name = "task_bench"

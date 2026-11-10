@@ -256,7 +256,10 @@ impl fmt::Debug for Instant {
 mod variant {
     use super::Instant;
 
+    /// `std::time::Instant::now()`; with `test-util`, the clock of the current runtime (see
+    /// `time::clock`).
+    #[inline]
     pub(super) fn now() -> Instant {
-        Instant::from_std(std::time::Instant::now())
+        crate::time::clock::now()
     }
 }

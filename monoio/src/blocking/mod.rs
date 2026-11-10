@@ -141,6 +141,16 @@ where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
+    // A paused clock does not auto-advance while the closure runs (as tokio): its result may be
+    // what the runtime waits for. The guard ends with the closure (return, panic or drop).
+    #[cfg(feature = "test-util")]
+    let func = {
+        let guard = crate::time::clock::InhibitGuard::current();
+        move || {
+            let _guard = guard;
+            func()
+        }
+    };
     let fut = BlockingFuture(Some(func));
     let (task, join) = new_task(DEFAULT_THREAD_ID, fut, NoopScheduler);
     crate::runtime::CURRENT.with(|inner| {

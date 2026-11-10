@@ -799,7 +799,8 @@ where
         WorkerSource::Ready(b) => b,
         WorkerSource::Fn(f) => f(info),
     };
-    b = b.with_park_hooks(park_hooks);
+    // Time cannot be paused on a multi-threaded runtime (as tokio's multi-thread flavor).
+    b = b.with_park_hooks(park_hooks).disable_pausing();
     #[cfg(feature = "sync")]
     if let Some(pool) = pool {
         b = b.attach_thread_pool(Box::new(pool));
