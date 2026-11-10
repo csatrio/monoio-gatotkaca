@@ -51,7 +51,8 @@ net = ["libc", "socket2"]
 process = ["bytes", "libc"]
 rt = []
 rt-multi-thread = ["rt"]
-signal = ["libc", "monoio/signal"]
+# gk: signal-hook-registry like tokio; NOT `monoio/signal` (it pulls the `ctrlc` crate, a competing SIGINT handler)
+signal = ["libc", "dep:signal-hook-registry"]
 sync = []
 test-util = ["rt", "sync", "time"]
 time = []
@@ -77,6 +78,7 @@ bytes = { version = "1.2.1", optional = true }
 libc = { version = "0.2.168", optional = true }
 parking_lot = { version = "0.12.0", optional = true }
 socket2 = { version = "0.6", optional = true, features = ["all"] }
+signal-hook-registry = { version = "1.4", optional = true }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = [
@@ -194,3 +196,46 @@ rustls = { version = "0.23.46", default-features = false, features = ["std", "tl
 [[test]]
 name = "rt_smoke"
 required-features = ["rt-multi-thread", "macros"]
+
+# tokio 1.54.1's signal tests (one binary each: signal handlers are process-wide) and the shim's own.
+# scripts/check/test.sh fails if one of them runs fewer tests than it has (GK_SHIM_SIGNAL_MIN).
+
+[[test]]
+name = "signal_ctrl_c"
+required-features = ["signal", "rt", "rt-multi-thread", "macros", "time", "sync"]
+
+[[test]]
+name = "signal_usr1"
+required-features = ["signal", "rt", "rt-multi-thread", "macros", "time", "sync"]
+
+[[test]]
+name = "signal_twice"
+required-features = ["signal", "rt", "rt-multi-thread", "macros", "time", "sync"]
+
+[[test]]
+name = "signal_drop_recv"
+required-features = ["signal", "rt", "rt-multi-thread", "macros", "time", "sync"]
+
+[[test]]
+name = "signal_drop_rt"
+required-features = ["signal", "rt", "rt-multi-thread", "macros", "time", "sync"]
+
+[[test]]
+name = "signal_drop_signal"
+required-features = ["signal", "rt", "rt-multi-thread", "macros", "time", "sync"]
+
+[[test]]
+name = "signal_multi_rt"
+required-features = ["signal", "rt", "rt-multi-thread", "macros", "time", "sync"]
+
+[[test]]
+name = "signal_notify_both"
+required-features = ["signal", "rt", "rt-multi-thread", "macros", "time", "sync"]
+
+[[test]]
+name = "signal_realtime"
+required-features = ["signal", "rt", "rt-multi-thread", "macros", "time", "sync"]
+
+[[test]]
+name = "signal_shim"
+required-features = ["signal", "rt", "rt-multi-thread", "macros", "time", "sync"]
