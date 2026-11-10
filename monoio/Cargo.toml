@@ -76,6 +76,8 @@ async-cancel = []
 # enanle zero copy(enable SOCK_ZEROCOPY + MSG_ZEROCOPY flag)
 # WARNING: this feature may cause performance degradation
 zero-copy = []
+# Public `UdpSocket::send_msg_zc` (`SENDMSG_ZC` with GSO/pktinfo/ECN cmsgs, Linux 6.1+).
+udp-zc = []
 # splice op(requires kernel 5.7+)
 splice = []
 # mkdirat2 op(requires kernel 5.15+)

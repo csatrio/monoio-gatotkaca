@@ -1,5 +1,7 @@
 //! UDP impl.
 
+#[cfg(feature = "udp-zc")]
+use std::net::IpAddr;
 use std::os::unix::prelude::{AsRawFd, FromRawFd, IntoRawFd};
 use std::{
     io,
@@ -249,6 +251,85 @@ impl UdpSocket {
     #[inline]
     pub fn clear_readiness(&self, ready: crate::io::Ready) {
         self.fd.clear_readiness(ready)
+    }
+}
+
+/// Control messages of a [`UdpSocket::send_msg_zc`] (feature `udp-zc`).
+///
+/// They are copied into the op's pooled `msghdr` (a few dozen bytes; the payload is never
+/// copied). The default sends no control messages.
+#[cfg(feature = "udp-zc")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UdpCmsg {
+    /// `UDP_SEGMENT` (GSO, Linux 4.18+): the kernel splits the payload into datagrams of this
+    /// many bytes (the last may be shorter). At most 64 segments per send; the kernel rejects
+    /// more with `EINVAL`. `None` sends one datagram.
+    pub segment_size: Option<u16>,
+    /// The source address (`IP_PKTINFO` `ipi_spec_dst` for IPv4, `IPV6_PKTINFO` for IPv6),
+    /// for sockets bound to a wildcard address. `None` lets the kernel pick it.
+    pub src_ip: Option<IpAddr>,
+    /// The ECN codepoint (the low two bits are used) as `IP_TOS` when the destination is IPv4
+    /// or IPv4-mapped IPv6, else `IPV6_TCLASS`. 0 sends no cmsg, so the socket's own TOS or
+    /// traffic class applies.
+    pub ecn: u8,
+}
+
+#[cfg(feature = "udp-zc")]
+impl UdpSocket {
+    /// Zero-copy send (`IORING_OP_SENDMSG_ZC`, Linux 6.1+) of the buffers in `bufs` as one
+    /// datagram, or as a GSO batch of datagrams with [`UdpCmsg::segment_size`], to `dst`
+    /// (`None`: the connected peer), with `MSG_NOSIGNAL`.
+    ///
+    /// Resolves after the kernel released the buffers (the notification CQE,
+    /// `IORING_CQE_F_NOTIF`), with the bytes sent and the buffers. Dropping the future before
+    /// it resolved keeps the buffers until the kernel is done with them (and, with
+    /// `async-cancel`, asks it to cancel the send). The payload is never copied in user space;
+    /// over loopback (and on devices without scatter-gather) the kernel copies anyway.
+    ///
+    /// Errors come back with the buffers: `EINVAL` from a kernel without `SENDMSG_ZC` or for
+    /// a bad segment size, `EOPNOTSUPP` from a socket that cannot do zero-copy.
+    ///
+    /// When `dst` is `None`, `cmsg.ecn != 0` and `cmsg.src_ip` is `None`, choosing between
+    /// `IP_TOS` and `IPV6_TCLASS` costs one `getpeername` call.
+    pub async fn send_msg_zc<T: crate::buf::IoVecBuf>(
+        &self,
+        bufs: T,
+        dst: Option<SocketAddr>,
+        cmsg: UdpCmsg,
+    ) -> crate::BufResult<usize, T> {
+        let ecn = cmsg.ecn & 0b11;
+        let tos = if ecn == 0 {
+            None
+        } else {
+            let v4 = match (dst, cmsg.src_ip) {
+                (Some(d), _) => is_v4_path(d.ip()),
+                (None, Some(ip)) => is_v4_path(ip),
+                (None, None) => match self.peer_addr() {
+                    Ok(peer) => is_v4_path(peer.ip()),
+                    Err(e) => return (Err(e), bufs),
+                },
+            };
+            Some((v4, ecn))
+        };
+        let ctrl = crate::driver::op::send_zc::UdpCtrl {
+            segment_size: cmsg.segment_size,
+            src_ip: cmsg.src_ip,
+            tos,
+        };
+        match Op::send_msg_zc_udp(self.fd.clone(), bufs, dst, &ctrl) {
+            Ok(op) => op.result().await,
+            Err((e, bufs)) => (Err(e), bufs),
+        }
+    }
+}
+
+/// Whether datagrams to (or from) `ip` take the IPv4 path: an IPv4 or IPv4-mapped IPv6
+/// address (a dual-stack socket sends those as IPv4, which reads `IP_TOS`, not `IPV6_TCLASS`).
+#[cfg(feature = "udp-zc")]
+fn is_v4_path(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(_) => true,
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some(),
     }
 }
 

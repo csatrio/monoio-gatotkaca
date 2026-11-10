@@ -95,7 +95,8 @@ impl<T: IoBuf> OpAble for SendZcBuf<T> {
     }
 }
 
-/// `IORING_OP_SENDMSG_ZC` on a connected socket (no address), with `MSG_NOSIGNAL`.
+/// `IORING_OP_SENDMSG_ZC` with `MSG_NOSIGNAL`: on a connected socket (no address, no cmsgs;
+/// `send_msg_zc`), or a UDP send with an optional address and cmsgs (`send_msg_zc_udp`).
 pub(crate) struct SendMsgZc<T> {
     /// Holds a strong ref to the FD, preventing the file from being closed while the operation
     /// is in-flight. Counts as a send in flight on the socket (until the notification CQE).
@@ -127,6 +128,171 @@ impl<T: IoVecBuf> Op<SendMsgZc<T>> {
             complete.meta.result.map(|v| v.into_inner() as _),
             complete.data.buf_vec,
         )
+    }
+}
+
+/// The control messages of one UDP zero-copy send, already resolved to the socket family (see
+/// `UdpSocket::send_msg_zc`).
+#[cfg(feature = "udp-zc")]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct UdpCtrl {
+    /// `UDP_SEGMENT` (GSO): the kernel splits the payload into datagrams of this size.
+    pub(crate) segment_size: Option<u16>,
+    /// `IP_PKTINFO` (`ipi_spec_dst`) or `IPV6_PKTINFO` (`ipi6_addr`): the source address.
+    pub(crate) src_ip: Option<std::net::IpAddr>,
+    /// `IP_TOS` (`Some((true, tos))`) or `IPV6_TCLASS` (`Some((false, tclass))`).
+    pub(crate) tos: Option<(bool, u8)>,
+}
+
+/// `CMSG_ALIGN`: Linux aligns cmsg headers and data to `sizeof(long)`.
+#[cfg(feature = "udp-zc")]
+const fn cmsg_align(n: usize) -> usize {
+    let a = std::mem::size_of::<libc::c_long>();
+    (n + a - 1) & !(a - 1)
+}
+
+/// `CMSG_LEN(n)`: header plus `n` data bytes (the value of `cmsg_len`).
+#[cfg(feature = "udp-zc")]
+const fn cmsg_len(n: usize) -> usize {
+    cmsg_align(std::mem::size_of::<libc::cmsghdr>()) + n
+}
+
+/// `CMSG_SPACE(n)`: what one cmsg of `n` data bytes takes in the buffer.
+#[cfg(feature = "udp-zc")]
+const fn cmsg_space(n: usize) -> usize {
+    cmsg_align(std::mem::size_of::<libc::cmsghdr>()) + cmsg_align(n)
+}
+
+// The largest set `encode_udp_ctrl` writes must fit the pool node's control area.
+#[cfg(feature = "udp-zc")]
+const _: () = assert!(
+    cmsg_space(std::mem::size_of::<u16>())
+        + cmsg_space(std::mem::size_of::<libc::in6_pktinfo>())
+        + cmsg_space(std::mem::size_of::<libc::c_int>())
+        <= crate::driver::msghdr_pool::CTRL_LEN
+);
+
+/// Write the cmsgs of `ctrl` into the node's control area and point `msg_control` at them
+/// (null when there are none). The payload is not touched.
+#[cfg(feature = "udp-zc")]
+fn encode_udp_ctrl(msg: &mut PooledMsgHdr, ctrl: &UdpCtrl) {
+    use crate::driver::msghdr_pool::CTRL_LEN;
+
+    let base = msg.ctrl_ptr();
+    let mut off = 0usize;
+    let mut push = |level: libc::c_int, ty: libc::c_int, data: &[u8]| {
+        let space = cmsg_space(data.len());
+        // Never fails: the const assertion above covers the largest set.
+        assert!(
+            off + space <= CTRL_LEN,
+            "cmsgs longer than the control area"
+        );
+        let hdr = libc::cmsghdr {
+            cmsg_len: cmsg_len(data.len()) as _,
+            cmsg_level: level,
+            cmsg_type: ty,
+        };
+        // SAFETY: `base` points at the node's `CTRL_LEN`-byte control area, which `msg` owns
+        // and nothing else references; `off + space <= CTRL_LEN` (asserted) keeps the header
+        // and the data inside it. `off` is a multiple of `CMSG_ALIGN` and the area is made of
+        // `u64`s, so the header is aligned. The padding after the data is zeroed so no stale
+        // bytes of an earlier op reach the kernel.
+        unsafe {
+            let at = base.add(off);
+            std::ptr::write_bytes(at, 0, space);
+            at.cast::<libc::cmsghdr>().write(hdr);
+            std::ptr::copy_nonoverlapping(data.as_ptr(), at.add(cmsg_len(0)), data.len());
+        }
+        off += space;
+    };
+    if let Some(seg) = ctrl.segment_size {
+        push(libc::SOL_UDP, libc::UDP_SEGMENT, &seg.to_ne_bytes());
+    }
+    match ctrl.src_ip {
+        Some(std::net::IpAddr::V4(ip)) => {
+            let info = libc::in_pktinfo {
+                ipi_ifindex: 0,
+                ipi_spec_dst: libc::in_addr {
+                    s_addr: u32::from_ne_bytes(ip.octets()),
+                },
+                ipi_addr: libc::in_addr { s_addr: 0 },
+            };
+            // SAFETY: `in_pktinfo` is plain old data without padding (3 × 4 bytes); viewing
+            // it as bytes for the copy is sound.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    (&raw const info).cast::<u8>(),
+                    std::mem::size_of::<libc::in_pktinfo>(),
+                )
+            };
+            push(libc::IPPROTO_IP, libc::IP_PKTINFO, bytes);
+        }
+        Some(std::net::IpAddr::V6(ip)) => {
+            let info = libc::in6_pktinfo {
+                ipi6_addr: libc::in6_addr {
+                    s6_addr: ip.octets(),
+                },
+                ipi6_ifindex: 0,
+            };
+            // SAFETY: `in6_pktinfo` is plain old data without padding (16 + 4 bytes); viewing
+            // it as bytes for the copy is sound.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    (&raw const info).cast::<u8>(),
+                    std::mem::size_of::<libc::in6_pktinfo>(),
+                )
+            };
+            push(libc::IPPROTO_IPV6, libc::IPV6_PKTINFO, bytes);
+        }
+        None => {}
+    }
+    match ctrl.tos {
+        Some((true, tos)) => push(
+            libc::IPPROTO_IP,
+            libc::IP_TOS,
+            &libc::c_int::from(tos).to_ne_bytes(),
+        ),
+        Some((false, tclass)) => push(
+            libc::IPPROTO_IPV6,
+            libc::IPV6_TCLASS,
+            &libc::c_int::from(tclass).to_ne_bytes(),
+        ),
+        None => {}
+    }
+    msg.set_control_len(off);
+}
+
+#[cfg(feature = "udp-zc")]
+impl<T: IoVecBuf> Op<SendMsgZc<T>> {
+    /// `SENDMSG_ZC` of a UDP datagram (or, with `UDP_SEGMENT`, a GSO batch of datagrams) to
+    /// `dst` (`None`: the connected peer), with the control messages of `ctrl`.
+    ///
+    /// The address and the cmsgs are copied into the pooled node (a few dozen bytes, not
+    /// payload); the iovecs stay the caller's (`buf_vec`), so the payload is not copied. The
+    /// kernel reads the `msghdr`, the iovec array, the address, the cmsgs and the payload
+    /// until the notification CQE; the node and `buf_vec` are in the op data, which the
+    /// driver drops only after that CQE (`OpKind::ZeroCopy`, also when the future is dropped
+    /// in flight), or at once if the SQE was never pushed.
+    pub(crate) fn send_msg_zc_udp(
+        fd: SharedFd,
+        buf_vec: T,
+        dst: Option<std::net::SocketAddr>,
+        ctrl: &UdpCtrl,
+    ) -> SubmitResult<Self, T> {
+        let mut msg = PooledMsgHdr::take();
+        if let Some(dst) = dst {
+            let addr = socket2::SockAddr::from(dst);
+            // SAFETY: `as_ptr` of the live `SockAddr` is readable for its `len` bytes;
+            // `set_name` copies them before `addr` is dropped.
+            unsafe { msg.set_name(addr.as_ptr().cast::<u8>(), addr.len()) };
+        }
+        encode_udp_ctrl(&mut msg, ctrl);
+        Op::submit_or_return(SendMsgZc {
+            fd: TxFd::new(fd),
+            buf_vec,
+            msg,
+        })
+        .map_err(|(e, d)| (e, d.buf_vec))
     }
 }
 

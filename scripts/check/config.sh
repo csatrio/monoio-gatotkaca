@@ -7,7 +7,7 @@
 #   tls-rustls-aws-lc-rs  alternative crypto provider to tls-rustls-ring (pick one).
 # Not listed because they are implied or default: async-cancel, macros, utils (default), tls-rustls,
 # min-kernel-6-1 and 6-7 (implied by min-kernel-6-13).
-GK_FEATURES="${GK_FEATURES-metrics,sync,splice,mkdirat,unlinkat,renameat,symlinkat,signal,signal-termination,zero-copy,debug,min-kernel-6-13,tls-rustls-ring}"
+GK_FEATURES="${GK_FEATURES-metrics,sync,splice,mkdirat,unlinkat,renameat,symlinkat,signal,signal-termination,zero-copy,udp-zc,debug,min-kernel-6-13,tls-rustls-ring}"
 GK_FEATURE_ARGS=(); [ -n "$GK_FEATURES" ] && GK_FEATURE_ARGS=(--features "$GK_FEATURES")
 
 # Extra arguments for `cargo test` (after the workspace flags).
