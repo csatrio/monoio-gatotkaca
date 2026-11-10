@@ -8,7 +8,9 @@
 //! owning ring with [`run_on`]:
 //!
 //! - the ring is the current one, or another live ring of this thread (several runtimes on one
-//!   thread): the code runs at once, with that ring's driver;
+//!   thread, or the code runs outside of `block_on`): the code runs at once, with that ring's
+//!   driver; on a ring that is not the current one, what it queued is submitted right away
+//!   ([`flush_idle`]);
 //! - the ring lives on another thread: the code is posted to it ([`post`], needs `sync`) and
 //!   runs there in a task of its own, at the next round of that runtime;
 //! - the ring is gone: the code runs with `None` (its op and file tables went with it). If it
@@ -118,16 +120,38 @@ pub(crate) fn with_ring<R>(id: RingId, f: impl FnOnce(&Inner) -> R) -> Option<R>
     Some(f(&Inner(rc)))
 }
 
+/// Submit what ring `id` has queued, if that ring is alive on this thread but is not the
+/// current one: its runtime is not in `block_on`, so it would enter the kernel only at its next
+/// `block_on` (see `UringInner::flush_idle`). The current ring needs nothing: it submits at
+/// its next park, as for every op.
+pub(crate) fn flush_idle(id: RingId) {
+    if current_ring() != id {
+        with_ring(id, |inner| UringInner::flush_idle(&inner.0));
+    }
+}
+
 /// Run `f` on ring `id`: at once if the ring is alive on this thread, else on its own thread
 /// (posted, see the module docs), with `None` if the ring is gone. `f` must cope with running
 /// later and anywhere; with `None` it runs on any thread, and if the ring goes away after `f`
 /// was posted to it, `f` is dropped without running (so what it owns must clean up on drop).
+///
+/// What `f` pushes into a ring of this thread that is not the current one (e.g. a socket
+/// dropped outside of `block_on` cancels its readiness polls) is submitted right after `f`
+/// ([`flush_idle`]): nobody else would before that runtime's next `block_on`.
 pub(crate) fn run_on<F>(id: RingId, f: F)
 where
     F: FnOnce(Option<&Inner>) + MaybeSend + 'static,
 {
     let mut f = Some(f);
-    if with_ring(id, |inner| (f.take().unwrap())(Some(inner))).is_some() {
+    let idle = current_ring() != id;
+    if with_ring(id, |inner| {
+        (f.take().unwrap())(Some(inner));
+        if idle {
+            UringInner::flush_idle(&inner.0);
+        }
+    })
+    .is_some()
+    {
         return;
     }
     let f = f.take().unwrap();

@@ -50,7 +50,10 @@
 //! only (no `SharedFd` clone, which would be a reference cycle). Before the fd is closed or
 //! handed out (`try_unwrap`) the state is [`shutdown`](ScheduledIo::shutdown): dropping the
 //! ops pushes their `AsyncCancel` (on the current ring: ahead of the close), and the kernel
-//! holds its own file reference until each poll has ended. A poll armed on another thread's
+//! holds its own file reference until each poll has ended. On a ring of this thread that is
+//! not being driven (the file is dropped outside of `block_on`) the cancel is submitted at
+//! once (`ring::run_on`), else it would wait for that runtime's next `block_on` with the socket
+//! kept open. A poll armed on another thread's
 //! ring is cancelled when that runtime runs the release posted to it; until then the kernel
 //! keeps the socket open (no FIN to the peer), although its fd is already closed. A ring can
 //! only cancel its own ops, so this cannot be done from the closing thread.

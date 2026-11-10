@@ -1853,6 +1853,24 @@ impl UringInner {
         Ok(())
     }
 
+    /// Hand what is queued in the SQ to the kernel now, and let it run its task work, on a ring
+    /// that is not being driven (its runtime is not inside `block_on`, see
+    /// `ring::flush_idle`). An idle ring only enters the kernel at its runtime's next
+    /// `block_on`; until then an `AsyncCancel` or a `Close` pushed into it does nothing, and
+    /// the file reference of the op it targets keeps the socket open (no FIN to the peer).
+    ///
+    /// One enter without waiting (GETEVENTS with no CQE wanted: it runs the deferred task work
+    /// that completes a cancelled poll and drops its file reference). Nothing is reaped: the
+    /// CQEs wait in the CQ for the runtime's next tick. An error (e.g. `EBUSY` on a full CQ)
+    /// leaves the SQEs queued for that tick, as before.
+    pub(crate) fn flush_idle(this: &Rc<UnsafeCell<UringInner>>) {
+        // SAFETY: only called on a ring that is not the current one, from code that runs on
+        // its thread (`ring::with_ring`): nobody holds a borrow of its state, and the enter is a
+        // plain syscall (no tick, no waker, no drop of op data, so no re-entry).
+        let inner = unsafe { &mut *this.get() };
+        let _ = inner.enter_with(0, None, true);
+    }
+
     pub(crate) unsafe fn cancel_op(this: &Rc<UnsafeCell<UringInner>>, index: usize) {
         let inner = &mut *this.get();
         let _ = inner.push_cancel(index);

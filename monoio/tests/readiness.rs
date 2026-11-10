@@ -871,3 +871,67 @@ async fn udp_ready_basic() {
         .unwrap()
         .unwrap();
 }
+
+// ---- dropped outside of `block_on` (issues #118, #119) ----
+
+/// Drop a stream outside of `block_on` while its runtime is alive on this thread, with the read
+/// poll armed (`arm`) and the fd in the fixed table (`fixed`): the peer must see EOF. The
+/// cancel of the poll (and the close of the fixed slot) must reach the kernel although no
+/// runtime is driving the ring.
+fn drop_outside_block_on(arm: bool, fixed: bool) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut builder = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new().enable_timer();
+    if fixed {
+        builder = builder.with_fixed_files(8);
+    }
+    let mut rt = match builder.build() {
+        Ok(rt) => rt,
+        Err(e) if fixed && matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) => {
+            eprintln!("skipped: fixed file table unsupported: {e}");
+            return;
+        }
+        Err(e) => panic!("{e}"),
+    };
+    let stream = rt.block_on(async move {
+        let s = TcpStream::connect(addr).await.unwrap();
+        if fixed {
+            s.register_fixed().unwrap();
+            assert!(s.is_fixed());
+        }
+        if arm {
+            drain_read(&s);
+            let mut wait = Box::pin(poll_fn(|cx| s.poll_read_ready(cx)));
+            assert!(poll_once(&mut wait).is_pending());
+            // Let the ring submit the POLL_ADD.
+            sleep(Duration::from_millis(20)).await;
+        }
+        s
+    });
+    let (mut peer, _) = listener.accept().unwrap();
+    // Outside of `block_on`, with the runtime alive.
+    drop(stream);
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let res = std::io::Read::read(&mut peer, &mut [0u8; 16]);
+    drop(rt);
+    assert_eq!(
+        res.expect("peer must see EOF, not a timeout"),
+        0,
+        "arm={arm} fixed={fixed}"
+    );
+}
+
+#[test]
+fn drop_outside_block_on_unarmed() {
+    drop_outside_block_on(false, false);
+}
+
+#[test]
+fn drop_outside_block_on_armed() {
+    drop_outside_block_on(true, false);
+}
+
+#[test]
+fn drop_outside_block_on_armed_fixed() {
+    drop_outside_block_on(true, true);
+}

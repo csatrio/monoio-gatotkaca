@@ -634,9 +634,11 @@ impl Inner {
     /// Only called once no op uses the file any more (sole owner, or drop).
     fn start_close(&mut self) -> Option<Op<Close>> {
         // The readiness polls first: their cancels go out ahead of the close, so the kernel drops
-        // its file references and the close really releases the socket. On another thread's
-        // ring the cancel waits for that runtime's next round (see `driver/readiness.rs`,
-        // "Lifetime"); the fd is closed here anyway.
+        // its file references and the close really releases the socket. On a ring of this
+        // thread that is not being driven (dropped outside of `block_on`) the cancel is
+        // submitted at once (`ring::run_on`). On another thread's ring it waits for that
+        // runtime's next round (see `driver/readiness.rs`, "Lifetime"); the fd is closed here
+        // anyway.
         self.io.shutdown();
 
         // A fixed slot: `Close` on the slot, pushed to the ring the slot belongs to. The slot is
@@ -661,10 +663,15 @@ impl Inner {
 }
 
 /// Close a fixed slot on its ring: here if the ring is alive on this thread (the op is
-/// returned), else posted to the ring's thread (`None`). Nothing to do if the ring is gone.
+/// returned; on a ring that is not the current one it is submitted at once, see
+/// [`ring::flush_idle`]), else posted to the ring's thread (`None`). Nothing to do if the ring
+/// is gone.
 fn close_fixed(fixed: FixedSlot) -> Option<Op<Close>> {
     if let Some(table) = FileTable::of_ring(fixed.ring) {
-        return Close::fixed(table, fixed);
+        let ring = fixed.ring;
+        let op = Close::fixed(table, fixed);
+        ring::flush_idle(ring);
+        return op;
     }
     let FixedSlot { ring, slot } = fixed;
     ring::run_on(ring, move |_| {
