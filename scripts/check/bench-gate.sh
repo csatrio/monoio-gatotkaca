@@ -170,8 +170,12 @@ client_run() { # <conns> <sizes> <server cmd...>
   SRV_PID=$!
   wait_listen $PORT || { stop_server; return 0; }
   sleep 0.1
-  timeout 60 "$CLIENT" --client-cpus 3,4 --conns "$conns" --sizes "$sizes" --port $PORT \
-    --warmup 1 --duration 4 2>&1 | sed -n 's/^CLIENT .*frames_per_s=\([0-9]*\).*/\1/p' | head -n1
+  local o
+  # A client that fails (exit status) counts as a failed run even if it printed numbers.
+  if o="$(timeout 60 "$CLIENT" --client-cpus 3,4 --conns "$conns" --sizes "$sizes" --port $PORT \
+      --warmup 1 --duration 4 2>&1)"; then
+    sed -n 's/^CLIENT .*frames_per_s=\([0-9]*\).*/\1/p' <<<"$o" | head -n1
+  fi
   stop_server
 }
 
@@ -181,12 +185,14 @@ run_one() { # <side> <load>
   case "$2" in
     reqresp-c8|reqresp-c2000)
       local c=8 s=4k,16k,64k; [ "$2" = reqresp-c2000 ] && { c=2000; s=4k; }
-      o="$(timeout 120 "$ex/reqresp" --cpu 2 --client-cpus 3,4 --conns $c --sizes $s --warmup 2 --duration 6 2>&1 | grep '^RESULT ')"
+      # A failed run (exit status) prints nothing, whatever it wrote before failing.
+      o="$(timeout 120 "$ex/reqresp" --cpu 2 --client-cpus 3,4 --conns $c --sizes $s --warmup 2 --duration 6 2>&1)" || return 0
+      o="$(grep '^RESULT ' <<<"$o")"
       [ -n "$o" ] || return 0
       printf '%s %s\n' "$(sed -n 's/.* frames_per_s=\([0-9]*\).*/\1/p' <<<"$o")" \
         "$(sed -n 's/.* user_instr_per_frame=\([0-9.]*\).*/\1/p' <<<"$o")" ;;
     smallframes)
-      o="$(timeout 120 "$ex/smallframes" --cpu 2 --client-cpus 4,6 --conns 2000 --warmup 2 --duration 6 2>&1)"
+      o="$(timeout 120 "$ex/smallframes" --cpu 2 --client-cpus 4,6 --conns 2000 --warmup 2 --duration 6 2>&1)" || return 0
       printf '%s %s\n' "$(sed -n 's/^frames\/s \([0-9]*\).*/\1/p' <<<"$o")" \
         "$(sed -n 's/.*user instructions \([0-9.]*\).*/\1/p' <<<"$o")" ;;
     tpc-echo)
@@ -226,7 +232,7 @@ gk_info "measured in $(( $(date +%s) - started )) s"
 stats() { tr ' ' '\n' | grep -E '^[0-9.]+$' | sort -g | awk '{a[NR]=$1} END {
   if (NR == 0) { print "na na na"; exit }
   m = (NR % 2) ? a[(NR+1)/2] : (a[NR/2] + a[NR/2+1]) / 2; printf "%.0f %.0f %.0f\n", m, a[1], a[NR] }'; }
-rc=0
+rc=0; judged=0
 printf '\n%-16s %10s %10s %8s  %-8s %s\n' load old new delta verdict "spread old / new (min-max)"
 for l in $LOADS; do
   if [ -n "${SKIP[$l]:-}" ]; then
@@ -239,6 +245,11 @@ for l in $LOADS; do
   fi
   read -r om omin omax <<<"$(stats <<<"${V[$l old]}")"
   read -r nm nmin nmax <<<"$(stats <<<"${V[$l new]}")"
+  if ! [ "$om" -gt 0 ] 2>/dev/null || ! [ "$nm" -gt 0 ] 2>/dev/null; then
+    printf '%-16s %10s %10s %8s  %-8s %s\n' "$l" "$om" "$nm" - ERROR "no throughput measured"
+    rc=2; continue
+  fi
+  judged=$((judged + 1))
   d="$(awk -v o="$om" -v n="$nm" 'BEGIN { printf "%+.2f", (n - o) / o * 100 }')"
   verdict=ok
   if awk -v d="$d" -v m="$MAXREG" 'BEGIN { exit !(d < -m) }'; then verdict=FAIL; [ $rc = 2 ] || rc=1; fi
@@ -249,6 +260,7 @@ for l in $LOADS; do
     echo "INFO $l user_instr_per_frame old=$oi new=$ni"
   fi
 done
+if [ $rc = 0 ] && [ $judged = 0 ]; then rc=2; gk_fail "bench gate: nothing was measured (every load skipped)"; fi
 case $rc in
   0) gk_ok "bench gate: no load regressed more than $MAXREG % against $BASE" ;;
   1) gk_fail "bench gate: throughput regression > $MAXREG % against $BASE" ;;
