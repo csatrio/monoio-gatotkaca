@@ -14,6 +14,14 @@
 const fn send_sync<T: Send + Sync>() {}
 const fn send<T: Send>() {}
 
+// kTLS stream: the socket plus rustls' `KernelConnection` (whose state is `Send + Sync`).
+#[cfg(all(feature = "sync", feature = "ktls"))]
+const _: () = {
+    send_sync::<crate::net::ktls::KtlsStream>();
+    send_sync::<crate::net::ktls::KtlsError>();
+    send_sync::<crate::net::ktls::HandshakeInfo>();
+};
+
 #[cfg(feature = "sync")]
 const _: () = {
     use crate::{fs, net, task, time};
