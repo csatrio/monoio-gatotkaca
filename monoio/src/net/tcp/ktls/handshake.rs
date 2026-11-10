@@ -36,8 +36,11 @@ use super::{
 };
 use crate::net::TcpStream;
 
-/// Input buffer of the handshake: holds any TLS record (2^14 + 2048 + 5 bytes) with room to spare.
-const INCOMING_CAP: usize = 32 * 1024;
+/// Initial input buffer of the handshake: one full TLS record (2^14 + 2048 + 5 bytes).
+const INCOMING_CAP: usize = 18 * 1024 + 64;
+/// Largest input buffer: rustls keeps every record of an unfinished handshake message (up to
+/// 64 KiB, e.g. a long client certificate chain) in the buffer, plus one more record header.
+const INCOMING_MAX: usize = 64 * 1024 + 4 + 8 * RECORD_HEADER + 18 * 1024;
 /// Initial output buffer; grown when rustls asks for more.
 const OUTGOING_CAP: usize = 16 * 1024;
 /// TLS record header length.
@@ -195,6 +198,17 @@ impl TcpStream {
                 io::Error::new(
                     io::ErrorKind::Unsupported,
                     "kTLS needs a socket fd (direct-only stream)",
+                ),
+                self,
+            ));
+        }
+        if !self.fd.can_recv_now() || !self.fd.can_send_now() {
+            // A ring op still holds the socket (one dropped just before): direct syscalls would
+            // race it, and the handshake loop could spin waiting for it.
+            return Err(KtlsError::before_handshake(
+                io::Error::new(
+                    io::ErrorKind::ResourceBusy,
+                    "kTLS: a ring read or write is still in flight on the socket",
                 ),
                 self,
             ));
@@ -430,14 +444,16 @@ impl Handshake {
 
     /// One read into the input buffer, never past the end of the current record.
     async fn read_in(&mut self) -> io::Result<()> {
-        let room = INCOMING_CAP - self.incoming.len();
-        if room == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "TLS record larger than the handshake buffer",
-            ));
+        let want = self.framer.want();
+        if self.incoming.capacity() - self.incoming.len() < want {
+            if self.incoming.len() + want > INCOMING_MAX {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "TLS handshake message larger than the handshake buffer",
+                ));
+            }
+            self.incoming.reserve_exact(want);
         }
-        let want = self.framer.want().min(room);
         let len = self.incoming.len();
         loop {
             let spare = &mut self.incoming.spare_capacity_mut()[..want];

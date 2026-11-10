@@ -9,7 +9,8 @@
 //!
 //! Control records (`TLS_GET_RECORD_TYPE` cmsg) on the plain read path:
 //! - alert close_notify → end of stream (reads return 0 from then on);
-//! - other warning alerts (e.g. user_canceled) → ignored; fatal alerts → `ConnectionAborted`;
+//! - user_canceled, and in TLS 1.2 any warning alert → ignored; every other alert →
+//!   `ConnectionAborted` (sticky: later reads fail the same way);
 //! - handshake messages: TLS 1.3 KeyUpdate → error until KTLS-KEYS adds the rekey; TLS 1.2
 //!   renegotiation (HelloRequest/ClientHello) → we send a fatal `unexpected_message` alert and
 //!   fail; anything else → `InvalidData`;
@@ -35,6 +36,7 @@ const ALERT_WARNING: u8 = 1;
 const ALERT_FATAL: u8 = 2;
 const ALERT_CLOSE_NOTIFY: u8 = 0;
 const ALERT_UNEXPECTED_MESSAGE: u8 = 10;
+const ALERT_USER_CANCELED: u8 = 90;
 /// Handshake message types seen after the handshake.
 const HS_HELLO_REQUEST: u8 = 0;
 const HS_CLIENT_HELLO: u8 = 1;
@@ -63,6 +65,9 @@ pub struct KtlsStream {
     info: HandshakeInfo,
     /// close_notify received: reads return 0.
     read_closed: bool,
+    /// A control record failed the read side (fatal alert, refused message): later reads fail
+    /// the same way instead of reading on.
+    read_error: Option<(io::ErrorKind, String)>,
     /// close_notify sent: writes fail with `BrokenPipe`.
     write_closed: bool,
     /// `SHUT_WR` done.
@@ -107,6 +112,7 @@ impl KtlsStream {
             kconn,
             info,
             read_closed: peer_closed,
+            read_error: None,
             write_closed: false,
             shutdown_done: false,
         }
@@ -183,6 +189,13 @@ impl KtlsStream {
         cx: &mut Context<'_>,
         buf: &mut [MaybeUninit<u8>],
     ) -> Poll<io::Result<(usize, RecordType)>> {
+        if buf.is_empty() {
+            // (0, _) would read as end of stream.
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "kTLS: poll_recv_record needs a non-empty buffer",
+            )));
+        }
         if self.prefix_len() > 0 {
             return Poll::Ready(Ok((self.take_prefix(buf), RecordType::APPLICATION_DATA)));
         }
@@ -215,6 +228,9 @@ impl KtlsStream {
             return Poll::Ready(Ok(self.take_prefix(buf)));
         }
         loop {
+            if let Some((kind, msg)) = &self.read_error {
+                return Poll::Ready(Err(io::Error::new(*kind, msg.clone())));
+            }
             if self.read_closed {
                 return Poll::Ready(Ok(0));
             }
@@ -239,7 +255,10 @@ impl KtlsStream {
                     self.read_closed = true;
                     return Poll::Ready(Ok(0));
                 }
-                Err(e) => return Poll::Ready(Err(e)),
+                Err(e) => {
+                    self.read_error = Some((e.kind(), e.to_string()));
+                    return Poll::Ready(Err(e));
+                }
             }
         }
     }
@@ -273,14 +292,18 @@ impl KtlsStream {
                 self.control_type = None;
                 return Ok(Control::Eof);
             }
-            if level != ALERT_WARNING {
+            // TLS 1.3 (RFC 8446 §6): every alert but close_notify and user_canceled is fatal,
+            // whatever its level. TLS 1.2: warning alerts (no_renegotiation, ...) are not.
+            let ignorable = match self.info.version {
+                KtlsVersion::Tls13 => desc == ALERT_USER_CANCELED,
+                KtlsVersion::Tls12 => level == ALERT_WARNING,
+            };
+            if !ignorable {
                 return Err(io::Error::new(
                     io::ErrorKind::ConnectionAborted,
-                    format!("kTLS: peer sent fatal alert {desc} (level {level})"),
+                    format!("kTLS: peer sent alert {desc} (level {level})"),
                 ));
             }
-            // A warning alert other than close_notify (user_canceled, no_renegotiation):
-            // nothing to do.
         }
         if self.control.is_empty() {
             self.control_type = None;
@@ -417,7 +440,6 @@ impl KtlsStream {
             }
         }
         if !self.shutdown_done {
-            self.shutdown_done = true;
             // SAFETY: `shutdown(2)` on the socket fd this stream owns; no memory is passed.
             let rc = unsafe { libc::shutdown(self.io.as_raw_fd(), libc::SHUT_WR) };
             if rc != 0 {
@@ -426,6 +448,7 @@ impl KtlsStream {
                     return Poll::Ready(Err(e));
                 }
             }
+            self.shutdown_done = true;
         }
         Poll::Ready(Ok(()))
     }

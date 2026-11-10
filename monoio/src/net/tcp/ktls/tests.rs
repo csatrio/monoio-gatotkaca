@@ -258,6 +258,40 @@ fn fatal_alert_aborts() {
     }
 }
 
+/// TLS 1.3 treats every alert but close_notify and user_canceled as fatal, whatever its level
+/// (RFC 8446 §6); TLS 1.2 skips warning alerts. A failed read stays failed.
+#[test]
+fn warning_alert_fatal_in_tls13_only_and_sticky() {
+    with_pair(
+        TLS13,
+        |c| {
+            c.send(RecordType::ALERT, &[1, 40]);
+            c.send_data(b"late");
+            c.wait_closed();
+        },
+        |mut s| async move {
+            let e = read_err(&mut s).await;
+            assert_eq!(e.kind(), io::ErrorKind::ConnectionAborted, "{e}");
+            // The data behind the alert is not served: the error sticks.
+            let e = read_err(&mut s).await;
+            assert_eq!(e.kind(), io::ErrorKind::ConnectionAborted, "{e}");
+        },
+    );
+    with_pair(
+        TLS12,
+        |c| {
+            c.send(RecordType::ALERT, &[1, 100]);
+            c.send_data(b"abc");
+            c.wait_closed();
+        },
+        |mut s| async move {
+            let mut buf = [0u8; 64];
+            let n = s.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"abc");
+        },
+    );
+}
+
 #[test]
 fn tls12_renegotiation_refused_with_alert() {
     for msg in [[1u8, 0, 0, 0], [0, 0, 0, 0]] {
