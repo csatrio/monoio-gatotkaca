@@ -30,14 +30,15 @@
 //!
 //! # Where the code comes from
 //!
-//! * **Vendored from tokio 1.54.1 (MIT)**: `io` (traits and utilities), `sync`, the declarative macros
-//!   (`select!`, `join!`, `try_join!`, `pin!`) and their internal support code (`loom` std mode, `util`,
-//!   `future`). The original copyright headers are kept; local edits are marked `// gk:`. The list of
-//!   files, upstream paths and local edits is `vendor-tokio.toml`. See `LICENSE-MIT-TOKIO`.
-//! * **Backed by the engine** (`adaptif-gatotkaca-monoio`): `net`, `time`, `task`, `runtime`, `fs`,
-//!   `signal`. Each is filled in by its own task (SH-NET, SH-RT, SH-FS); until then the module exists
-//!   (so Cargo features resolve and dependents see the right paths) but holds only what the vendored
-//!   code needs internally.
+//! * **Vendored from tokio 1.54.1 (MIT)**: `io` (traits and utilities), `sync`, `net` (over the
+//!   engine's readiness, see the `net` module docs), the declarative macros (`select!`, `join!`,
+//!   `try_join!`, `pin!`) and their internal support code (`loom` std mode, `util`, `future`). The
+//!   original copyright headers are kept; local edits are marked `// gk:`. The list of files,
+//!   upstream paths and local edits is `vendor-tokio.toml`. See `LICENSE-MIT-TOKIO`.
+//! * **Backed by the engine** (`adaptif-gatotkaca-monoio`): the `net` readiness (`io::PollEvented`),
+//!   `time`, `task`, `runtime`, `fs`, `signal`. Each is filled in by its own task (SH-RT, SH-FS); until
+//!   then the module exists (so Cargo features resolve and dependents see the right paths) but holds
+//!   only what the vendored code needs internally.
 //! * **Shim-only extensions** live in [`gk`] (feature `gk`).
 //!
 //! # Feature flags
