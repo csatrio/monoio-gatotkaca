@@ -11,6 +11,8 @@ gk_kernel_requirements || exit 1
 # Minimum number of tests tests/vendored_smoke.rs must run: a cfg or feature slip must not turn the
 # file into a silent "0 passed".
 GK_SHIM_SMOKE_MIN="${GK_SHIM_SMOKE_MIN:-8}"
+# The same for the shim's net tests: "<file>:<tests it has>" (update when a file gains tests).
+GK_SHIM_NET_MIN="${GK_SHIM_NET_MIN:-tcp_stream:8 tcp_split:1 tcp_into_split:3 udp:29 uds_stream:10 net_send_sync:1 net_shim:3}"
 
 run_tests() {
   local rc=0 log
@@ -19,16 +21,19 @@ run_tests() {
   log="$(mktemp)"
   cargo test -p tokio -p tokio-macros --no-fail-fast --features "$GK_SHIM_TEST_FEATURES" 2>&1 | tee "$log"
   [ "${PIPESTATUS[0]}" = 0 ] || rc=1
-  # The libtest summary that follows "Running tests/vendored_smoke.rs".
-  local n
-  n="$(awk '/Running tests\/vendored_smoke\.rs/ {s=1} s && /^test result:/ {
-           for (i=1;i<=NF;i++) if ($i ~ /^passed;?$/) { print $(i-1); exit } }' "$log")"
+  # The libtest summary that follows "Running tests/<file>.rs".
+  local n entry file min
+  for entry in "vendored_smoke:$GK_SHIM_SMOKE_MIN" $GK_SHIM_NET_MIN; do
+    file="${entry%%:*}" min="${entry##*:}"
+    n="$(awk -v f="Running tests/$file.rs" 'index($0, f) {s=1} s && /^test result:/ {
+             for (i=1;i<=NF;i++) if ($i ~ /^passed;?$/) { print $(i-1); exit } }' "$log")"
+    if [ -z "$n" ] || [ "$n" -lt "$min" ]; then
+      gk_fail "tokio shim: tests/$file.rs ran ${n:-no} tests (expected >= $min)"; rc=1
+    else
+      gk_ok "tokio shim: tests/$file.rs ran $n tests"
+    fi
+  done
   rm -f "$log"
-  if [ -z "$n" ] || [ "$n" -lt "$GK_SHIM_SMOKE_MIN" ]; then
-    gk_fail "tokio shim: tests/vendored_smoke.rs ran ${n:-no} tests (expected >= $GK_SHIM_SMOKE_MIN)"; rc=1
-  else
-    gk_ok "tokio shim: tests/vendored_smoke.rs ran $n tests"
-  fi
   return $rc
 }
 
