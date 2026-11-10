@@ -56,6 +56,28 @@ impl UdpSocket {
         Ok(Self::from_shared_fd(SharedFd::new(fd)?))
     }
 
+    /// Like [`bind`](Self::bind) with `SO_REUSEPORT` set first, so several sockets (one per
+    /// core) can share the address; the kernel spreads datagrams over them by a hash of the
+    /// 4-tuple, or by CPU after [`attach_reuseport_cbpf_cpu`](crate::net::attach_reuseport_cbpf_cpu).
+    /// All members must set the option. With port 0 each call gets its own port.
+    pub fn bind_reuseport<A: ToSocketAddrs>(addr: A) -> io::Result<Self> {
+        let addr = addr
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| io::Error::other("empty address"))?;
+        let domain = if addr.is_ipv6() {
+            socket2::Domain::IPV6
+        } else {
+            socket2::Domain::IPV4
+        };
+        let socket =
+            socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+        socket.set_reuse_port(true)?;
+        socket.bind(&socket2::SockAddr::from(addr))?;
+        let fd = socket.into_raw_fd();
+        Ok(Self::from_shared_fd(SharedFd::new(fd)?))
+    }
+
     /// Receives a single datagram message on the socket. On success, returns the number
     /// of bytes read and the origin.
     pub async fn recv_from<T: IoBufMut>(&self, buf: T) -> crate::BufResult<(usize, SocketAddr), T> {
