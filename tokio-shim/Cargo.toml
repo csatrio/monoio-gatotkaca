@@ -40,7 +40,7 @@ full = [
   "time",
 ]
 
-fs = []
+fs = ["monoio/mkdirat", "monoio/unlinkat", "monoio/renameat", "monoio/symlinkat"]
 io-util = ["bytes"]
 # stdin, stdout, stderr
 io-std = []
@@ -63,7 +63,7 @@ taskdump = []
 
 # Shim-only extensions (cfg'd away in salvo for real-tokio builds): kTLS, owned fs mode, bind_per_core
 # re-exports under `tokio::gk`.
-gk = []
+gk = ["fs", "bytes", "monoio/bytes"]
 # Public UDP `send_msg_zc` (Z2).
 gk-udp-zc = ["gk"]
 
@@ -128,6 +128,55 @@ required-features = ["net", "macros", "io-util", "time"]
 [[test]]
 name = "net_shim"
 required-features = ["net", "macros", "io-util", "time"]
+
+# tokio 1.54.1's fs tests and the shim's own.
+[[test]]
+name = "fs_file"
+required-features = ["fs", "macros", "io-util", "time"]
+
+[[test]]
+name = "fs_dir"
+required-features = ["fs", "macros", "io-util", "time"]
+
+[[test]]
+name = "fs_link"
+required-features = ["fs", "macros", "io-util", "time"]
+
+[[test]]
+name = "fs_open_options"
+required-features = ["fs", "macros", "io-util", "time"]
+
+[[test]]
+name = "fs_copy"
+required-features = ["fs", "macros", "io-util", "time"]
+
+[[test]]
+name = "fs_canonicalize_dir"
+required-features = ["fs", "macros", "io-util", "time"]
+
+[[test]]
+name = "fs_try_exists"
+required-features = ["fs", "macros", "io-util", "time"]
+
+[[test]]
+name = "fs_remove_dir_all"
+required-features = ["fs", "macros", "io-util", "time"]
+
+[[test]]
+name = "fs_remove_file"
+required-features = ["fs", "macros", "io-util", "time"]
+
+[[test]]
+name = "fs_rename"
+required-features = ["fs", "macros", "io-util", "time"]
+
+[[test]]
+name = "fs_write"
+required-features = ["fs", "macros", "io-util", "time"]
+
+[[test]]
+name = "fs_shim"
+required-features = ["fs", "gk", "macros", "io-util", "time"]
 
 [dev-dependencies]
 # `futures` is used by the vendored unit tests (`src/tokio_test`). The real `tokio-test` is not used:

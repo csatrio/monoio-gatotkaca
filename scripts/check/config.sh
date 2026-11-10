@@ -22,4 +22,4 @@ GK_FORBIDDEN_RUNTIMES=(async-std smol glommio tokio-uring actix-rt)
 GK_TREE_KNOWN_FILE="${GK_TREE_KNOWN_FILE:-$GK_SCRIPTS_DIR/check/tree-guard.known}"
 
 # Features for the `tokio` shim's own test run (scripts/check/test.sh runs it after the workspace tests).
-GK_SHIM_TEST_FEATURES="${GK_SHIM_TEST_FEATURES:-full,test-util}"
+GK_SHIM_TEST_FEATURES="${GK_SHIM_TEST_FEATURES:-full,test-util,gk}"

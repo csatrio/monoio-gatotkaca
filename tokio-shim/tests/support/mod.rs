@@ -89,6 +89,15 @@ macro_rules! assert_ok {
     };
 }
 
+macro_rules! assert_err {
+    ($e:expr) => {
+        match $e {
+            Ok(v) => panic!("assertion failed: Ok({:?})", v),
+            Err(e) => e,
+        }
+    };
+}
+
 macro_rules! assert_pending {
     ($e:expr) => {
         match $e {
@@ -137,4 +146,54 @@ pub fn tempdir() -> std::io::Result<TempDir> {
 /// [`run`] for the tests that return `io::Result<()>` (fixes the async block's output type for `?`).
 pub fn run_io<F: Future<Output = std::io::Result<()>>>(f: F) -> std::io::Result<()> {
     run(f)
+}
+
+/// A file in its own temporary directory (stands in for `tempfile::NamedTempFile`): writable through
+/// `std::io::Write`, and `into_file` gives the open `std::fs::File`.
+pub struct TempFile {
+    _dir: TempDir,
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+impl TempFile {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn into_file(self) -> std::fs::File {
+        self.file
+    }
+}
+
+impl AsRef<Path> for TempFile {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl std::io::Write for TempFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.file.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+pub fn tempfile() -> TempFile {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("tempfile");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    TempFile {
+        _dir: dir,
+        path,
+        file,
+    }
 }
