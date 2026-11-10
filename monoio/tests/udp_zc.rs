@@ -271,6 +271,7 @@ fn udp_cmsg_is_send_sync_copy_default() {
 
 /// After the future resolves, the notification CQE has been seen (`zc_notifs == zc_sends`),
 /// the buffers come back undropped and the node is back in the pool.
+/// The ordering check needs the `metrics` feature (`scripts/check.sh` enables it).
 #[test]
 fn resolves_after_the_notification() {
     on_fresh_thread(|| async {
@@ -314,6 +315,11 @@ fn resolves_after_the_notification() {
 /// buffers and the node until the kernel is done, then drops the buffers exactly once and
 /// returns the node. A future dropped before its first poll never started an op: an `async fn`
 /// has not run yet, so the buffers go at once.
+///
+/// Over loopback the kernel posts the notification together with the result, so this cannot
+/// drop a future between the result CQE (`F_MORE`) and the notification; that window is
+/// covered by the driver's lifecycle unit tests
+/// (`multi_cqe_drop_before_notification_from_completed_more`, `driver/uring/lifecycle.rs`).
 #[test]
 fn dropped_in_flight_keeps_buffers_until_the_notification() {
     on_fresh_thread(|| async {
@@ -667,9 +673,14 @@ async fn ecn_v4_mapped() {
         )
         .await;
     if let Err(e) = &r {
-        // An IPv6-only host (`bindv6only`) cannot reach a mapped address.
-        eprintln!("skipping the v4-mapped case: {e}");
-        return;
+        // An IPv6-only host (`bindv6only`) cannot reach a mapped address. Any other error
+        // is a failure.
+        let skip = [libc::ENETUNREACH, libc::EAFNOSUPPORT, libc::EADDRNOTAVAIL];
+        if e.raw_os_error().is_some_and(|c| skip.contains(&c)) {
+            eprintln!("skipping the v4-mapped case: {e}");
+            return;
+        }
+        panic!("v4-mapped send failed: {e}");
     }
     assert_eq!(r.unwrap(), 6);
     let (data, tos) = recv_tos(&rx);
