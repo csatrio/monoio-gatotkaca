@@ -3,8 +3,10 @@
 Run on Linux >= 6.13 with the `tls` kernel module (`sudo modprobe tls`) and io_uring enabled.
 
 ```
-scripts/check.sh                 # kernel fmt clippy test tree shim  (what must pass before a merge to main)
+scripts/check.sh                 # kernel fmt clippy test loom-miri tree shim  (what must pass before a merge to main)
 scripts/check.sh --zc            # + the zero-copy proof (required for socket/TLS/file/body/codec/QUIC changes)
+scripts/check.sh --bench         # + the bench/xversion throughput gate against the previous release (20-40 min)
+scripts/check.sh --tag           # before a release tag: --zc --bench
 scripts/check.sh --only tree     # one step; --skip a,b; --fail-fast; extra cargo test args after `--`
 scripts/selftest.sh              # tests the tooling itself (tree guard + zero-copy assertions)
 ```
@@ -15,6 +17,7 @@ scripts/selftest.sh              # tests the tooling itself (tree guard + zero-c
 | fmt | `check/fmt.sh` | `cargo fmt --all -- --check` |
 | clippy | `check/clippy.sh` | `cargo clippy --workspace --all-targets <features> -- -D warnings` |
 | test | `check/test.sh` | `cargo test --workspace --no-fail-fast <features>` under `/tmp/test.lock` |
+| loom-miri | `check/loom-miri.sh` | the engine's loom models (every `*::loom_tests` group with its `LOOM_MAX_PREEMPTIONS` and a minimum test count, `--cfg loom`, release, `target/loom`) and miri over the lib modules without io_uring FFI (nightly + `miri` component, `target/miri`); under `/tmp/test.lock`, about 3 min |
 | tree | `check/tree-guard.sh` | `tower-service`, native-tls/openssl/boring, a second async runtime, a non-shim or second `tokio` must be absent from the whole tree (normal+build+dev, all targets, the repo feature set) |
 | shim | `check/shim-build.sh` | the `tokio` shim (tokio-shim/, tokio-shim-macros/): every feature builds alone, fmt, clippy, doc, cargo deny (licenses, bans), vendored files match `vendor-tokio.toml`, one tokio = the shim and it pulls no mio/tokio-util/openssl |
 | zc | `zc-check.sh` | zero-copy proof, see below |

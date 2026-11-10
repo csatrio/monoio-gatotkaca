@@ -20,8 +20,9 @@ Monoio (published as `adaptif-gatotkaca-monoio`, library name `monoio`): a strip
 - Check: `cargo check --workspace`
 - Test: `cargo test -p adaptif-gatotkaca-monoio` (add `--features splice,mkdirat,...` for the optional ops; they need a new enough kernel)
 - Format and lint: `cargo fmt`, `cargo clippy --workspace` (style is in `rustfmt.toml`; some options are nightly-only)
-- Local checks before a merge to `main` (no CI): `scripts/check.sh` (kernel, fmt, clippy `-D warnings`, tests under `/tmp/test.lock`, tree guard); `scripts/check.sh --zc` adds the zero-copy proof for IO-path changes. Details: `scripts/README.md`.
+- Local checks before a merge to `main` (no CI): `scripts/check.sh` (kernel, fmt, clippy `-D warnings`, tests under `/tmp/test.lock`, loom models + miri, tree guard); `scripts/check.sh --zc` adds the zero-copy proof for IO-path changes; `--bench` the `bench/xversion` throughput gate (≤ 3 % against the previous release tag); `--tag` (before a release tag) both. Details: `scripts/README.md`.
 - Zero-copy proof of the shim's `tokio::net::TcpStream`: `scripts/zc/shim-h1.sh` builds `tokio-shim-tests`' `hyper_h1_zc` example (hyper HTTP/1 over the shim on a monoio runtime, `TokioIo` adapter in `tokio-shim-tests/src/lib.rs`) and runs the `h1-writev` case with it: the 64 KiB `GET /big` response must leave as one `writev` with head + body iovecs, no flattened write.
+- Concurrency validation (`scripts/check/loom-miri.sh`, about 3 min): every `*::loom_tests` module under `--cfg loom` (task state word: abort and JoinHandle; blocking pool; `SpinLock`; timer entry vs wheel; readiness word and waiters; `SharedFd` close/last drop and in-flight guards), and miri over the lib modules without io_uring FFI (list in the script). A new lock-free or `unsafe` cross-thread protocol gets a `loom_tests` model (shown to fail when the protocol is broken) and its group in the script. Cross-thread move/drop matrix of every handle type: `tests/cross_thread.rs` (header lists where each cell is tested).
 - Stable Rust 1.85+ (the `adaptif-gatotkaca-utils` dependency uses edition 2024). Only the `unstable` feature needs nightly.
 
 ## Core concepts
