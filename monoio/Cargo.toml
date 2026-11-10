@@ -64,7 +64,7 @@ threadpool = "1.8.1"
 
 # model tests of the blocking pool (`src/blocking/loom_tests.rs`), with `--cfg loom`
 [target.'cfg(loom)'.dev-dependencies]
-loom = "0.7.2"
+loom = { version = "0.7.2", features = ["futures"] }
 
 
 [features]
