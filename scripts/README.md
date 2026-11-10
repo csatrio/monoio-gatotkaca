@@ -18,6 +18,7 @@ scripts/selftest.sh              # tests the tooling itself (tree guard + zero-c
 | tree | `check/tree-guard.sh` | `tower-service`, native-tls/openssl/boring, a second async runtime, a non-shim or second `tokio` must be absent from the whole tree (normal+build+dev, all targets, the repo feature set) |
 | shim | `check/shim-build.sh` | the `tokio` shim (tokio-shim/, tokio-shim-macros/): every feature builds alone, fmt, clippy, doc, cargo deny (licenses, bans), vendored files match `vendor-tokio.toml`, one tokio = the shim and it pulls no mio/tokio-util/openssl |
 | zc | `zc-check.sh` | zero-copy proof, see below |
+| bench | `check/bench-gate.sh` | throughput regression gate: this tree against `GK_BENCH_BASE` (default tag `0.10.0`) on `reqresp`, `smallframes`, `thread_per_core` and the `bench/xversion` server/client, both built in `target/xversion`; `GK_BENCH_ROUNDS` (default 5, < 3 refuses) interleaved rounds under `/tmp/test.lock`, server CPU 2; fails (exit 1) when a median drops more than `GK_BENCH_MAX_REGRESSION` % (default 3); prints a table and `BENCH <load> old= new= delta=` lines; loads and CLI notes in the script header (20–40 min) |
 
 Repo-specific settings (feature set, forbidden crates): `check/config.sh`. Violations tolerated until the task that
 removes them lands are listed in `check/tree-guard.known` (a stale entry is warned about; `GK_TREE_STRICT=1`
