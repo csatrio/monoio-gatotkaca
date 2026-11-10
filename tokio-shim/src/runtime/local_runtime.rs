@@ -14,6 +14,7 @@ use std::marker::PhantomData;
 use std::time::Duration;
 
 use super::{Builder, EnterGuard, Handle, Runtime};
+use crate::task::CurrentGuard;
 use crate::task::{JoinHandle, LocalSet};
 
 /// Options for [`Builder::build_local`] (none yet, as in tokio 1.54.1).
@@ -28,6 +29,20 @@ pub struct LocalRuntime {
     // Dropped first: cancels the local tasks before the runtime goes away.
     local: LocalSet,
     rt: Runtime,
+}
+
+/// Guard returned by [`LocalRuntime::enter`]; `!Send`.
+#[must_use = "dropping the guard leaves the runtime at once"]
+pub struct LocalEnterGuard<'a> {
+    // Declared first: dropped first (reverse of the order they were entered).
+    _set: CurrentGuard,
+    _rt: EnterGuard<'a>,
+}
+
+impl fmt::Debug for LocalEnterGuard<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalEnterGuard").finish()
+    }
 }
 
 impl fmt::Debug for LocalRuntime {
@@ -85,9 +100,15 @@ impl LocalRuntime {
         self.local.block_on(&self.rt, future)
     }
 
-    /// Makes this runtime current on this thread until the guard is dropped.
-    pub fn enter(&self) -> EnterGuard<'_> {
-        self.rt.enter()
+    /// Makes this runtime current on this thread until the guard is dropped; meanwhile
+    /// [`spawn_local`](crate::task::spawn_local) spawns into this runtime's set.
+    ///
+    /// gk: returns [`LocalEnterGuard`] (the engine's `EnterGuard` plus the set), not
+    /// `runtime::EnterGuard`; hold it like tokio's.
+    pub fn enter(&self) -> LocalEnterGuard<'_> {
+        let rt = self.rt.enter();
+        let set = self.local.make_current();
+        LocalEnterGuard { _set: set, _rt: rt }
     }
 
     /// Shuts the runtime down, waiting at most `duration` for its tasks to stop.

@@ -29,7 +29,9 @@ cfg_rt! {
     /// Spawns a `!Send` future on the current thread (tokio's `task::spawn_local`).
     ///
     /// gk: the engine's local spawn, which works on any thread that drives a runtime (a `block_on`
-    /// thread, a worker), not only inside a [`LocalSet`]; the task never leaves the thread.
+    /// thread, a worker), not only inside a [`LocalSet`]; the task never leaves the thread. Inside a
+    /// [`LocalSet`] (its task, `run_until`, `block_on`, poll) or an entered `LocalRuntime`, the task
+    /// joins that set: awaiting the set waits for it and dropping the set cancels it.
     ///
     /// # Panics
     /// Outside a runtime.
@@ -39,6 +41,10 @@ cfg_rt! {
         F: std::future::Future + 'static,
         F::Output: 'static,
     {
+        let future = match local_set::spawn_in_current(future) {
+            Ok(handle) => return handle,
+            Err(future) => future,
+        };
         if !monoio::multi_thread::compat::is_driving_runtime() {
             panic!("`spawn_local` called from outside of a `task::LocalSet` or `runtime::LocalRuntime`");
         }
@@ -50,6 +56,7 @@ cfg_rt! {
 
     mod local_set;
     pub use local_set::LocalSet;
+    pub(crate) use local_set::CurrentGuard;
 
     mod task_local;
     pub use task_local::LocalKey;

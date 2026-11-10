@@ -319,3 +319,119 @@ fn unconstrained_returns_unconstrained() {
     assert_eq!(rt.block_on(again), 4);
     rt.block_on(tokio::task::consume_budget());
 }
+
+// Nested `task::spawn_local` inside a `LocalSet` task joins the set.
+mod nested_spawn_local {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::Duration;
+    use tokio::task::{self, LocalSet};
+    use tokio::time::sleep;
+
+    struct SetOnDrop(Rc<Cell<bool>>);
+    impl Drop for SetOnDrop {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn awaiting_the_set_waits_for_nested_tasks() {
+        let done = Rc::new(Cell::new(false));
+        let local = LocalSet::new();
+        local.spawn_local({
+            let done = done.clone();
+            async move {
+                task::spawn_local(async move {
+                    sleep(Duration::from_millis(50)).await;
+                    done.set(true);
+                });
+            }
+        });
+        local.await;
+        assert!(done.get());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn dropping_the_set_cancels_nested_tasks() {
+        let dropped = Rc::new(Cell::new(false));
+        let local = LocalSet::new();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        local.spawn_local({
+            let dropped = dropped.clone();
+            async move {
+                task::spawn_local(async move {
+                    let _flag = SetOnDrop(dropped);
+                    std::future::pending::<()>().await;
+                });
+                tx.send(()).unwrap();
+            }
+        });
+        // Tasks of a started set also run when the set is not polled.
+        local.run_until(async { rx.await.unwrap() }).await;
+        task::yield_now().await;
+        assert!(!dropped.get());
+        drop(local);
+        for _ in 0..4 {
+            task::yield_now().await;
+        }
+        assert!(dropped.get());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn nested_spawn_from_a_task_while_the_set_is_not_polled() {
+        let local = LocalSet::new();
+        let done = Rc::new(Cell::new(0));
+        local.run_until(async {}).await;
+        local.spawn_local({
+            let done = done.clone();
+            async move {
+                let d = done.clone();
+                task::spawn_local(async move { d.set(d.get() + 1) });
+                task::yield_now().await;
+                done.set(done.get() + 10);
+            }
+        });
+        local.await;
+        assert_eq!(done.get(), 11);
+    }
+
+    #[test]
+    fn previous_set_is_restored() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let outer = LocalSet::new();
+        let inner = LocalSet::new();
+        let hits = Rc::new(Cell::new(0));
+        rt.block_on(outer.run_until(async {
+            inner
+                .run_until(async {
+                    let h = hits.clone();
+                    task::spawn_local(async move { h.set(h.get() + 1) });
+                })
+                .await;
+            // Back in `outer`: a spawn now joins `outer`, not `inner`.
+            let h = hits.clone();
+            task::spawn_local(async move { h.set(h.get() + 10) });
+        }));
+        rt.block_on(async {
+            drop(inner);
+            outer.await;
+        });
+        assert_eq!(hits.get(), 11);
+    }
+
+    #[test]
+    fn spawn_local_after_entering_a_local_runtime() {
+        let rt = tokio::runtime::LocalRuntime::new().unwrap();
+        let done = Rc::new(Cell::new(false));
+        {
+            let _g = rt.enter();
+            let d = done.clone();
+            task::spawn_local(async move { d.set(true) });
+        }
+        rt.block_on(task::yield_now());
+        assert!(done.get());
+    }
+}
