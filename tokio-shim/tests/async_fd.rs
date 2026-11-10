@@ -570,7 +570,7 @@ fn poll_fns() {
         drain(afd_b.get_ref(), bytes);
 
         // now we should be writable (ie - the waker for poll_write should still be registered after we wake the read side)
-        write_fut.await;
+        write_fut.await.expect("write task panicked");
     });
 }
 
