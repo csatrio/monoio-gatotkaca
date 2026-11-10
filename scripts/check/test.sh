@@ -17,6 +17,8 @@ GK_SHIM_NET_MIN="${GK_SHIM_NET_MIN:-tcp_stream:8 tcp_split:1 tcp_into_split:3 ud
 GK_SHIM_FS_MIN="${GK_SHIM_FS_MIN:-fs_file:18 fs_dir:7 fs_link:5 fs_open_options:8 fs_copy:2 fs_canonicalize_dir:1 fs_try_exists:1 fs_remove_dir_all:1 fs_remove_file:1 fs_rename:1 fs_write:1 fs_shim:9}"
 # The same for the shim's signal tests (one binary each: signal handlers are process-wide).
 GK_SHIM_SIGNAL_MIN="${GK_SHIM_SIGNAL_MIN:-signal_ctrl_c:1 signal_usr1:1 signal_twice:1 signal_drop_recv:1 signal_drop_rt:1 signal_drop_signal:1 signal_multi_rt:1 signal_notify_both:1 signal_realtime:1 signal_shim:5}"
+# The same for the time / io-std tests (tokio 1.54.1's real-clock ports and the shim's own).
+GK_SHIM_TIME_MIN="${GK_SHIM_TIME_MIN:-time_sleep:9 time_timeout:2 time_interval:6 time_rt:4 time_panic:4 time_shim:29 io_std_shim:6}"
 
 run_tests() {
   local rc=0 log
@@ -27,7 +29,7 @@ run_tests() {
   [ "${PIPESTATUS[0]}" = 0 ] || rc=1
   # The libtest summary that follows "Running tests/<file>.rs".
   local n entry file min
-  for entry in "vendored_smoke:$GK_SHIM_SMOKE_MIN" $GK_SHIM_NET_MIN $GK_SHIM_FS_MIN $GK_SHIM_SIGNAL_MIN; do
+  for entry in "vendored_smoke:$GK_SHIM_SMOKE_MIN" $GK_SHIM_NET_MIN $GK_SHIM_FS_MIN $GK_SHIM_SIGNAL_MIN $GK_SHIM_TIME_MIN; do
     file="${entry%%:*}" min="${entry##*:}"
     n="$(awk -v f="Running tests/$file.rs" 'index($0, f) {s=1} s && /^test result:/ {
              for (i=1;i<=NF;i++) if ($i ~ /^passed;?$/) { print $(i-1); exit } }' "$log")"

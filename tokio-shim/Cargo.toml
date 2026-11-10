@@ -192,6 +192,8 @@ required-features = ["net", "macros", "io-util", "rt", "gk-ktls"]
 futures = { version = "0.3", default-features = false, features = ["std", "async-await", "executor"] }
 # tests/gk_ktls.rs: the ring provider for the server config and the client.
 rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "ring"] }
+# gk: the real tokio-test (upstream tokio's dev-dependency); its `tokio` is the shim through the workspace patch.
+tokio-test = "0.4.6"
 
 [[test]]
 name = "rt_smoke"
@@ -239,3 +241,33 @@ required-features = ["signal", "rt", "rt-multi-thread", "macros", "time", "sync"
 [[test]]
 name = "signal_shim"
 required-features = ["signal", "rt", "rt-multi-thread", "macros", "time", "sync"]
+
+# tokio 1.54.1's time tests (real clock; the paused-clock ones are skipped, see each header) and the shim's own.
+# scripts/check/test.sh (GK_SHIM_TIME_MIN) fails if one of them runs fewer tests than it has.
+[[test]]
+name = "time_sleep"
+required-features = ["rt-multi-thread", "macros", "time", "sync"]
+
+[[test]]
+name = "time_timeout"
+required-features = ["rt-multi-thread", "macros", "time", "sync", "io-util"]
+
+[[test]]
+name = "time_interval"
+required-features = ["rt-multi-thread", "macros", "time", "sync"]
+
+[[test]]
+name = "time_rt"
+required-features = ["rt-multi-thread", "macros", "time", "sync"]
+
+[[test]]
+name = "time_panic"
+required-features = ["rt-multi-thread", "macros", "time", "test-util"]
+
+[[test]]
+name = "time_shim"
+required-features = ["rt-multi-thread", "macros", "time", "test-util"]
+
+[[test]]
+name = "io_std_shim"
+required-features = ["rt-multi-thread", "macros", "io-std", "io-util"]
