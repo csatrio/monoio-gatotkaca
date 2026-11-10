@@ -11,13 +11,27 @@
 //! - alert close_notify → end of stream (reads return 0 from then on);
 //! - user_canceled, and in TLS 1.2 any warning alert → ignored; every other alert →
 //!   `ConnectionAborted` (sticky: later reads fail the same way);
-//! - handshake messages: TLS 1.3 KeyUpdate → error until KTLS-KEYS adds the rekey; TLS 1.2
-//!   renegotiation (HelloRequest/ClientHello) → we send a fatal `unexpected_message` alert and
-//!   fail; anything else → `InvalidData`;
+//! - handshake messages: TLS 1.3 KeyUpdate → receive rekey (below); TLS 1.2 renegotiation
+//!   (HelloRequest/ClientHello) → we send a fatal `unexpected_message` alert and fail; anything
+//!   else → `InvalidData`;
 //! - change_cipher_spec or an unknown type → `InvalidData`.
 //!
 //! [`poll_recv_record`](KtlsStream::poll_recv_record) returns every record with its type,
 //! uninterpreted.
+//!
+//! Key lifecycle:
+//! - TLS 1.3 peer KeyUpdate: the kernel pauses decryption after the KeyUpdate record (reads fail
+//!   with `EKEYEXPIRED` and readiness stays off until the new key is set), so the read path sets
+//!   the next receive key (`update_rx_secret`, `TLS_RX`, sequence 0) before it reads on. If the
+//!   peer asked for an update, one KeyUpdate(update_not_requested) is queued.
+//! - A queued KeyUpdate (peer request, [`request_key_update`](KtlsStream::request_key_update) or
+//!   the record limit) goes out before the next application data or on flush, as a handshake
+//!   record under the old key; once the kernel has taken it, the next transmit key is set
+//!   (`update_tx_secret`, `TLS_TX`, sequence 0).
+//! - Record limit: the stream counts transmitted records (one per started 16 KiB of each send,
+//!   one per control record). At the cipher suite's confidentiality limit minus 2^16 (AES-GCM;
+//!   ChaCha20 has none) TLS 1.3 rekeys and TLS 1.2, which has no KeyUpdate, sends close_notify
+//!   and fails later writes with `BrokenPipe` (the client reconnects; rustls' own policy).
 
 use std::{
     fmt, io,
@@ -36,6 +50,9 @@ const ALERT_WARNING: u8 = 1;
 const ALERT_FATAL: u8 = 2;
 const ALERT_CLOSE_NOTIFY: u8 = 0;
 const ALERT_UNEXPECTED_MESSAGE: u8 = 10;
+const ALERT_ILLEGAL_PARAMETER: u8 = 47;
+const ALERT_DECODE_ERROR: u8 = 50;
+const ALERT_INTERNAL_ERROR: u8 = 80;
 const ALERT_USER_CANCELED: u8 = 90;
 /// Handshake message types seen after the handshake.
 const HS_HELLO_REQUEST: u8 = 0;
@@ -43,6 +60,12 @@ const HS_CLIENT_HELLO: u8 = 1;
 const HS_KEY_UPDATE: u8 = 24;
 /// Largest control record we buffer (one TLS record).
 const MAX_CONTROL: usize = 16 * 1024 + 256;
+/// Largest plaintext of one record the kernel builds (`TLS_MAX_PAYLOAD_SIZE`).
+const MAX_RECORD_PAYLOAD: usize = 16 * 1024;
+/// Records kept in reserve below the confidentiality limit. One non-blocking send takes at most
+/// the socket send buffer (MiBs), far below this many records (1 GiB), so a write that starts
+/// under the threshold can't cross the limit.
+const LIMIT_MARGIN: u64 = 1 << 16;
 
 /// A TLS server connection whose record layer runs in the kernel (kTLS), made by
 /// [`TcpStream::into_ktls`].
@@ -59,8 +82,7 @@ pub struct KtlsStream {
     /// buffer is small).
     control: Vec<u8>,
     control_type: Option<RecordType>,
-    /// Kept for the key lifecycle (KeyUpdate, KTLS-KEYS).
-    #[allow(dead_code)]
+    /// rustls' key schedule: derives the next traffic secrets on KeyUpdate.
     kconn: KernelConnection<ServerConnectionData>,
     info: HandshakeInfo,
     /// close_notify received: reads return 0.
@@ -72,6 +94,18 @@ pub struct KtlsStream {
     write_closed: bool,
     /// `SHUT_WR` done.
     shutdown_done: bool,
+    /// A write-side failure (failed rekey): later writes fail the same way.
+    write_error: Option<(io::ErrorKind, String)>,
+    /// A KeyUpdate to send before the next application data: `Some(update_requested)`.
+    tx_update: Option<bool>,
+    /// Records sent under the current transmit key (an upper bound).
+    tx_records: u64,
+    /// At this many `tx_records`: rekey (TLS 1.3) or close (TLS 1.2).
+    tx_limit: u64,
+    /// The record limit closed the write side (TLS 1.2).
+    limit_closed: bool,
+    rx_key_updates: u64,
+    tx_key_updates: u64,
 }
 
 impl fmt::Debug for KtlsStream {
@@ -83,6 +117,9 @@ impl fmt::Debug for KtlsStream {
             .field("prefix_left", &(self.prefix.len() - self.prefix_pos))
             .field("read_closed", &self.read_closed)
             .field("write_closed", &self.write_closed)
+            .field("tx_records", &self.tx_records)
+            .field("rx_key_updates", &self.rx_key_updates)
+            .field("tx_key_updates", &self.tx_key_updates)
             .finish()
     }
 }
@@ -103,6 +140,7 @@ impl KtlsStream {
         info: HandshakeInfo,
         peer_closed: bool,
     ) -> Self {
+        let tx_limit = default_tx_limit(kconn.negotiated_cipher_suite());
         Self {
             io,
             prefix,
@@ -115,6 +153,13 @@ impl KtlsStream {
             read_error: None,
             write_closed: false,
             shutdown_done: false,
+            write_error: None,
+            tx_update: None,
+            tx_records: 0,
+            tx_limit,
+            limit_closed: false,
+            rx_key_updates: 0,
+            tx_key_updates: 0,
         }
     }
 
@@ -155,10 +200,46 @@ impl KtlsStream {
         self.read_closed
     }
 
-    /// Mutable access to rustls' kernel connection (key updates).
-    #[allow(dead_code)]
-    pub(crate) fn kernel_connection_mut(&mut self) -> &mut KernelConnection<ServerConnectionData> {
-        &mut self.kconn
+    /// Queue a KeyUpdate (TLS 1.3): sent before the next application data or on flush, then
+    /// the kernel switches to the next transmit key. `update_requested` asks the peer to update
+    /// its key too. TLS 1.2 has no KeyUpdate: `Unsupported`. Queuing twice before the send sends
+    /// one KeyUpdate (requesting if either call asked).
+    pub fn request_key_update(&mut self, update_requested: bool) -> io::Result<()> {
+        if self.info.version != KtlsVersion::Tls13 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "kTLS: KeyUpdate needs TLS 1.3",
+            ));
+        }
+        self.queue_tx_update(update_requested);
+        Ok(())
+    }
+
+    /// Lower the transmit record limit (default: the cipher suite's confidentiality limit minus
+    /// 2^16; none for ChaCha20). At the limit TLS 1.3 sends a KeyUpdate and TLS 1.2 closes the
+    /// write side with close_notify. Can't be raised above the default.
+    pub fn set_tx_record_limit(&mut self, records: u64) {
+        self.tx_limit = self.tx_limit.min(records);
+    }
+
+    /// Records sent under the current transmit key (an upper bound: one per started 16 KiB of
+    /// each send plus control records).
+    pub fn tx_records(&self) -> u64 {
+        self.tx_records
+    }
+
+    /// Receive-key updates done (peer KeyUpdates handled).
+    pub fn rx_key_updates(&self) -> u64 {
+        self.rx_key_updates
+    }
+
+    /// Transmit-key updates done (KeyUpdates sent).
+    pub fn tx_key_updates(&self) -> u64 {
+        self.tx_key_updates
+    }
+
+    fn queue_tx_update(&mut self, update_requested: bool) {
+        self.tx_update = Some(self.tx_update.unwrap_or(false) | update_requested);
     }
 
     fn take_prefix(&mut self, buf: &mut [MaybeUninit<u8>]) -> usize {
@@ -312,43 +393,155 @@ impl KtlsStream {
     }
 
     fn on_handshake(&mut self) -> io::Result<Control> {
-        // Every post-handshake message ends the read path (until KTLS-KEYS handles KeyUpdate),
-        // so only the first one is looked at.
-        if self.control.len() >= 4 {
-            let len =
-                u32::from_be_bytes([0, self.control[1], self.control[2], self.control[3]]) as usize;
-            if self.control.len() < 4 + len {
-                return Ok(Control::Continue);
+        // The kernel returns one control record per read, so `control` holds pieces of one
+        // record. Only a TLS 1.3 KeyUpdate is accepted, and it must end its record (RFC 8446
+        // §5.1); the first message decides.
+        if self.control.len() < 4 {
+            return Ok(Control::Continue);
+        }
+        let len =
+            u32::from_be_bytes([0, self.control[1], self.control[2], self.control[3]]) as usize;
+        let msg_type = self.control[0];
+        match (self.info.version, msg_type) {
+            (KtlsVersion::Tls13, HS_KEY_UPDATE) => {
+                if len != 1 || self.control.len() > 5 {
+                    self.send_alert_now(ALERT_FATAL, ALERT_DECODE_ERROR);
+                    return Err(invalid("kTLS: malformed KeyUpdate"));
+                }
+                if self.control.len() < 5 {
+                    return Ok(Control::Continue);
+                }
+                let update_requested = match self.control[4] {
+                    0 => false,
+                    1 => true,
+                    _ => {
+                        self.send_alert_now(ALERT_FATAL, ALERT_ILLEGAL_PARAMETER);
+                        return Err(invalid("kTLS: KeyUpdate with an invalid request value"));
+                    }
+                };
+                self.control.clear();
+                self.control_type = None;
+                if let Err(e) = self.update_rx_key() {
+                    self.send_alert_now(ALERT_FATAL, ALERT_INTERNAL_ERROR);
+                    return Err(e);
+                }
+                if update_requested {
+                    // RFC 8446 §4.6.3: answer with update_not_requested before our next
+                    // application data; several requests in a row get one answer.
+                    self.queue_tx_update(false);
+                }
+                Ok(Control::Continue)
             }
-            let msg_type = self.control[0];
-            match (self.info.version, msg_type) {
-                (KtlsVersion::Tls13, HS_KEY_UPDATE) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "kTLS: peer KeyUpdate received; rekeying is not implemented yet",
-                    ));
-                }
-                (KtlsVersion::Tls12, HS_HELLO_REQUEST | HS_CLIENT_HELLO) => {
-                    // No renegotiation: refuse with a fatal alert and give up the connection.
-                    self.send_alert_now(ALERT_FATAL, ALERT_UNEXPECTED_MESSAGE);
-                    return Err(io::Error::new(
-                        io::ErrorKind::ConnectionAborted,
-                        "kTLS: TLS 1.2 renegotiation refused",
-                    ));
-                }
-                (_, t) => {
-                    return Err(invalid(format!(
-                        "kTLS: unexpected post-handshake message type {t}"
-                    )));
-                }
+            (KtlsVersion::Tls12, HS_HELLO_REQUEST | HS_CLIENT_HELLO) => {
+                // No renegotiation: refuse with a fatal alert and give up the connection.
+                self.send_alert_now(ALERT_FATAL, ALERT_UNEXPECTED_MESSAGE);
+                Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "kTLS: TLS 1.2 renegotiation refused",
+                ))
+            }
+            (_, t) => {
+                self.send_alert_now(ALERT_FATAL, ALERT_UNEXPECTED_MESSAGE);
+                Err(invalid(format!(
+                    "kTLS: unexpected post-handshake message type {t}"
+                )))
             }
         }
-        Ok(Control::Continue)
+    }
+
+    /// Next receive key: called with the kernel's receive side paused right after the KeyUpdate
+    /// record, so no record of the new epoch has been read with the old key.
+    fn update_rx_key(&mut self) -> io::Result<()> {
+        let (seq, secrets) = self.kconn.update_rx_secret().map_err(tls_err)?;
+        let info = sys::CryptoInfo::new(self.info.version, &secrets, seq)?;
+        sys::set_crypto(self.io.as_raw_fd(), super::Direction::Rx, &info)?;
+        self.rx_key_updates += 1;
+        Ok(())
+    }
+
+    /// Next transmit key, after the KeyUpdate went out under the current one.
+    fn update_tx_key(&mut self) -> io::Result<()> {
+        let (seq, secrets) = self.kconn.update_tx_secret().map_err(tls_err)?;
+        let info = sys::CryptoInfo::new(self.info.version, &secrets, seq)?;
+        sys::set_crypto(self.io.as_raw_fd(), super::Direction::Tx, &info)?;
+        self.tx_records = 0;
+        self.tx_key_updates += 1;
+        Ok(())
+    }
+
+    /// Before application data: fail a closed write side, act on the record limit, send a
+    /// queued KeyUpdate. `Ready(Ok)` = data may be sent now.
+    fn poll_tx_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        loop {
+            if let Some((kind, msg)) = &self.write_error {
+                return Poll::Ready(Err(io::Error::new(*kind, msg.clone())));
+            }
+            if self.write_closed {
+                return Poll::Ready(Err(if self.limit_closed {
+                    io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "kTLS: record limit reached; close_notify sent",
+                    )
+                } else {
+                    io::ErrorKind::BrokenPipe.into()
+                }));
+            }
+            if self.tx_records >= self.tx_limit && self.tx_update.is_none() {
+                match self.info.version {
+                    KtlsVersion::Tls13 => self.queue_tx_update(false),
+                    KtlsVersion::Tls12 => {
+                        // No KeyUpdate in TLS 1.2: close, the peer reconnects.
+                        let alert = [ALERT_WARNING, ALERT_CLOSE_NOTIFY];
+                        match std::task::ready!(self.poll_send_record(
+                            cx,
+                            RecordType::ALERT,
+                            &alert
+                        )) {
+                            Ok(_) => {}
+                            Err(e) if is_disconnect(&e) => {}
+                            Err(e) => return Poll::Ready(Err(e)),
+                        }
+                        self.write_closed = true;
+                        self.limit_closed = true;
+                        continue;
+                    }
+                }
+            }
+            let Some(update_requested) = self.tx_update else {
+                return Poll::Ready(Ok(()));
+            };
+            let msg = [HS_KEY_UPDATE, 0, 0, 1, u8::from(update_requested)];
+            let res =
+                match std::task::ready!(self.poll_send_record(cx, RecordType::HANDSHAKE, &msg)) {
+                    Ok(n) if n == msg.len() => self.update_tx_key(),
+                    Ok(n) => Err(io::Error::other(format!(
+                        "kTLS: KeyUpdate record cut short ({n} of {} bytes sent)",
+                        msg.len()
+                    ))),
+                    Err(e) => Err(e),
+                };
+            self.tx_update = None;
+            if let Err(e) = res {
+                // The peer may already expect the next key: nothing more can be sent.
+                self.write_error = Some((e.kind(), e.to_string()));
+                return Poll::Ready(Err(e));
+            }
+        }
+    }
+
+    /// Account the records a data send of `n` bytes made.
+    fn count_data(&mut self, res: &io::Result<usize>) {
+        if let Ok(n) = *res {
+            self.tx_records = self
+                .tx_records
+                .saturating_add(n.div_ceil(MAX_RECORD_PAYLOAD) as u64);
+        }
     }
 
     /// Best effort, non-blocking: used just before failing the connection.
     fn send_alert_now(&mut self, level: u8, desc: u8) {
         let alert = [level, desc];
+        self.tx_records = self.tx_records.saturating_add(1);
         let _ = sys::send_record(
             self.io.as_raw_fd(),
             RecordType::ALERT,
@@ -374,25 +567,31 @@ impl KtlsStream {
                 .try_io(Interest::WRITABLE, || sys::send_record(fd, ty, &bufs))
             {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                res => return Poll::Ready(res),
+                res => {
+                    if res.is_ok() {
+                        self.tx_records = self.tx_records.saturating_add(1);
+                    }
+                    return Poll::Ready(res);
+                }
             }
         }
     }
 
     /// Write plaintext: one `send(2)`; the kernel builds and encrypts the records.
     pub fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        if self.write_closed {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        if buf.is_empty() {
+        if buf.is_empty() && self.write_error.is_none() && !self.write_closed {
             return Poll::Ready(Ok(0));
         }
+        std::task::ready!(self.poll_tx_ready(cx))?;
         let fd = self.io.as_raw_fd();
         loop {
             std::task::ready!(self.io.poll_write_ready(cx))?;
             match self.io.try_io(Interest::WRITABLE, || sys::send(fd, buf)) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                res => return Poll::Ready(res),
+                res => {
+                    self.count_data(&res);
+                    return Poll::Ready(res);
+                }
             }
         }
     }
@@ -403,12 +602,10 @@ impl KtlsStream {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        if self.write_closed {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        if bufs.iter().all(|b| b.is_empty()) {
+        if bufs.iter().all(|b| b.is_empty()) && self.write_error.is_none() && !self.write_closed {
             return Poll::Ready(Ok(0));
         }
+        std::task::ready!(self.poll_tx_ready(cx))?;
         let fd = self.io.as_raw_fd();
         loop {
             std::task::ready!(self.io.poll_write_ready(cx))?;
@@ -417,14 +614,21 @@ impl KtlsStream {
                 .try_io(Interest::WRITABLE, || sys::send_vectored(fd, bufs))
             {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                res => return Poll::Ready(res),
+                res => {
+                    self.count_data(&res);
+                    return Poll::Ready(res);
+                }
             }
         }
     }
 
-    /// Writes go straight to the kernel: nothing to flush.
-    pub fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+    /// Writes go straight to the kernel; flushing only sends a queued KeyUpdate. (The record
+    /// limit acts on the next data write.)
+    pub fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.tx_update.is_none() || self.write_closed || self.write_error.is_some() {
+            return Poll::Ready(Ok(()));
+        }
+        self.poll_tx_ready(cx)
     }
 
     /// Send close_notify, then shut the write side (`SHUT_WR`). Further writes fail with
@@ -490,6 +694,11 @@ impl KtlsStream {
         std::future::poll_fn(|cx| self.poll_write_vectored(cx, bufs)).await
     }
 
+    /// Async form of [`poll_flush`](Self::poll_flush).
+    pub async fn flush(&mut self) -> io::Result<()> {
+        std::future::poll_fn(|cx| self.poll_flush(cx)).await
+    }
+
     /// Async form of [`poll_send_record`](Self::poll_send_record).
     pub async fn send_record(&mut self, ty: RecordType, data: &[u8]) -> io::Result<usize> {
         std::future::poll_fn(|cx| self.poll_send_record(cx, ty, data)).await
@@ -522,11 +731,29 @@ fn is_disconnect(e: &io::Error) -> bool {
 fn map_recv_error(e: io::Error) -> io::Error {
     match e.raw_os_error() {
         Some(libc::EBADMSG) => invalid("kTLS: record failed authentication (bad MAC)"),
-        Some(libc::EKEYEXPIRED) => io::Error::new(
-            io::ErrorKind::Unsupported,
-            "kTLS: peer KeyUpdate paused the receive side; rekeying is not implemented yet",
+        // Only reachable when a KeyUpdate record was taken with `poll_recv_record` and not
+        // handled: the plain read path rekeys before it reads on.
+        Some(libc::EKEYEXPIRED) => invalid(
+            "kTLS: receive side paused by a KeyUpdate that was read outside the plain read path",
         ),
         Some(libc::EMSGSIZE) => invalid("kTLS: record too large"),
         _ => e,
+    }
+}
+
+fn tls_err(e: rustls::Error) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("kTLS: rustls: {e}"))
+}
+
+/// The suite's confidentiality limit minus the margin (`u64::MAX`: no limit).
+fn default_tx_limit(suite: rustls::SupportedCipherSuite) -> u64 {
+    let limit = match suite {
+        rustls::SupportedCipherSuite::Tls12(s) => s.common.confidentiality_limit,
+        rustls::SupportedCipherSuite::Tls13(s) => s.common.confidentiality_limit,
+    };
+    if limit == u64::MAX {
+        u64::MAX
+    } else {
+        limit.saturating_sub(LIMIT_MARGIN)
     }
 }
