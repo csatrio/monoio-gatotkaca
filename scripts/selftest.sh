@@ -82,12 +82,20 @@ rm -f "$lk" "$lk.guard"
 # --- zc_serve_and_fetch leaves no process behind even if the server forks a child that ignores the timeout
 . "$GK_SCRIPTS_DIR/zc/assert.sh"; . "$GK_SCRIPTS_DIR/zc/run.sh"
 if gk_need strace "apt install strace" >/dev/null 2>&1; then
-  mkdir -p "$tmp/www"; zport="$(zc_free_port)"
-  rc=0
-  ZC_SERVER_LIFETIME=2 timeout 60 bash -c '. "$1/lib/common.sh"; . "$1/zc/run.sh"
-    zc_serve_and_fetch "$2/out" "$3" "cd $2/www && (sleep 3141 &) ; exec python3 -I -m http.server $3 --bind 127.0.0.1" "http://127.0.0.1:$3/"' _ "$GK_SCRIPTS_DIR" "$tmp" "$zport" >/dev/null 2>&1 || rc=$?
-  if [ $rc != 124 ] && ! pgrep -f 'sleep 3141' >/dev/null; then gk_ok "zc_serve_and_fetch kills the server's leftover children (rc=$rc, no hang)"
-  else gk_fail "zc_serve_and_fetch left children or hung (rc=$rc)"; pkill -f 'sleep 3141'; fails=$((fails + 1)); fi
+  mkdir -p "$tmp/www"; zn=3141
+  for zkind in plain ignore-term setsid; do
+    zn=$((zn + 1)); zport="$(zc_free_port)"; rc=0
+    case "$zkind" in
+      plain) zchild="(sleep $zn &)" ;;
+      ignore-term) zchild="{ (trap '' TERM; exec sleep $zn) & }" ;;
+      setsid) zchild="(setsid sleep $zn &)" ;;
+    esac
+    ZC_SERVER_LIFETIME=2 timeout 60 bash -c '. "$1/lib/common.sh"; . "$1/zc/run.sh"
+      zc_serve_and_fetch "$2/out" "$3" "cd $2/www && $4 ; exec python3 -I -m http.server $3 --bind 127.0.0.1" "http://127.0.0.1:$3/"' _ "$GK_SCRIPTS_DIR" "$tmp" "$zport" "$zchild" >/dev/null 2>&1 || rc=$?
+    # exact command line match: `pgrep -f` would also match the calling shell
+    if [ $rc = 0 ] && ! pgrep -fx "sleep $zn" >/dev/null; then gk_ok "zc_serve_and_fetch ($zkind child) kills leftover children (rc=$rc, no hang)"
+    else gk_fail "zc_serve_and_fetch ($zkind child) left children or hung (rc=$rc)"; pkill -KILL -fx "sleep $zn"; fails=$((fails + 1)); fi
+  done
 else gk_warn "strace missing: zc_serve_and_fetch kill case not exercised"; fi
 
 "$GK_SCRIPTS_DIR/zc-check.sh" --selftest || fails=$((fails + 1))

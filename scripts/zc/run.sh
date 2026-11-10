@@ -38,15 +38,32 @@ zc_serve_and_fetch() {
   spid=$!
   if ! zc_wait_port "$port" 10; then
     echo "server did not listen on $port (log: $out.server.log)" >&2
-    zc_kill_session "$spid"; wait "$spid" 2>/dev/null; return 1
+    zc_reap "$out" "$spid"; return 1
   fi
   # shellcheck disable=SC2086
   curl -sS --max-time 10 ${ZC_CURL_ARGS:-} -o /dev/null "$url" || rc=$?
-  wait "$spid" 2>/dev/null
-  zc_kill_session "$spid"
+  zc_reap "$out" "$spid"
   zc_merge "$out" > "$out/all.txt"
   [ $rc = 0 ] || echo "client failed (curl rc=$rc)" >&2
   return $rc
+}
+
+# zc_reap <outdir> <strace-pid>: wait (bounded: ZC_SERVER_LIFETIME + 3 s) for the traced server to end;
+# then SIGKILL everything left: the session, every pid strace recorded in <outdir>/trace.<pid> (this
+# also finds children that called setsid or ignore SIGTERM) and strace itself, and reap it.
+zc_reap() {
+  local out="$1" spid="$2" i f p
+  for ((i = 0; i < (${ZC_SERVER_LIFETIME:-6} + 3) * 10; i++)); do
+    kill -0 "$spid" 2>/dev/null || break
+    sleep 0.1
+  done
+  zc_kill_session "$spid"
+  for f in "$out"/trace.*; do
+    p="${f##*.}"; case "$p" in ''|*[!0-9]*) continue ;; esac
+    kill -KILL "$p" 2>/dev/null || true
+  done
+  kill -KILL "$spid" 2>/dev/null || true
+  wait "$spid" 2>/dev/null || true
 }
 
 # zc_kill_session <sid>: SIGKILL every process still in the session started by setsid (pid = sid).
