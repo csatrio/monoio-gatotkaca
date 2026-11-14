@@ -1,34 +1,20 @@
 //! `tokio::time::sleep` tests, adapted from tokio 1.54.1 tests/time_sleep.rs
 //! (MIT, Copyright (c) Tokio Contributors).
 //!
-//! The engine has no paused clock yet (E5), so tests that need `time::pause()`, `start_paused` or
-//! `time::advance` are skipped, and so are the ones whose `assert_elapsed!` (exact duration +- 1 ms)
-//! only holds on a virtual clock.
+//! Every test runs as upstream wrote it, on the engine's paused clock where upstream pauses it
+//! (`time::pause`, `start_paused`). Changes: the `cfg` is the shim's features.
 //!
-//! Adapted (real clock, durations multiplied so every bound has a margin of 5x or more):
-//! - `is_elapsed`: `pause()` dropped, sleeps 50 ms instead of 10 ms;
-//! - `reset_sleep_to_past`: `pause()` dropped, 400/200/160 ms instead of 100/50/40 ms;
-//! - `drop_after_reschedule_at_new_scheduled_time`, `drop_from_wake`: `pause()` dropped (no timing
-//!   assertion in them);
-//! - `issue_5183`: `pause()` dropped.
-//!
-//! Skipped (all "needs paused clock (E5)" unless noted):
-//! - `immediate_sleep` (start_paused, exact elapsed), `delayed_sleep_level_0`, `sub_ms_delayed_sleep`,
-//!   `delayed_sleep_wrapping_level_0` (exact elapsed on a paused clock);
-//! - `reset_future_sleep_before_fire`, `reset_past_sleep_before_turn`, `reset_past_sleep_before_fire`,
-//!   `reset_future_sleep_after_fire` (exact elapsed);
-//! - `greater_than_max`, `multi_long_sleeps`, `long_sleeps`, `exactly_max`,
-//!   `no_out_of_bounds_close_to_max` (await years of virtual time);
-//! - `long_wait_sleep_does_not_break_other_timers`, `long_wait_sleep_does_not_corrupt_wheel`
-//!   (`time::advance`; also tokio's wheel internals).
+//! Skipped: none.
 #![warn(rust_2018_idioms)]
 #![allow(clippy::manual_noop_waker)] // gk: upstream test code, kept verbatim
 #![cfg(all(
     feature = "rt-multi-thread",
     feature = "macros",
     feature = "time",
-    feature = "sync"
+    feature = "sync",
+    feature = "test-util"
 ))]
+#![cfg(not(miri))] // Too slow on Miri.
 
 use std::future::Future;
 use std::task::Context;
@@ -36,11 +22,28 @@ use std::task::Context;
 use futures::task::noop_waker_ref;
 
 use tokio::time::{self, Duration, Instant};
-use tokio_test::{assert_pending, assert_ready, task};
+use tokio_test::{assert_elapsed, assert_pending, assert_ready, task};
+
+#[tokio::test(start_paused = true)]
+async fn immediate_sleep() {
+    let now = Instant::now();
+
+    let sleep = time::sleep_until(now);
+
+    tokio::pin!(sleep);
+
+    assert!(!sleep.is_elapsed());
+
+    sleep.as_mut().await;
+    assert_elapsed!(now, ms(0));
+    assert!(sleep.is_elapsed());
+}
 
 #[tokio::test]
 async fn is_elapsed() {
-    let sleep = time::sleep(Duration::from_millis(50));
+    time::pause();
+
+    let sleep = time::sleep(Duration::from_millis(10));
 
     tokio::pin!(sleep);
 
@@ -56,17 +59,127 @@ async fn is_elapsed() {
 }
 
 #[tokio::test]
-async fn reset_sleep_to_past() {
+async fn delayed_sleep_level_0() {
+    time::pause();
+
+    for &i in &[1, 10, 60] {
+        let now = Instant::now();
+        let dur = ms(i);
+
+        time::sleep_until(now + dur).await;
+
+        assert_elapsed!(now, dur);
+    }
+}
+
+#[tokio::test]
+async fn sub_ms_delayed_sleep() {
+    time::pause();
+
+    for _ in 0..5 {
+        let now = Instant::now();
+        let deadline = now + ms(1) + Duration::new(0, 1);
+
+        time::sleep_until(deadline).await;
+
+        assert_elapsed!(now, ms(1));
+    }
+}
+
+#[tokio::test]
+async fn delayed_sleep_wrapping_level_0() {
+    time::pause();
+
+    time::sleep(ms(5)).await;
+
+    let now = Instant::now();
+    time::sleep_until(now + ms(60)).await;
+
+    assert_elapsed!(now, ms(60));
+}
+
+#[tokio::test]
+async fn reset_future_sleep_before_fire() {
+    time::pause();
+
     let now = Instant::now();
 
-    let mut sleep = task::spawn(Box::pin(time::sleep_until(now + ms(400))));
+    let mut sleep = task::spawn(Box::pin(time::sleep_until(now + ms(100))));
     assert_pending!(sleep.poll());
 
-    time::sleep(ms(200)).await;
+    let mut sleep = sleep.into_inner();
+
+    sleep.as_mut().reset(Instant::now() + ms(200));
+    sleep.await;
+
+    assert_elapsed!(now, ms(200));
+}
+
+#[tokio::test]
+async fn reset_past_sleep_before_turn() {
+    time::pause();
+
+    let now = Instant::now();
+
+    let mut sleep = task::spawn(Box::pin(time::sleep_until(now + ms(100))));
+    assert_pending!(sleep.poll());
+
+    let mut sleep = sleep.into_inner();
+
+    sleep.as_mut().reset(now + ms(80));
+    sleep.await;
+
+    assert_elapsed!(now, ms(80));
+}
+
+#[tokio::test]
+async fn reset_past_sleep_before_fire() {
+    time::pause();
+
+    let now = Instant::now();
+
+    let mut sleep = task::spawn(Box::pin(time::sleep_until(now + ms(100))));
+    assert_pending!(sleep.poll());
+
+    let mut sleep = sleep.into_inner();
+
+    time::sleep(ms(10)).await;
+
+    sleep.as_mut().reset(now + ms(80));
+    sleep.await;
+
+    assert_elapsed!(now, ms(80));
+}
+
+#[tokio::test]
+async fn reset_future_sleep_after_fire() {
+    time::pause();
+
+    let now = Instant::now();
+    let mut sleep = Box::pin(time::sleep_until(now + ms(100)));
+
+    sleep.as_mut().await;
+    assert_elapsed!(now, ms(100));
+
+    sleep.as_mut().reset(now + ms(110));
+    sleep.await;
+    assert_elapsed!(now, ms(110));
+}
+
+#[tokio::test]
+async fn reset_sleep_to_past() {
+    time::pause();
+
+    let now = Instant::now();
+
+    let mut sleep = task::spawn(Box::pin(time::sleep_until(now + ms(100))));
+    assert_pending!(sleep.poll());
+
+    time::sleep(ms(50)).await;
 
     assert!(!sleep.is_woken());
 
-    sleep.as_mut().reset(now + ms(160));
+    sleep.as_mut().reset(now + ms(40));
 
     // TODO: is this required?
     //assert!(sleep.is_woken());
@@ -74,6 +187,7 @@ async fn reset_sleep_to_past() {
     assert_ready!(sleep.poll());
 }
 
+#[cfg(not(target_os = "wasi"))] // Wasi doesn't support panic recovery
 #[test]
 #[should_panic]
 fn creating_sleep_outside_of_context() {
@@ -85,10 +199,57 @@ fn creating_sleep_outside_of_context() {
 }
 
 #[tokio::test]
+async fn greater_than_max() {
+    const YR_5: u64 = 5 * 365 * 24 * 60 * 60 * 1000;
+
+    time::pause();
+    time::sleep_until(Instant::now() + ms(YR_5)).await;
+}
+
+#[tokio::test]
 async fn short_sleeps() {
     for _ in 0..1000 {
         tokio::time::sleep(std::time::Duration::from_millis(0)).await;
     }
+}
+
+#[tokio::test]
+async fn multi_long_sleeps() {
+    tokio::time::pause();
+
+    for _ in 0..5u32 {
+        tokio::time::sleep(Duration::from_secs(
+            // about a year
+            365 * 24 * 3600,
+        ))
+        .await;
+    }
+
+    let deadline = tokio::time::Instant::now()
+        + Duration::from_secs(
+            // about 10 years
+            10 * 365 * 24 * 3600,
+        );
+
+    tokio::time::sleep_until(deadline).await;
+
+    assert!(tokio::time::Instant::now() >= deadline);
+}
+
+#[tokio::test]
+async fn long_sleeps() {
+    tokio::time::pause();
+
+    let deadline = tokio::time::Instant::now()
+        + Duration::from_secs(
+            // about 10 years
+            10 * 365 * 24 * 3600,
+        );
+
+    tokio::time::sleep_until(deadline).await;
+
+    assert!(tokio::time::Instant::now() >= deadline);
+    assert!(tokio::time::Instant::now() <= deadline + Duration::from_millis(1));
 }
 
 #[tokio::test]
@@ -117,7 +278,15 @@ async fn reset_after_firing() {
 }
 
 #[tokio::test]
+async fn exactly_max() {
+    time::pause();
+    time::sleep(Duration::MAX).await;
+}
+
+#[tokio::test]
 async fn issue_5183() {
+    time::pause();
+
     let big = std::time::Duration::from_secs(u64::MAX / 10);
     // This is a workaround since awaiting sleep(big) will never finish.
     #[rustfmt::skip]
@@ -128,6 +297,45 @@ async fn issue_5183() {
     }
 }
 
+#[tokio::test]
+async fn no_out_of_bounds_close_to_max() {
+    time::pause();
+    time::sleep(Duration::MAX - Duration::from_millis(1)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn long_wait_sleep_does_not_break_other_timers() {
+    tokio::spawn(time::sleep(ms(10 << 36)));
+
+    time::advance(ms((1 << 30) - 1)).await;
+
+    let start = Instant::now();
+    time::sleep(ms(10)).await;
+    assert_elapsed!(start, ms(10));
+}
+
+#[tokio::test(start_paused = true)]
+async fn long_wait_sleep_does_not_corrupt_wheel() {
+    use futures::poll;
+
+    tokio::spawn(time::sleep(ms(10 << 36)));
+
+    time::advance(ms((1 << 30) - 1)).await;
+
+    let mut first = Box::pin(time::sleep(ms(10)));
+    assert_pending!(poll!(first.as_mut()));
+    let mut second = Box::pin(time::sleep(ms(20)));
+    assert_pending!(poll!(second.as_mut()));
+
+    time::advance(ms(30)).await;
+
+    drop(first);
+
+    time::advance(ms(1 << 31)).await;
+
+    drop(second);
+}
+
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
@@ -135,6 +343,8 @@ fn ms(n: u64) -> Duration {
 #[tokio::test]
 async fn drop_after_reschedule_at_new_scheduled_time() {
     use futures::poll;
+
+    tokio::time::pause();
 
     let start = tokio::time::Instant::now();
 
@@ -165,6 +375,8 @@ async fn drop_from_wake() {
 
     let arc_wake = Arc::new(DropWaker(panicked.clone(), list.clone()));
     let arc_wake = futures::task::waker(arc_wake);
+
+    tokio::time::pause();
 
     {
         let mut lock = list.lock().unwrap();

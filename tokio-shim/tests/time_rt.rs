@@ -4,7 +4,11 @@
 //! The `tokio_unstable` (`enable_alt_timer`) parts are dropped.
 //!
 //! Skipped:
-//! - `tickspace`: needs paused clock (E5) (`start_paused(true)`, `Runtime::enter` with two clocks).
+//! - `tickspace`: it creates and polls a `Sleep` under `Runtime::enter` outside any `block_on`. The
+//!   shim's `enter` makes the runtime current for `Handle::current`/`spawn` but not a ring, and the
+//!   engine's timers need the ring of the current thread (the poll panics with "cannot access a
+//!   scoped thread local variable"). It also relies on `start_paused` freezing the clock at `build`;
+//!   the shim freezes each `block_on` ring's clock when that ring is built (first `block_on` on a thread).
 #![warn(rust_2018_idioms)]
 #![cfg(all(feature = "rt-multi-thread", feature = "time", feature = "sync"))]
 

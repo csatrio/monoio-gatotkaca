@@ -136,5 +136,8 @@ async fn test_start_paused_false() {
 }
 
 #[tokio::test(start_paused = true)]
-#[should_panic(expected = "virtual clock")]
-async fn test_start_paused_true_panics() {}
+async fn test_start_paused_true() {
+    let start = tokio::time::Instant::now();
+    tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+    assert_eq!(start.elapsed(), std::time::Duration::from_secs(3600));
+}

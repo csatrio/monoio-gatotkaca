@@ -1,9 +1,9 @@
 //! Panic locations of the time API, adapted from tokio 1.54.1 tests/time_panic.rs
 //! (MIT, Copyright (c) Tokio Contributors).
 //!
-//! Adapted: `pause_panic_caller` calls `pause()` twice as upstream; in the shim the first call already
-//! panics (no virtual clock, E5) and its `#[track_caller]` location must still be this file.
-//! `resume_panic_caller` likewise (the panic is the "needs the engine's virtual clock" one).
+//! `pause_panic_caller` and `resume_panic_caller` run as upstream wrote them (the engine's virtual
+//! clock: on a current-thread runtime the second `pause()` panics "time is already frozen", on a
+//! multi-thread one the first does; the location is this file either way).
 //!
 //! Adapted: the closure that captures a `Runtime` is wrapped in `AssertUnwindSafe` (the engine's
 //! `Runtime` is not `RefUnwindSafe`; tokio's is `UnwindSafe`).

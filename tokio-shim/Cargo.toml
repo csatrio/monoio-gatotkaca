@@ -54,7 +54,8 @@ rt-multi-thread = ["rt"]
 # gk: signal-hook-registry like tokio; NOT `monoio/signal` (it pulls the `ctrlc` crate, a competing SIGINT handler)
 signal = ["libc", "dep:signal-hook-registry"]
 sync = []
-test-util = ["rt", "sync", "time"]
+# the engine's virtual clock (`time::pause`/`advance`, `Builder::start_paused`)
+test-util = ["rt", "sync", "time", "monoio/test-util"]
 time = []
 # accepted so that dependents resolve; no content
 parking_lot = ["dep:parking_lot"]
@@ -195,6 +196,8 @@ futures = { version = "0.3", default-features = false, features = ["std", "async
 rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "ring"] }
 # gk: the real tokio-test (upstream tokio's dev-dependency); its `tokio` is the shim through the workspace patch.
 tokio-test = "0.4.6"
+# tests/time_pause.rs (`paused_time_is_deterministic`), as upstream tokio's dev-dependency.
+rand = "0.9"
 
 [[test]]
 name = "rt_smoke"
@@ -243,19 +246,23 @@ required-features = ["signal", "rt", "rt-multi-thread", "macros", "time", "sync"
 name = "signal_shim"
 required-features = ["signal", "rt", "rt-multi-thread", "macros", "time", "sync"]
 
-# tokio 1.54.1's time tests (real clock; the paused-clock ones are skipped, see each header) and the shim's own.
-# scripts/check/test.sh (GK_SHIM_TIME_MIN) fails if one of them runs fewer tests than it has.
+# tokio 1.54.1's time tests (the paused-clock ones on the engine's virtual clock, `test-util`) and the
+# shim's own. scripts/check/test.sh (GK_SHIM_TIME_MIN) fails if one of them runs fewer tests than it has.
 [[test]]
 name = "time_sleep"
-required-features = ["rt-multi-thread", "macros", "time", "sync"]
+required-features = ["rt-multi-thread", "macros", "time", "sync", "test-util"]
 
 [[test]]
 name = "time_timeout"
-required-features = ["rt-multi-thread", "macros", "time", "sync", "io-util"]
+required-features = ["rt-multi-thread", "macros", "time", "sync", "io-util", "test-util"]
 
 [[test]]
 name = "time_interval"
-required-features = ["rt-multi-thread", "macros", "time", "sync"]
+required-features = ["rt-multi-thread", "macros", "time", "sync", "test-util"]
+
+[[test]]
+name = "time_pause"
+required-features = ["full", "test-util"]
 
 [[test]]
 name = "time_rt"
@@ -279,7 +286,7 @@ required-features = ["rt-multi-thread", "macros", "sync", "time"]
 
 [[test]]
 name = "task_join_set"
-required-features = ["rt-multi-thread", "macros", "sync", "time"]
+required-features = ["rt-multi-thread", "macros", "sync", "time", "test-util"]
 
 [[test]]
 name = "task_id"
@@ -303,7 +310,7 @@ required-features = ["rt-multi-thread", "macros", "sync", "time"]
 
 [[test]]
 name = "task_blocking"
-required-features = ["rt-multi-thread", "macros", "sync", "time"]
+required-features = ["rt-multi-thread", "macros", "sync", "time", "test-util"]
 
 [[test]]
 name = "task_shim"

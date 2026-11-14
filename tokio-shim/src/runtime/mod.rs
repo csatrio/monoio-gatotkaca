@@ -4,14 +4,15 @@
 //! * [`Runtime`], [`Handle`], [`EnterGuard`], [`RuntimeFlavor`] and [`TryCurrentError`] are the
 //!   engine's types. Their model (spawn-time placement, `block_on` on the caller's thread, shutdown)
 //!   is described in the engine's `multi_thread::compat` module docs.
-//! * [`Builder`] wraps the engine builder to add the knobs whose meaning lives outside the launcher
-//!   (`start_paused`, the virtual clock of `test-util`).
+//! * [`Builder`] wraps the engine builder (`start_paused`, the virtual clock of `test-util`, is the
+//!   engine builder's: one paused clock per `block_on` ring, see `time`).
 //!
 //! Differences from tokio:
 //! * tasks are placed on a worker when they are spawned and never migrate (no work stealing);
 //! * `enable_io`/`enable_time` are accepted and ignored: IO and timers are always on;
 //! * `event_interval`, `global_queue_interval`, `max_io_events_per_tick` are accepted and ignored;
-//! * `start_paused(true)` panics in `build` until the engine's virtual clock lands (E5).
+//! * with `test-util`, the paused clock is per `block_on` ring (one per thread that runs `block_on` of
+//!   a current-thread runtime), where tokio has one clock per runtime.
 //!
 //! The thread parker (`blocking_recv`, …) and the per-thread random source (`select!`, `watch`) used
 //! by the vendored code are internal modules here as well.
@@ -43,17 +44,11 @@ cfg_rt! {
     pub struct Builder {
         inner: Engine,
         multi_thread: bool,
-        #[cfg(feature = "test-util")]
-        start_paused: bool,
     }
 
     impl fmt::Debug for Builder {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            let mut d = f.debug_struct("Builder");
-            d.field("inner", &self.inner);
-            #[cfg(feature = "test-util")]
-            d.field("start_paused", &self.start_paused);
-            d.finish()
+            f.debug_struct("Builder").field("inner", &self.inner).finish()
         }
     }
 
@@ -62,8 +57,6 @@ cfg_rt! {
             Builder {
                 inner,
                 multi_thread,
-                #[cfg(feature = "test-util")]
-                start_paused: false,
             }
         }
 
@@ -211,12 +204,14 @@ cfg_rt! {
         }
 
         cfg_test_util! {
-            /// Start the runtime's clock paused (current-thread only, as tokio).
+            /// Start the runtime's clock paused: time only moves with `time::advance` and by
+            /// auto-advance (see [`time`](crate::time)).
             ///
-            /// gk: the engine's virtual clock (E5) has not landed yet, so `build` panics when this is
-            /// `true`; `false` is accepted.
+            /// Current-thread only, as tokio: `build` panics on a multi-thread builder with `true`.
+            /// The clock is per `block_on` ring: each thread that runs `block_on` of the runtime
+            /// gets its own clock, started paused.
             pub fn start_paused(&mut self, start_paused: bool) -> &mut Self {
-                self.start_paused = start_paused;
+                self.inner.start_paused(start_paused);
                 self
             }
         }
@@ -235,14 +230,10 @@ cfg_rt! {
         }
 
         /// Creates the runtime (the multi-thread flavor starts its workers here).
+        ///
+        /// # Panics
+        /// On a multi-thread builder with `start_paused(true)` (`test-util`), as tokio.
         pub fn build(&mut self) -> io::Result<Runtime> {
-            #[cfg(feature = "test-util")]
-            if self.start_paused {
-                panic!(
-                    "tokio shim: `start_paused(true)` needs the engine's virtual clock (E5, task \
-                     E-TIME), which has not landed yet"
-                );
-            }
             self.inner.build()
         }
     }

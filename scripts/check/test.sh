@@ -17,10 +17,10 @@ GK_SHIM_NET_MIN="${GK_SHIM_NET_MIN:-tcp_stream:8 tcp_split:1 tcp_into_split:3 ud
 GK_SHIM_FS_MIN="${GK_SHIM_FS_MIN:-fs_file:18 fs_dir:7 fs_link:5 fs_open_options:8 fs_copy:2 fs_canonicalize_dir:1 fs_try_exists:1 fs_remove_dir_all:1 fs_remove_file:1 fs_rename:1 fs_write:1 fs_shim:10}"
 # The same for the shim's signal tests (one binary each: signal handlers are process-wide).
 GK_SHIM_SIGNAL_MIN="${GK_SHIM_SIGNAL_MIN:-signal_ctrl_c:1 signal_usr1:1 signal_twice:1 signal_drop_recv:1 signal_drop_rt:1 signal_drop_signal:1 signal_multi_rt:1 signal_notify_both:1 signal_realtime:1 signal_shim:5}"
-# The same for the time / io-std tests (tokio 1.54.1's real-clock ports and the shim's own).
-GK_SHIM_TIME_MIN="${GK_SHIM_TIME_MIN:-time_sleep:9 time_timeout:2 time_interval:6 time_rt:4 time_panic:4 time_shim:29 io_std_shim:6}"
+# The same for the time / io-std tests (tokio 1.54.1's ports, paused clock included, and the shim's own).
+GK_SHIM_TIME_MIN="${GK_SHIM_TIME_MIN:-time_sleep:24 time_timeout:7 time_interval:14 time_pause:18 time_rt:4 time_panic:4 time_shim:32 io_std_shim:6}"
 # The same for the shim's task/runtime tests (SH-RT): "<file>:<tests that run, ignored ones excluded>".
-GK_SHIM_RT_MIN="${GK_SHIM_RT_MIN:-rt_smoke:2 rt_blocking_shim:4 rt_local:6 rt_local_shim:6 rt_handle:6 task_abort:8 task_blocking:9 task_id:12 task_join_set:19 task_local:6 task_local_set:18 task_shim:22 task_yield_now:2}"
+GK_SHIM_RT_MIN="${GK_SHIM_RT_MIN:-rt_smoke:2 rt_blocking_shim:4 rt_local:6 rt_local_shim:6 rt_handle:6 task_abort:8 task_blocking:13 task_id:12 task_join_set:23 task_local:6 task_local_set:18 task_shim:22 task_yield_now:2}"
 GK_SHIM_MACROS_MIN="${GK_SHIM_MACROS_MIN:-macros_select:32 macros_join:14 macros_try_join:15 macros_pin:1 macros_test:7 macros_rename_test:3 macros_flavor:8}"
 # The engine's test files that only build with a feature (a feature slip must not give "0 passed"):
 # "<file>:<tests it has>". time_pause needs test-util (in GK_FEATURES); update when it gains tests.

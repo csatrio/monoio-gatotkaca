@@ -12,18 +12,23 @@
 //!   [`MissedTickBehavior`], including `reset`, `reset_immediately`, `reset_after`, `reset_at`,
 //!   `period`, `poll_tick` and the missed-tick behaviours. It runs over the engine's `Sleep`; the only
 //!   local edit is marked `gk:`. The engine's own `Interval` is not re-exported.
-//! * **Shim** (this file): the `test-util` clock functions [`pause`], [`resume`] and [`advance`].
+//! * **Engine, `test-util`**: the clock functions `pause`, `resume` and `advance` (the engine's
+//!   virtual clock, re-exported; `runtime::Builder::start_paused` sets it up).
 //!
 //! # Differences from tokio
 //!
 //! * **Timer granularity.** The engine's timer wheel has a tick of its own (not tokio's 1 ms wheel),
 //!   so a `Sleep` can complete somewhat after its deadline and never before it. Tests should use
 //!   generous bounds on a real clock.
-//! * **No paused clock yet.** The engine has no virtual clock (E5, task E-TIME). With the `test-util`
-//!   feature [`pause`], [`resume`] and [`advance`] exist with tokio's signatures but **panic** with
-//!   `tokio shim: time::pause/resume/advance need the engine's virtual clock (E5, task E-TIME), which
-//!   has not landed yet`, and `runtime::Builder::start_paused(true)` panics in `build`. Tests that
-//!   depend on auto-advancing time cannot run until E5 lands.
+//! * **Paused clock** (`test-util`). As tokio's: while paused, [`Instant::now`] only moves with
+//!   `advance` or by auto-advance (the runtime has nothing to run, a timer is pending: it jumps to
+//!   the timer instead of sleeping; a running `spawn_blocking` closure holds the jump back). It works
+//!   on current-thread runtimes only: `pause` panics on a multi-thread runtime (its workers and its
+//!   `block_on`) and `runtime::Builder::start_paused(true)` panics in `build` there, as tokio. Unlike
+//!   tokio's single clock per runtime, the engine's clock is **per ring**: a current-thread runtime
+//!   whose `block_on` is entered from several threads has one clock per thread, and `pause`,
+//!   `advance` and `start_paused` act on the calling thread's ring. The messages of the engine's
+//!   panics differ from tokio's (their caller locations are the caller's, as tokio).
 
 mod interval;
 pub use interval::{interval, interval_at, Interval, MissedTickBehavior};
@@ -39,27 +44,6 @@ fn safe_delay(duration: Duration) -> Duration {
 }
 
 cfg_test_util! {
-    // gk: the engine has no virtual clock yet (E5, task E-TIME); see the module docs.
-    const NO_CLOCK: &str = "tokio shim: time::pause/resume/advance need the engine's virtual clock (E5, task E-TIME), which has not landed yet";
-
-    /// Pauses time (tokio's `time::pause`). Panics in the shim: the engine's virtual clock (E5) has
-    /// not landed. See the module docs.
-    #[track_caller]
-    pub fn pause() {
-        panic!("{}", NO_CLOCK)
-    }
-
-    /// Resumes time (tokio's `time::resume`). Panics in the shim: the engine's virtual clock (E5) has
-    /// not landed. See the module docs.
-    #[track_caller]
-    pub fn resume() {
-        panic!("{}", NO_CLOCK)
-    }
-
-    /// Advances the paused clock (tokio's `time::advance`). Panics in the shim: the engine's virtual
-    /// clock (E5) has not landed. See the module docs.
-    pub async fn advance(duration: Duration) {
-        let _ = duration;
-        panic!("{}", NO_CLOCK)
-    }
+    // The engine's virtual clock (`monoio::time::clock`): see the module docs.
+    pub use monoio::time::{advance, pause, resume};
 }

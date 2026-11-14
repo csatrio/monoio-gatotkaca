@@ -1,23 +1,25 @@
 //! Adapted from tokio 1.54.1 tests/task_join_set.rs (MIT, Copyright (c) Tokio Contributors).
 //!
 //! Changes: the `cfg` is the shim's features; `try_join_next_with_id` had a stray `tokio_unstable` cfg upstream
-//! (the API it tests is stable), dropped here.
+//! (the API it tests is stable), dropped here. The `start_paused = true` tests run as upstream wrote them.
 //! Ignored (known differences): `join_set_coop` (engine budget opt-in, off in the shim runtime), `spawn_local::panic_in_multi_thread_runtime`
 //! (spawn_local is allowed on any runtime-driving thread).
-//! Skipped: `test_with_sleep`, `abort_tasks`, `task_panics`, `abort_all` (`start_paused = true`: paused clock).
+//! Skipped: none.
 #![warn(rust_2018_idioms)]
 #![allow(clippy::manual_noop_waker)]
 #![cfg(all(
     feature = "rt-multi-thread",
     feature = "macros",
     feature = "sync",
-    feature = "time"
+    feature = "time",
+    feature = "test-util"
 ))]
 
 use futures::future::{pending, FutureExt};
 use std::panic;
 use tokio::sync::oneshot;
 use tokio::task::{JoinSet, LocalSet};
+use tokio::time::Duration;
 
 fn rt() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
@@ -83,6 +85,56 @@ async fn await_receivers_and_assert(receivers: Vec<oneshot::Receiver<()>>) {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn test_with_sleep() {
+    let mut set = JoinSet::new();
+
+    for i in 0..10 {
+        set.spawn(async move { i });
+        assert_eq!(set.len(), 1 + i);
+    }
+    set.detach_all();
+    assert_eq!(set.len(), 0);
+
+    assert!(set.join_next().await.is_none());
+
+    for i in 0..10 {
+        set.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(i as u64)).await;
+            i
+        });
+        assert_eq!(set.len(), 1 + i);
+    }
+
+    let mut seen = [false; 10];
+    while let Some(res) = set.join_next().await.transpose().unwrap() {
+        seen[res] = true;
+    }
+
+    for was_seen in &seen {
+        assert!(was_seen);
+    }
+    assert!(set.join_next().await.is_none());
+
+    // Do it again.
+    for i in 0..10 {
+        set.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(i as u64)).await;
+            i
+        });
+    }
+
+    let mut seen = [false; 10];
+    while let Some(res) = set.join_next().await.transpose().unwrap() {
+        seen[res] = true;
+    }
+
+    for was_seen in &seen {
+        assert!(was_seen);
+    }
+    assert!(set.join_next().await.is_none());
+}
+
 #[tokio::test]
 async fn test_abort_on_drop() {
     let mut set = JoinSet::new();
@@ -126,6 +178,40 @@ async fn alternating() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn abort_tasks() {
+    let mut set = JoinSet::new();
+    let mut num_canceled = 0;
+    let mut num_completed = 0;
+    for i in 0..16 {
+        let abort = set.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(i as u64)).await;
+            i
+        });
+
+        if i % 2 != 0 {
+            // abort odd-numbered tasks.
+            abort.abort();
+        }
+    }
+    loop {
+        match set.join_next().await {
+            Some(Ok(res)) => {
+                num_completed += 1;
+                assert_eq!(res % 2, 0);
+            }
+            Some(Err(e)) => {
+                assert!(e.is_cancelled());
+                num_canceled += 1;
+            }
+            None => break,
+        }
+    }
+
+    assert_eq!(num_canceled, 8);
+    assert_eq!(num_completed, 8);
+}
+
 #[test]
 fn runtime_gone() {
     let mut set = JoinSet::new();
@@ -155,6 +241,61 @@ async fn join_all() {
     for itm in res.into_iter() {
         assert_eq!(itm, 1)
     }
+}
+
+#[cfg(panic = "unwind")]
+#[tokio::test(start_paused = true)]
+async fn task_panics() {
+    let mut set: JoinSet<()> = JoinSet::new();
+
+    let (tx, mut rx) = oneshot::channel();
+    assert_eq!(set.len(), 0);
+
+    set.spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        tx.send(()).unwrap();
+    });
+    assert_eq!(set.len(), 1);
+
+    set.spawn(async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        panic!();
+    });
+    assert_eq!(set.len(), 2);
+
+    let panic = tokio::spawn(set.join_all()).await.unwrap_err();
+    assert!(rx.try_recv().is_err());
+    assert!(panic.is_panic());
+}
+
+#[tokio::test(start_paused = true)]
+async fn abort_all() {
+    let mut set: JoinSet<()> = JoinSet::new();
+
+    for _ in 0..5 {
+        set.spawn(futures::future::pending());
+    }
+    for _ in 0..5 {
+        set.spawn(async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+    }
+
+    // The join set will now have 5 pending tasks and 5 ready tasks.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    set.abort_all();
+    assert_eq!(set.len(), 10);
+
+    let mut count = 0;
+    while let Some(res) = set.join_next().await {
+        if let Err(err) = res {
+            assert!(err.is_cancelled());
+        }
+        count += 1;
+    }
+    assert_eq!(count, 10);
+    assert_eq!(set.len(), 0);
 }
 
 // This ensures that `join_next` works correctly when the coop budget is

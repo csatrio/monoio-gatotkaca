@@ -1,7 +1,7 @@
 //! Shim-specific `tokio::time` checks (not from tokio): `Send`/`Sync`, the `Interval` `reset*` family
 //! and missed tick behaviours on a real clock (short periods, generous bounds), `Instant`, `Sleep`,
-//! `Timeout` and `Elapsed` method parity, and the `test-util` clock functions that panic until the
-//! engine's virtual clock (E5) lands.
+//! `Timeout` and `Elapsed` method parity, and the `test-util` paused clock on the compat runtime
+//! (current-thread only, one clock per `block_on` ring, kept between `block_on` calls).
 #![warn(rust_2018_idioms)]
 #![cfg(all(
     feature = "rt-multi-thread",
@@ -372,37 +372,102 @@ async fn timeout_with_late_completion_wakes_task() {
     assert_eq!(timeout(ms(3000), rx).await.unwrap().unwrap(), 5);
 }
 
-// ===== test-util clock (E5 missing) =====
+// ===== test-util paused clock (the engine's virtual clock, per `block_on` ring) =====
 
-const NO_CLOCK: &str = "tokio shim: time::pause/resume/advance need the engine's virtual clock (E5, task E-TIME), which has not landed yet";
+fn current_thread(paused: bool) -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(paused)
+        .build()
+        .unwrap()
+}
 
 #[test]
-#[should_panic(
-    expected = "tokio shim: time::pause/resume/advance need the engine's virtual clock (E5, task E-TIME), which has not landed yet"
-)]
-fn pause_panics() {
+#[should_panic(expected = "time cannot be frozen from outside the runtime")]
+fn pause_outside_runtime_panics() {
     tokio::time::pause();
 }
 
 #[test]
-#[should_panic(
-    expected = "tokio shim: time::pause/resume/advance need the engine's virtual clock (E5, task E-TIME), which has not landed yet"
-)]
-fn resume_panics() {
-    tokio::time::resume();
-}
-
-#[tokio::test]
-#[should_panic(
-    expected = "tokio shim: time::pause/resume/advance need the engine's virtual clock (E5, task E-TIME), which has not landed yet"
-)]
-async fn advance_panics() {
-    tokio::time::advance(ms(1)).await;
+#[should_panic(expected = "`time::pause()` requires the `current_thread` Tokio runtime")]
+fn start_paused_multi_thread_build_panics() {
+    let _ = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .start_paused(true)
+        .build();
 }
 
 #[test]
-fn pause_message_is_documented() {
-    let r = std::panic::catch_unwind(tokio::time::pause);
-    let msg = *r.unwrap_err().downcast::<String>().unwrap();
-    assert_eq!(msg, NO_CLOCK);
+fn pause_on_multi_thread_panics_in_block_on_and_on_workers() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rt.block_on(async { tokio::time::pause() })
+    }));
+    assert!(r.is_err(), "pause in a multi-thread block_on must panic");
+    let r = rt.block_on(async { tokio::spawn(async { tokio::time::pause() }).await });
+    assert!(r.unwrap_err().is_panic(), "pause on a worker must panic");
+}
+
+#[test]
+fn start_paused_current_thread_auto_advances() {
+    let rt = current_thread(true);
+    let real = std::time::Instant::now();
+    rt.block_on(async {
+        let start = Instant::now();
+        sleep(Duration::from_secs(3600)).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(3600));
+        // A spawned task runs on the same ring, by the same clock.
+        let t = tokio::spawn(async move {
+            sleep(Duration::from_secs(60)).await;
+            Instant::now()
+        });
+        assert_eq!(t.await.unwrap() - start, Duration::from_secs(3660));
+    });
+    assert!(real.elapsed() < Duration::from_secs(30));
+}
+
+#[test]
+fn clock_persists_across_block_on_calls() {
+    let rt = current_thread(true);
+    let t0 = rt.block_on(async {
+        tokio::time::advance(Duration::from_secs(10)).await;
+        Instant::now()
+    });
+    std::thread::sleep(ms(5));
+    let t1 = rt.block_on(async { Instant::now() });
+    assert_eq!(
+        t0, t1,
+        "the ring (and its paused clock) is kept between block_on calls"
+    );
+}
+
+#[test]
+fn pause_resume_on_current_thread() {
+    let rt = current_thread(false);
+    rt.block_on(async {
+        tokio::time::pause();
+        let frozen = Instant::now();
+        std::thread::sleep(ms(5));
+        assert_eq!(Instant::now(), frozen);
+        tokio::time::advance(ms(250)).await;
+        assert_eq!(frozen.elapsed(), ms(250));
+        tokio::time::resume();
+        std::thread::sleep(ms(5));
+        assert!(frozen.elapsed() > ms(250));
+    });
+}
+
+#[test]
+fn start_paused_false_is_real_time() {
+    let rt = current_thread(false);
+    rt.block_on(async {
+        let start = Instant::now();
+        std::thread::sleep(ms(5));
+        assert!(start.elapsed() >= ms(5));
+    });
 }
