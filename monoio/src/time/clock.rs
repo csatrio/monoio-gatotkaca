@@ -268,26 +268,33 @@ mod variant {
         }
     }
 
-    /// Holds auto-advance back while a `spawn_blocking` closure runs (dropped when it returns,
-    /// unwinds, or is dropped without running).
+    /// Holds auto-advance back while a `spawn_blocking` task is pending (dropped once it has
+    /// completed, its `JoinHandle` woken, or when it is dropped without running).
     #[cfg(feature = "sync")]
-    pub(crate) struct InhibitGuard(Clock);
+    pub(crate) struct InhibitGuard(Handle);
 
     #[cfg(feature = "sync")]
     impl InhibitGuard {
         /// Inhibits auto-advance of the current runtime's clock, if it has a timer.
         pub(crate) fn current() -> Option<InhibitGuard> {
             let handle = Handle::try_current()?;
-            let clock = handle.clock().clone();
-            clock.inhibit_auto_advance();
-            Some(InhibitGuard(clock))
+            handle.clock().inhibit_auto_advance();
+            Some(InhibitGuard(handle))
         }
     }
 
     #[cfg(feature = "sync")]
     impl Drop for InhibitGuard {
         fn drop(&mut self) {
-            self.0.allow_auto_advance();
+            let clock = self.0.clock();
+            clock.allow_auto_advance();
+            // As tokio (`BlockingSchedule::release` unparks the driver): the runtime may be
+            // parked on its real-time timeout because auto-advance was held back; wake it so it
+            // jumps now (the remote-waker queue does not lose the wake). Only for a paused clock
+            // (`can_auto_advance` is one atomic load for a clock never paused).
+            if clock.can_auto_advance() {
+                self.0.wake_ring();
+            }
         }
     }
 
@@ -330,7 +337,11 @@ mod variant {
     #[track_caller]
     pub fn pause() {
         let handle = current_timer();
-        handle.clock().pause().unwrap_or_else(|e| panic!("{e}"));
+        // Not `unwrap_or_else(|e| panic!(..))`: a closure would report its own location, not
+        // the caller's (`#[track_caller]`, as tokio).
+        if let Err(e) = handle.clock().pause() {
+            panic!("{e}");
+        }
         crate::time::driver::coarse::mark_stale();
     }
 
@@ -349,7 +360,9 @@ mod variant {
     #[track_caller]
     pub fn resume() {
         let handle = current_timer();
-        handle.clock().resume().unwrap_or_else(|e| panic!("{e}"));
+        if let Err(e) = handle.clock().resume() {
+            panic!("{e}");
+        }
         crate::time::driver::coarse::mark_stale();
     }
 

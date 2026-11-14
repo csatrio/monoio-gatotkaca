@@ -45,10 +45,16 @@ pub struct BlockingTask {
     task: Option<crate::task::Task<NoopScheduler>>,
     /// From [`spawn_blocking_mandatory`]: run even when still queued at shutdown.
     mandatory: bool,
+    /// `test-util`: holds auto-advance of the spawning runtime's paused clock back. Declared
+    /// last, so it is dropped after the task ran (output stored, `JoinHandle` woken) or was
+    /// cancelled in `Drop`, as tokio releases it only once the blocking task is done.
+    #[cfg(feature = "test-util")]
+    _inhibit: Option<crate::time::clock::InhibitGuard>,
 }
 
 // SAFETY: the task inside is a `BlockingFuture`, whose closure and output are `Send`, and
-// whose `NoopScheduler` never touches a runtime: it may be run or dropped on any thread.
+// whose `NoopScheduler` never touches a runtime: it may be run or dropped on any thread. The
+// `test-util` guard is a time-driver handle (`Arc`, used from any thread to wake its ring).
 unsafe impl Send for BlockingTask {}
 
 impl Drop for BlockingTask {
@@ -141,16 +147,6 @@ where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
-    // A paused clock does not auto-advance while the closure runs (as tokio): its result may be
-    // what the runtime waits for. The guard ends with the closure (return, panic or drop).
-    #[cfg(feature = "test-util")]
-    let func = {
-        let guard = crate::time::clock::InhibitGuard::current();
-        move || {
-            let _guard = guard;
-            func()
-        }
-    };
     let fut = BlockingFuture(Some(func));
     let (task, join) = new_task(DEFAULT_THREAD_ID, fut, NoopScheduler);
     crate::runtime::CURRENT.with(|inner| {
@@ -159,6 +155,11 @@ where
             BlockingHandle::Attached(shared) => shared.schedule_task(BlockingTask {
                 task: Some(task),
                 mandatory,
+                // A paused clock does not auto-advance while the task is pending (as tokio):
+                // its result may be what the runtime waits for. The guard ends after the task
+                // completed (return or panic) or was dropped unrun.
+                #[cfg(feature = "test-util")]
+                _inhibit: crate::time::clock::InhibitGuard::current(),
             }),
             BlockingHandle::Empty(BlockingStrategy::ExecuteLocal) => task.run(),
             BlockingHandle::Empty(BlockingStrategy::Panic) => {
@@ -186,6 +187,9 @@ where
     pool.schedule_task(BlockingTask {
         task: Some(task),
         mandatory: false,
+        // Not from a runtime's thread: no clock to hold back.
+        #[cfg(feature = "test-util")]
+        _inhibit: None,
     });
     join
 }

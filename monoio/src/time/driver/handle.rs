@@ -65,7 +65,7 @@ impl Handle {
 
     /// Wakes the runtime that runs this wheel, so it computes its park timeout again: another
     /// thread registered a timer earlier than any it had.
-    pub(super) fn wake_ring(&self) {
+    pub(crate) fn wake_ring(&self) {
         // Under loom only counted: the models' wheels belong to no runtime, and the wake would
         // reach for the thread's runtime context (plain thread-locals, which loom does not model).
         #[cfg(loom)]
