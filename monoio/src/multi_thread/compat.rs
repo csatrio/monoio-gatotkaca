@@ -48,6 +48,15 @@
 //!   [`crate::spawn`].
 //! - Timers are always enabled (`enable_io`/`enable_time` are accepted and ignored); each ring
 //!   is `RuntimeBuilder::<IoUringDriver>::new().enable_timer()`.
+//! - **Paused clock** (feature `test-util`): the clock is per ring, as everywhere in the engine
+//!   (see `time::pause`). A current-thread runtime may pause it (`Builder::start_paused` or
+//!   `time::pause` inside `block_on`); a multi-thread runtime may not, as in tokio:
+//!   `start_paused(true)` panics in [`Builder::build`] and `time::pause` panics on its workers and
+//!   in its `block_on`. Unlike tokio, whose runtime has a single clock, a current-thread runtime
+//!   whose `block_on` runs on several threads has one clock per thread (one per `block_on`
+//!   ring): `start_paused(true)` pauses each of them when its ring is built, `pause`/`advance`
+//!   act on the calling thread's ring only, and a task runs by the clock of the ring that runs
+//!   it.
 
 use std::{
     cell::{Cell, RefCell},
@@ -124,6 +133,9 @@ pub struct Builder {
     max_blocking_threads: usize,
     keep_alive: Option<Duration>,
     name: Option<String>,
+    /// [`Builder::start_paused`].
+    #[cfg(feature = "test-util")]
+    start_paused: bool,
 }
 
 impl fmt::Debug for Builder {
@@ -152,6 +164,8 @@ impl Builder {
             max_blocking_threads: 512,
             keep_alive: None,
             name: None,
+            #[cfg(feature = "test-util")]
+            start_paused: false,
         }
     }
 
@@ -296,8 +310,31 @@ impl Builder {
         self
     }
 
+    /// Start the clock of the runtime paused (tokio's `Builder::start_paused`): time only moves
+    /// with `time::advance` and by auto-advance, see `time::pause`. Current-thread runtimes only:
+    /// [`build`](Self::build) panics on a multi-thread builder with `true`, as tokio. Each
+    /// `block_on` ring starts paused (see the [module docs](self) on one clock per ring).
+    #[cfg(feature = "test-util")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "test-util")))]
+    pub fn start_paused(&mut self, start_paused: bool) -> &mut Self {
+        self.start_paused = start_paused;
+        self
+    }
+
     /// Start the runtime: the multi-thread flavor starts its workers here.
+    ///
+    /// # Panics
+    /// With `test-util`, on a multi-thread builder with [`start_paused(true)`](Self::start_paused)
+    /// (tokio's message).
     pub fn build(&mut self) -> io::Result<Runtime> {
+        #[cfg(feature = "test-util")]
+        if self.start_paused && self.flavor == RuntimeFlavor::MultiThread {
+            // tokio's `Clock::new` panics with the message of its `pause`.
+            panic!(
+                "`time::pause()` requires the `current_thread` Tokio runtime. \
+                 This is the default Runtime used by `#[tokio::test]."
+            );
+        }
         match self.flavor {
             RuntimeFlavor::CurrentThread => self.build_current(),
             RuntimeFlavor::MultiThread => self.build_multi(),
@@ -335,7 +372,7 @@ impl Builder {
             flavor: self.flavor,
             closed: AtomicBool::new(false),
             pool: Mutex::new(pool),
-            template: Mutex::new(template()),
+            template: Mutex::new(self.template()),
             park: self.park_hooks(),
             name: self.name.clone(),
             kind,
@@ -374,7 +411,8 @@ impl Builder {
         );
 
         let name = self.thread_name.clone();
-        let mut b = template()
+        let mut b = self
+            .template()
             .multi_thread()
             .worker_threads(n)
             .thread_name_fn(move |_| name())
@@ -422,9 +460,19 @@ impl Builder {
     }
 }
 
-/// Every ring of a compat runtime: the default ring with the timer.
-fn template() -> RuntimeBuilder<Drv> {
-    RuntimeBuilder::<IoUringDriver>::new().enable_timer()
+impl Builder {
+    /// Every ring of a compat runtime: the default ring with the timer. With `test-util`, the
+    /// rings of a current-thread runtime start paused if asked; those of a multi-thread runtime
+    /// (its `block_on` rings; the workers' are also set by `multi_thread`) cannot be paused.
+    fn template(&self) -> RuntimeBuilder<Drv> {
+        let b = RuntimeBuilder::<IoUringDriver>::new().enable_timer();
+        #[cfg(feature = "test-util")]
+        let b = match self.flavor {
+            RuntimeFlavor::CurrentThread => b.start_paused(self.start_paused),
+            RuntimeFlavor::MultiThread => b.disable_pausing(),
+        };
+        b
+    }
 }
 
 // ===== shared state =====
