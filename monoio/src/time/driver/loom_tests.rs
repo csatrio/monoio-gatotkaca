@@ -377,3 +377,70 @@ fn poll_while_pending() {
         check_last_waker(&new_counts, own_new);
     });
 }
+
+/// 7. The wheel's runtime is dropped (`Handle::shutdown`) while the owner drops its polled entry
+///    on its (foreign) thread: the sweep never uses the entry after the drop unlinked it (that
+///    would take or wake the waker the drop already dropped: a double release), the waker is
+///    woken at most once, and the wheel ends empty.
+#[test]
+fn shutdown_races_drop() {
+    loom::model(|| {
+        let handle = Handle::for_model(RING, START);
+        let mut slot = Box::new(ManuallyDrop::new(TimerEntry::new(handle.clone())));
+        // SAFETY: the entry stays in the box, which is neither moved nor freed before the end
+        // of the model, after its drop.
+        let mut entry = unsafe { Pin::new_unchecked(&mut **slot) };
+        entry.as_mut().set_tick_for_test(DUE);
+        let counts = Arc::new(Counts::default());
+        let own = counting_waker(&counts);
+        assert!(poll(entry.as_mut(), &own).is_pending());
+
+        let wheel = {
+            let handle = handle.clone();
+            thread::spawn(move || handle.shutdown())
+        };
+        // SAFETY: dropped once; not used again (the box only keeps the memory).
+        unsafe { ManuallyDrop::drop(&mut *slot) };
+        wheel.join().unwrap();
+
+        assert!(wheel_is_empty(&handle));
+        assert!(counts.wakes.load(SeqCst) <= 1);
+        drop(slot);
+        check_last_waker(&counts, own);
+    });
+}
+
+/// 8. The wheel's runtime is dropped while the owner polls its registered entry in place on its
+///    (foreign) thread: either the poll came first (its waker is stored, and the sweep takes and
+///    wakes it, once), or it sees the runtime gone and panics; it never stores a waker that
+///    nothing will wake. The entry stays registered at its tick (a later move to another
+///    runtime fires it there) and holds no waker.
+#[test]
+fn shutdown_races_poll() {
+    loom::model(|| {
+        let (handle, mut entry) = registered_entry();
+        let counts = Arc::new(Counts::default());
+        let own = counting_waker(&counts);
+
+        let wheel = {
+            let handle = handle.clone();
+            thread::spawn(move || handle.shutdown())
+        };
+        let res =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| poll(entry.as_mut(), &own)));
+        wheel.join().unwrap();
+
+        let wakes = counts.wakes.load(SeqCst);
+        match res {
+            Ok(Poll::Pending) => assert_eq!(wakes, 1, "the stored waker was not woken"),
+            Ok(Poll::Ready(())) => panic!("fired without a fire"),
+            Err(_) => assert_eq!(wakes, 0, "woken although the poll stored no waker"),
+        }
+        assert!(!entry.has_waker(), "a waker stayed in the gone wheel");
+        assert!(entry.is_registered());
+        assert_eq!(entry.scheduled_tick(), Some(DUE));
+        drop(entry);
+        assert!(wheel_is_empty(&handle));
+        check_last_waker(&counts, own);
+    });
+}

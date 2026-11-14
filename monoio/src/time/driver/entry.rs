@@ -686,6 +686,12 @@ impl TimerEntry {
         let mut earlier = false;
         let (res, old) = {
             let mut wheel = self.driver.lock();
+            if waits && self.driver.is_gone() {
+                // The runtime went away after the check above, and its drop took the wakers
+                // out: a waker stored now would never be woken. Panic as above.
+                drop(wheel);
+                Handle::panic_gone();
+            }
             if let Some(deadline) = register {
                 if self.inner().state() == STATE_INIT {
                     let tick = match self.inner().cached_when() {
@@ -762,6 +768,18 @@ impl TimerHandle {
                 Err(tick)
             }
         }
+    }
+
+    /// Takes the waker out of the entry, which stays registered as it is (for the driver's
+    /// drop: nothing advances the wheel any more). Wake or drop it only after the wheel is
+    /// released.
+    ///
+    /// SAFETY: The handle must be valid (the entry is linked into the wheel), the caller must
+    /// hold the wheel's lock, and no owner may be local to the wheel (its runtime is not
+    /// running): a local owner touches the waker without the lock, a foreign one only under it.
+    pub(super) unsafe fn take_waker(&self) -> Option<Waker> {
+        // SAFETY: see above; nothing else uses the cell while the reference lives.
+        unsafe { self.inner.as_ref().waker.with_mut(|w| (*w).take()) }
     }
 
     /// Fires the timer if it is registered (or deregisters it silently if it is disarmed), see

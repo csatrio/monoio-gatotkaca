@@ -222,6 +222,14 @@ impl Level {
         }
     }
 
+    /// Calls `f` on every entry of this level; each stays in its slot (popped and pushed back,
+    /// in the same order), so `occupied` does not change.
+    pub(crate) fn for_each_entry(&mut self, f: &mut impl FnMut(&TimerHandle)) {
+        for list in self.slot.iter_mut() {
+            for_each_in(list, f);
+        }
+    }
+
     pub(crate) fn take_slot(&mut self, slot: usize) -> EntryList {
         self.occupied &= !occupied_bit(slot);
 
@@ -235,6 +243,16 @@ impl fmt::Debug for Level {
             .field("occupied", &self.occupied)
             .finish()
     }
+}
+
+/// Calls `f` on every entry of `list`, which ends with the same entries in the same order.
+pub(super) fn for_each_in(list: &mut EntryList, f: &mut impl FnMut(&TimerHandle)) {
+    let mut kept = EntryList::new();
+    while let Some(item) = list.pop_back() {
+        f(&item);
+        kept.push_front(item);
+    }
+    *list = kept;
 }
 
 fn occupied_bit(slot: usize) -> u64 {

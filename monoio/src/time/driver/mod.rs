@@ -497,10 +497,48 @@ impl Handle {
 }
 
 impl<D: 'static> Drop for TimeDriver<D> {
+    /// Runs before the wrapped driver (`park`) drops, so the IO driver is still there for what
+    /// the tasks dropped here own. See `Handle::shutdown`.
     fn drop(&mut self) {
-        // Timers still registered here can only fire after they moved to another runtime's
-        // wheel (see `TimerEntry::localize`).
-        self.handle.get().gone.store(true, Relaxed);
+        self.handle.shutdown();
+    }
+}
+
+impl Handle {
+    /// The driver's drop: the wheel's runtime is gone.
+    ///
+    /// Every entry still registered here gives up its waker, which is woken with this runtime's
+    /// wakes dropped (`task::drop_wakes_of`, as in the IO driver's drain): a task parked only on
+    /// a timer is held by nothing else, so its last reference goes and with it the task's
+    /// future, its `Sleep`s and what it owns (issue #63: before, the entry kept the waker, the
+    /// waker the task, the task the entry). A waker of another runtime's task is woken as
+    /// usual: polled again, its timer moves to that runtime's wheel or panics (see `entry.rs`,
+    /// "Threads"), it does not wait forever.
+    ///
+    /// The entries stay registered at their ticks (only their wakers are taken), so a `Sleep`
+    /// or an armed `Deadline` that moves to another runtime later still fires there on time.
+    /// `gone` is set under the wheel's lock: an owner polling in place on another thread
+    /// re-checks it under the same lock, so it cannot store a waker after this sweep.
+    pub(self) fn shutdown(&self) {
+        let inner = self.get();
+        let wakers = {
+            let mut wheel = inner.wheel.lock();
+            inner.gone.store(true, Relaxed);
+            let mut wakers = Vec::new();
+            wheel.for_each_entry(|entry| {
+                // SAFETY: linked into this wheel, which is locked. No owner is local: an owner
+                // is local only inside this runtime's `block_on` (its ring is current there),
+                // and the runtime is being dropped (the loom models' wheels have no runtime).
+                if let Some(waker) = unsafe { entry.take_waker() } {
+                    wakers.push(waker);
+                }
+            });
+            wakers
+        };
+        // No lock or borrow is held: a task dropped here drops its `TimerEntry`, which unlinks
+        // itself from this wheel under its lock. The deferred task drops run at the end of the
+        // scope.
+        crate::task::drop_wakes_of(inner.ring, || wakers.into_iter().for_each(Waker::wake));
     }
 }
 

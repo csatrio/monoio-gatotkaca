@@ -434,13 +434,11 @@ fn op_future_outliving_its_runtime() {
     );
 }
 
-/// 7. Informational, I3/I4 through the timer wheel: a task parked on a one hour `sleep`
-///    holding a `TcpStream`. A leak here would come from the timer, not from the ring drain.
-///    Ignored: it fails (the stream's fd stays open): the timer entry keeps the task's waker,
-///    the task keeps the `Sleep` and the entry, and dropping the wheel does not take the
-///    wakers out, so the cycle is never broken.
+/// 7. I3/I4 through the timer wheel: a task parked on a one hour `sleep` holding a
+///    `TcpStream`. Only the timer entry keeps the task's waker (and the task keeps the `Sleep`
+///    and its entry): the time driver's drop takes the wakers out of its wheel and wakes them
+///    with the runtime's wakes dropped, so the task and its stream go (issue #63).
 #[test]
-#[ignore = "known leak through the timer wheel (not the ring drain), see the doc comment"]
 fn task_parked_on_sleep_holding_stream() {
     let _serial = serial();
     let (base, after, took) = on_thread(|| {

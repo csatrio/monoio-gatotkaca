@@ -162,6 +162,15 @@ impl Wheel {
         }
     }
 
+    /// Calls `f` on every entry linked into the wheel (its slots and the pending list). The
+    /// entries stay where they are.
+    pub(crate) fn for_each_entry(&mut self, mut f: impl FnMut(&TimerHandle)) {
+        for level in self.levels.iter_mut() {
+            level.for_each_entry(&mut f);
+        }
+        level::for_each_in(&mut self.pending, &mut f);
+    }
+
     /// Instant at which to poll
     pub(crate) fn poll_at(&self) -> Option<u64> {
         self.next_expiration().map(|expiration| expiration.deadline)

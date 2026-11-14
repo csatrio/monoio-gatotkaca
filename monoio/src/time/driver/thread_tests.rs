@@ -270,3 +270,47 @@ fn timer_of_a_gone_runtime_fires_on_another_runtime() {
             .expect("fired on the new runtime");
     });
 }
+
+/// Timers polled on runtime A, with wakers held outside A's tasks, when A is dropped: the drop
+/// takes the wakers out of the wheel and wakes them (issue #63), and leaves each entry
+/// registered at its tick, so on runtime B the `Sleep` fires at its deadline (not earlier) and
+/// the armed `Deadline` still expires.
+#[test]
+fn polled_timers_of_a_dropped_runtime_keep_their_deadlines() {
+    struct Count(AtomicUsize);
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let count = Arc::new(Count(AtomicUsize::new(0)));
+    let waker = Waker::from(count.clone());
+    let start = StdInstant::now();
+    let (mut s, mut d) = runtime().block_on(async {
+        let mut s = Box::pin(sleep(Duration::from_millis(60)));
+        let mut d = Box::pin(Deadline::new());
+        d.as_mut().arm(Duration::from_millis(60));
+        let mut cx = Context::from_waker(&waker);
+        assert!(s.as_mut().poll(&mut cx).is_pending());
+        assert!(d.as_mut().poll_expired(&mut cx).is_pending());
+        (s, d)
+    });
+    // A is gone: both wakers were woken once and are no longer in the entries.
+    assert_eq!(count.0.load(Ordering::SeqCst), 2);
+    assert_eq!(Arc::strong_count(&count), 2, "a waker stayed in A's wheel");
+    assert!(!s.is_elapsed());
+    assert!(d.is_armed() && !d.is_expired());
+    runtime().block_on(async move {
+        crate::time::timeout(Duration::from_secs(5), s.as_mut())
+            .await
+            .expect("the sleep fired on the new runtime");
+        assert!(start.elapsed() >= Duration::from_millis(60), "fired early");
+        crate::time::timeout(
+            Duration::from_secs(5),
+            poll_fn(|cx| d.as_mut().poll_expired(cx)),
+        )
+        .await
+        .expect("the deadline expired on the new runtime");
+        assert!(wheel_is_empty());
+    });
+}

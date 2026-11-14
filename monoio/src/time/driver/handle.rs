@@ -42,12 +42,25 @@ impl Handle {
     /// For timers used on a thread that runs no timer-enabled runtime (in place).
     #[track_caller]
     pub(super) fn assert_running(&self) {
-        if self.inner.gone.load(std::sync::atomic::Ordering::Relaxed) {
-            panic!(
-                "the runtime of this timer is gone, and this thread runs no timer-enabled \
-                 runtime to move it to"
-            );
+        if self.is_gone() {
+            Self::panic_gone();
         }
+    }
+
+    /// The panic of `assert_running`.
+    #[cold]
+    #[track_caller]
+    pub(super) fn panic_gone() -> ! {
+        panic!(
+            "the runtime of this timer is gone, and this thread runs no timer-enabled runtime \
+             to move it to"
+        );
+    }
+
+    /// Whether the runtime of this wheel is gone. Stored under the wheel's lock (see the
+    /// driver's drop): read under it, it orders against the drop's waker sweep.
+    pub(super) fn is_gone(&self) -> bool {
+        self.inner.gone.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Wakes the runtime that runs this wheel, so it computes its park timeout again: another
