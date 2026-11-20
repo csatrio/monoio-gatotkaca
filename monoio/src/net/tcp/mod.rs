@@ -22,7 +22,7 @@ mod zero_copy;
 pub use crate::driver::op::{
     recv_multi::RecvBundleStream,
     send_recv::{PairResult, SendThenRecv, SendThenRecvFixed},
-    send_zc::{SendZcFuture, ZcPending},
+    send_zc::{SendZcFuture, ZcPending, MAX_ZC_LEN},
 };
 #[cfg(feature = "bytes")]
 pub use bytes_zc::WriteBytesZc;

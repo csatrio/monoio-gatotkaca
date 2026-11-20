@@ -17,7 +17,7 @@ pub use listener_config::ListenerOpts as ListenerConfig;
 pub use reuseport::{attach_reuseport_cbpf_cpu, bind_per_core};
 pub use tcp::{
     zc_worthwhile, PairResult, SendThenRecv, SendThenRecvFixed, TcpConnectOpts, TcpListener,
-    TcpStream, ZC_MIN_LEN,
+    TcpStream, MAX_ZC_LEN, ZC_MIN_LEN,
 };
 pub use unix::{Pipe, UnixDatagram, UnixListener, UnixStream};
 

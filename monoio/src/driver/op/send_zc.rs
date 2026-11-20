@@ -34,6 +34,11 @@ use crate::{
 #[allow(deprecated)]
 const NOSIGNAL: i32 = libc::MSG_NOSIGNAL;
 
+/// Longest single `SEND_ZC` (Z1-HARDEN, M4): the SQE length is a `u32`, and Linux caps one send
+/// at `MAX_RW_COUNT` (`INT_MAX` rounded down to a page) anyway. A longer buffer sends at most
+/// this many bytes per op and reports the short count.
+pub const MAX_ZC_LEN: usize = (i32::MAX as usize) & !4095;
+
 /// `IORING_SEND_ZC_REPORT_USAGE` (Linux 6.2): the notification CQE says in its result whether
 /// the kernel had to copy the data after all (`IORING_NOTIF_USAGE_ZC_COPIED`, counted by
 /// [`zero_copy_usage`](crate::driver::zero_copy_usage)).
@@ -103,7 +108,10 @@ impl<T: IoBuf> OpAble for SendZcBuf<T> {
     const KIND: OpKind = OpKind::ZeroCopy;
 
     fn uring_op(&mut self) -> io_uring::squeue::Entry {
-        let (ptr, len) = (self.buf.read_ptr(), self.buf.bytes_init() as _);
+        // The SQE length is a `u32`: an unclamped 4 GiB buffer would send 0 bytes. Longer
+        // buffers send at most `MAX_ZC_LEN` and report that short count, like `write`.
+        let len = self.buf.bytes_init().min(MAX_ZC_LEN) as u32;
+        let ptr = self.buf.read_ptr();
         sqe_fd!(self.fd, |fd| opcode::SendZc::new(fd, ptr, len)
             .buf_index(self.buf_index)
             .flags(NOSIGNAL)

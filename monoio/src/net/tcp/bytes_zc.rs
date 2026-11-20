@@ -92,6 +92,11 @@ impl Drop for Post {
 /// The future of [`TcpStream::write_bytes_zc`]: resolves to the number of bytes sent (it may be
 /// fewer than the buffer holds, like `write`) or the error.
 ///
+/// An error that carries an OS error code (`raw_os_error()` is `Some`) came from the kernel
+/// (the CQE or the submission) and means nothing was sent: on a stream socket a send that failed
+/// after partial progress reports its count instead. An error without one ("the runtime was
+/// dropped ...") means the result is unknown: some or all of the bytes may be on the wire.
+///
 /// `Send`, `Sync`, `Unpin` and `'static`. The SQE is pushed when `write_bytes_zc` is called;
 /// dropping this future does not cancel the send ([`cancel`](Self::cancel) does), and the
 /// buffer stays alive until the kernel released it.
@@ -168,7 +173,8 @@ impl TcpStream {
     /// Clone the `Bytes` first if you need it afterwards (a cheap reference count).
     ///
     /// Like `write`, it may send fewer bytes than `buf` holds; send the rest with
-    /// `buf.slice(n..)`. Zero-copy pays off from about [`ZC_MIN_LEN`](super::ZC_MIN_LEN)
+    /// `buf.slice(n..)`. One call sends at most [`MAX_ZC_LEN`](super::MAX_ZC_LEN) bytes (just
+    /// under 2 GiB; the SQE length is a `u32`): a longer `buf` resolves to that short count. Zero-copy pays off from about [`ZC_MIN_LEN`](super::ZC_MIN_LEN)
     /// (16 KiB): use [`zc_worthwhile`](super::zc_worthwhile) to choose.
     ///
     /// The SQE is pushed when this is called, so sends issued one after another keep their
