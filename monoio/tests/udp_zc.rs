@@ -858,11 +858,10 @@ fn eager_send_leaves_before_a_later_direct_send() {
             ..Default::default()
         };
         for round in 0..20u8 {
-            let fut = a.send_msg_zc_eager(
-                VecBuf::from(vec![payload(3000, round)]),
-                Some(rx_addr),
-                cmsg,
-            );
+            let bufs = VecBuf::from(vec![payload(3000, round)]);
+            let Ok(fut) = a.send_msg_zc_eager(bufs, Some(rx_addr), cmsg) else {
+                panic!("not submitted");
+            };
             let small = [0xEEu8; 10];
             let sa = socket2::SockAddr::from(rx_addr);
             // SAFETY: `small` and `sa` are live for the call; the fd is `a`'s open socket.
@@ -908,7 +907,9 @@ fn eager_send_outlives_its_socket() {
             segment_size: Some(1250),
             ..Default::default()
         };
-        let fut = a.send_msg_zc_eager(bufs, Some(b_addr), cmsg);
+        let Ok(fut) = a.send_msg_zc_eager(bufs, Some(b_addr), cmsg) else {
+            panic!("not submitted");
+        };
         drop(a);
         let (r, bufs) = fut.await;
         assert_eq!(r.unwrap(), 20_000);
@@ -919,4 +920,21 @@ fn eager_send_outlives_its_socket() {
         assert_eq!(r.unwrap().0, 1250);
         assert_eq!(&got[..1250], &payload(20_000, 3)[..1250]);
     });
+}
+
+/// Outside of a runtime nothing is submitted: the buffers come straight back with the error.
+#[test]
+fn eager_send_outside_a_runtime_hands_the_buffers_back() {
+    let a = UdpSocket::from_std(std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();
+    let drops = Rc::new(Cell::new(0));
+    let bufs = TrackedVecs::new(vec![payload(100, 1)], drops.clone());
+    let Err((e, bufs)) =
+        a.send_msg_zc_eager(bufs, Some(a.local_addr().unwrap()), UdpCmsg::default())
+    else {
+        panic!("submitted outside of a runtime");
+    };
+    assert_eq!(e.kind(), io::ErrorKind::Other, "{e}");
+    assert_eq!(drops.get(), 0);
+    drop(bufs);
+    assert_eq!(drops.get(), 1);
 }

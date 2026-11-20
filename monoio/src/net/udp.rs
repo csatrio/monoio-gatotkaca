@@ -313,36 +313,35 @@ impl UdpSocket {
     /// with it and with direct `sendmsg(2)` calls on the same socket leave in call order (unless
     /// the kernel has to wait for socket buffer space). Costs one `io_uring_enter` per call.
     ///
-    /// The future borrows nothing (`'static`); it resolves after the notification CQE, like
-    /// `send_msg_zc`, and dropping it keeps the buffers until the kernel released them. Outside
-    /// of a runtime it resolves to an error (`ErrorKind::Other`) with the buffers, sending
-    /// nothing.
+    /// `Ok` holds a future that borrows nothing (`'static`, so the socket may go first: the op
+    /// holds the fd) and resolves after the notification CQE, like `send_msg_zc`, with the
+    /// result of the send and the buffers; dropping it keeps the buffers until the kernel
+    /// released them. `Err` means that nothing was submitted and hands the buffers back:
+    /// outside of a monoio runtime (`ErrorKind::Other`), `EDESTADDRREQ` (see `send_msg_zc`), or
+    /// a full submission queue.
+    #[allow(clippy::type_complexity)]
     pub fn send_msg_zc_eager<T: crate::buf::IoVecBuf>(
         &self,
         bufs: T,
         dst: Option<SocketAddr>,
         cmsg: UdpCmsg,
-    ) -> impl std::future::Future<Output = crate::BufResult<usize, T>> + 'static {
-        let submitted = if !crate::driver::CURRENT.is_set() {
-            Err((
+    ) -> Result<
+        impl std::future::Future<Output = crate::BufResult<usize, T>> + 'static,
+        (io::Error, T),
+    > {
+        if !crate::driver::CURRENT.is_set() {
+            return Err((
                 io::Error::other("send_msg_zc_eager outside of a monoio runtime"),
                 bufs,
-            ))
-        } else {
-            match self.udp_ctrl(dst, cmsg) {
-                Ok(ctrl) => Op::send_msg_zc_udp(self.fd.clone(), bufs, dst, &ctrl),
-                Err(e) => Err((e, bufs)),
-            }
+            ));
+        }
+        let ctrl = match self.udp_ctrl(dst, cmsg) {
+            Ok(ctrl) => ctrl,
+            Err(e) => return Err((e, bufs)),
         };
-        if submitted.is_ok() {
-            crate::driver::ring::flush_current();
-        }
-        async move {
-            match submitted {
-                Ok(op) => op.result().await,
-                Err((e, bufs)) => (Err(e), bufs),
-            }
-        }
+        let op = Op::send_msg_zc_udp(self.fd.clone(), bufs, dst, &ctrl)?;
+        crate::driver::ring::flush_current();
+        Ok(op.result())
     }
 
     /// The control messages of a zero-copy send, resolved to the socket family.
