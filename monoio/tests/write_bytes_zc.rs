@@ -498,3 +498,163 @@ fn runtime_drop_without_reader_is_bounded() {
         drop(peer);
     });
 }
+
+/// How many entries of this process's fd table point at the socket with inode `ino`.
+fn fd_links_to(ino: u64) -> usize {
+    let target = format!("socket:[{ino}]");
+    std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(|e| std::fs::read_link(e.ok()?.path()).ok())
+        .filter(|l| l.as_os_str() == target.as_str())
+        .count()
+}
+
+fn socket_inode(fd: i32) -> u64 {
+    // SAFETY: `fd` is open; `st` is a valid out-pointer.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    assert_eq!(unsafe { libc::fstat(fd, &mut st) }, 0);
+    st.st_ino
+}
+
+/// 7. `WriteBytesZc::cancel` on a send that waits for socket buffer space. The sender's send
+///    buffer (64 KiB) is filled with plain copying sends (they pin nothing), the peer (4 KiB
+///    receive buffer) does not read; then a 1 MiB `write_bytes_zc` waits for space: still
+///    pending after 200 ms. `cancel()` (from this thread, or from another std thread) makes it
+///    resolve within 3 s to `ECANCELED`, or `Ok(n)` with `n < len`. Then the stream is
+///    dropped: with nothing of the op left in the kernel, the socket's fd is closed within 3 s
+///    (no `/proc/self/fd` link to its inode). After the peer drained, the owner is dropped and
+///    the peer read the filler followed by a prefix of the payload, then EOF.
+async fn cancel_pending_send(cross_thread: bool) {
+    const FILL: u8 = 0xAA;
+    let (client, peer) = slow_pair(64 * 1024);
+    client.set_nonblocking(true).unwrap();
+    let mut filled = 0;
+    {
+        use std::io::Write;
+        let chunk = [FILL; 16 * 1024];
+        let mut client = &client;
+        loop {
+            match client.write(&chunk) {
+                Ok(k) => filled += k,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("filling the socket: {e}"),
+            }
+            assert!(filled < 64 * MIB, "the socket does not fill up");
+        }
+    }
+    let ino = socket_inode(client.as_raw_fd());
+    let client = TcpStream::from_std(client).unwrap();
+    let data = payload(MIB);
+    let (bytes, dropped) = tracked(data.clone());
+    monoio::reset_driver_stats();
+
+    let mut fut = client.write_bytes_zc(bytes);
+    hold_for(Duration::from_millis(200), || {
+        if (&mut fut).now_or_never().is_some() {
+            return Err("the send completed on a full socket".into());
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(!dropped.load(Ordering::SeqCst));
+    assert_eq!(monoio::driver_stats().zc_sends, 1);
+
+    if cross_thread {
+        std::thread::scope(|s| {
+            s.spawn(|| fut.cancel());
+        });
+    } else {
+        fut.cancel();
+    }
+    let res = monoio::time::timeout(Duration::from_secs(3), &mut fut)
+        .await
+        .expect("the cancelled send did not resolve within 3 s");
+    let sent = match res {
+        Err(ref e) => {
+            assert_eq!(e.raw_os_error(), Some(libc::ECANCELED), "{e:?}");
+            0
+        }
+        Ok(n) => {
+            assert!(n < data.len(), "cancelled send reported all {n} bytes");
+            n
+        }
+    };
+    eprintln!("cancel (cross_thread = {cross_thread}): filled {filled}, result {res:?}");
+
+    drop(client);
+    // Bytes the cancelled send queued pin the op (and the fd) until the peer read them: drain
+    // first in that case. With nothing queued, the socket must close without the peer.
+    let rx = (sent > 0).then(|| read_to_eof_on_thread(peer.try_clone().unwrap(), Duration::ZERO));
+    let closed = wait_until(Duration::from_secs(3), || fd_links_to(ino) == 0).await;
+    assert!(
+        closed,
+        "socket fd still open 3 s after the stream drop (sent = {sent}): {:?}",
+        monoio::driver_stats()
+    );
+    let rx = rx.unwrap_or_else(|| read_to_eof_on_thread(peer, Duration::ZERO));
+
+    let ok = wait_until(Duration::from_secs(5), || dropped.load(Ordering::SeqCst)).await;
+    assert!(ok, "owner not dropped: {:?}", monoio::driver_stats());
+    let mut got = None;
+    let done = wait_until(Duration::from_secs(10), || {
+        got = got.take().or_else(|| rx.try_recv().ok());
+        got.is_some()
+    })
+    .await;
+    assert!(done, "the peer did not finish draining");
+    let (received, eof) = got.unwrap();
+    assert!(eof, "no EOF after the stream drop");
+    assert_eq!(
+        received.len(),
+        filled + sent,
+        "filled {filled}, sent {sent}"
+    );
+    assert!(received[..filled].iter().all(|&b| b == FILL));
+    assert_eq!(received[filled..], data[..sent]);
+    let s = monoio::driver_stats();
+    assert_eq!((s.zc_sends, s.zc_notifs), (1, 1), "{s:?}");
+}
+
+#[monoio::test(timer_enabled = true)]
+async fn cancel_pending_send_same_thread() {
+    cancel_pending_send(false).await;
+}
+
+#[monoio::test(timer_enabled = true)]
+async fn cancel_pending_send_from_other_thread() {
+    cancel_pending_send(true).await;
+}
+
+/// 8. `cancel()` once the result is known is a no-op: the future still returns `Ok(len)`, and
+///    a `cancel()` after the result was taken does nothing either. The buffer goes at the
+///    notification as usual.
+#[monoio::test(timer_enabled = true)]
+async fn cancel_after_result_is_noop() {
+    let (client, mut server) = tcp_pair().await;
+    let data = payload(64 * 1024);
+    let (bytes, dropped) = tracked(data.clone());
+    monoio::reset_driver_stats();
+
+    let mut fut = client.write_bytes_zc(bytes);
+    let known = wait_until(Duration::from_secs(5), || {
+        format!("{fut:?}").contains("Done")
+    })
+    .await;
+    assert!(known, "no send result within 5 s: {fut:?}");
+    fut.cancel();
+    let res = monoio::time::timeout(Duration::from_secs(1), &mut fut)
+        .await
+        .expect("a known result was not returned");
+    assert_eq!(res.unwrap(), data.len());
+    fut.cancel();
+
+    assert_eq!(read_n(&mut server, data.len()).await, data);
+    let ok = wait_until(Duration::from_secs(5), || {
+        dropped.load(Ordering::SeqCst) && monoio::driver_stats().zc_notifs == 1
+    })
+    .await;
+    let s = monoio::driver_stats();
+    assert!(ok, "dropped={} {s:?}", dropped.load(Ordering::SeqCst));
+    assert_eq!(s.zc_sends, 1, "{s:?}");
+}
