@@ -33,9 +33,13 @@
 //!   `block_on` (the next one takes over when it returns; a `block_on` whose future is ready
 //!   takes none). Tasks stay on the thread that first ran them, the one that spawned or drained
 //!   them (unlike tokio, whose single core moves between threads): such a task on thread B runs
-//!   only while B is inside a `block_on` of the runtime. If the runtime shuts down meanwhile,
-//!   the task is cancelled at B's next compat `block_on` (or dropped uncancelled when B exits);
-//!   if B is inside its `block_on` then, the task runs until that `block_on` returns.
+//!   only while B is inside a `block_on` of the runtime. A shutdown cancels such a task on
+//!   B's ring, never from another thread (B's ring owns it), so it is cancelled when B can
+//!   (#60): if B is inside a `block_on` of the runtime, at that `block_on`'s next poll (the
+//!   shutdown wakes it); if that `block_on` returns first, before it returns; if B is not inside
+//!   one, at B's next compat `block_on` (of any compat runtime) or when B exits (its ring is
+//!   dropped with its thread-locals, which cancels the ring's tasks). Until then the task's
+//!   `JoinHandle` stays pending and its future is not dropped (tokio drops it in the shutdown).
 //! - **Shutdown** (dropping the [`Runtime`], [`Runtime::shutdown_timeout`],
 //!   [`Runtime::shutdown_background`]): every task placed by [`spawn`] is cancelled (its future
 //!   dropped on its worker; its `JoinHandle` gives a cancelled `JoinError`), and so is every
@@ -825,10 +829,25 @@ impl LocalRing {
 
 impl Drop for LocalRing {
     fn drop(&mut self) {
-        if let Some(ring) = self.ring.take() {
+        let tracked = std::mem::take(&mut self.tracked);
+        // A ring dropped without a sweep, such as at thread exit (with `RINGS`): the tasks of
+        // its runtime, if that shut down, are cancelled on it first (#60); dropping the ring
+        // alone would leave a task parked on nothing alive, uncancelled. A live runtime's tasks
+        // are only dropped with the ring, as before.
+        let dead = !tracked.is_empty()
+            && self
+                .shared
+                .upgrade()
+                .is_none_or(|s| s.closed.load(Ordering::Acquire));
+        if let Some(mut ring) = self.ring.take() {
             // May run in this thread's TLS destructors, where the ring's own thread-locals can
-            // be gone already: a failed drop leaks what is left of the ring.
-            let _ = catch_unwind(AssertUnwindSafe(move || drop(ring)));
+            // be gone already: a failed sweep or drop leaks what is left of the ring.
+            let _ = catch_unwind(AssertUnwindSafe(move || {
+                if dead && !CURRENT.is_set() {
+                    ring.block_on(abort_all(tracked));
+                }
+                drop(ring);
+            }));
         }
     }
 }
@@ -902,20 +921,36 @@ impl Drop for RingLease {
             .take()
             .map(|prev| TRACKED.with(|t| std::mem::replace(&mut *t.borrow_mut(), prev)));
         let ring = self.ring.take();
+        // The runtime shut down while this `block_on` ran: its tasks on this ring are cancelled
+        // now, not at this thread's next `block_on` (#60). Not while unwinding: the ring is then
+        // only put back (or dropped), as before.
+        let closed = self.shared.closed.load(Ordering::Acquire) && !thread::panicking();
         let mut back = Some((ring, tracked));
+        let mut dead = None;
         let _ = RINGS.try_with(|r| {
             let mut r = r.borrow_mut();
-            if let Some(e) = r
-                .iter_mut()
-                .find(|e| std::ptr::eq(e.shared.as_ptr(), Arc::as_ptr(&self.shared)))
+            if let Some(i) = r
+                .iter()
+                .position(|e| std::ptr::eq(e.shared.as_ptr(), Arc::as_ptr(&self.shared)))
             {
                 let (ring, tracked) = back.take().expect("once");
-                e.ring = ring;
-                if let Some(t) = tracked {
-                    e.tracked = t;
+                if closed {
+                    let mut e = r.swap_remove(i);
+                    e.ring = ring;
+                    e.tracked.extend(tracked.into_iter().flatten());
+                    dead = Some(e);
+                } else {
+                    let e = &mut r[i];
+                    e.ring = ring;
+                    if let Some(t) = tracked {
+                        e.tracked = t;
+                    }
                 }
             }
         });
+        if let Some(e) = dead {
+            e.sweep();
+        }
         // Not found (the runtime shut down meanwhile, or TLS is going away): dropped here.
         drop(back);
     }
@@ -1197,17 +1232,38 @@ impl Handle {
                     inject,
                     id: BLOCK_ON_ID.fetch_add(1, Ordering::Relaxed),
                 };
+                let mut aborted = false;
                 lease.ring().block_on(poll_fn(|cx| {
                     // The future first: once it is ready this `block_on` takes no more tasks.
                     if let Poll::Ready(out) = future.as_mut().poll(cx) {
                         return Poll::Ready(out);
                     }
                     drain(&slot, cx);
+                    // Checked after `drain` registered this `block_on`'s waker under the inject
+                    // lock: a shutdown that took the wakers before that stored `closed` before
+                    // it (seen here); one that takes them after wakes this `block_on` (#60).
+                    if !aborted && self.inner.closed.load(Ordering::Acquire) {
+                        aborted = true;
+                        abort_tracked();
+                    }
                     Poll::Pending
                 }))
             }
         }
     }
+}
+
+/// Abort the tasks of the current-thread runtime on this ring (inside its `block_on`, after it
+/// shut down): the aborts are local, so they are cancelled at their next poll on this ring,
+/// which keeps running while the `block_on` does. Spawns and adoptions after the shutdown are
+/// cancelled at once, so nothing is tracked after this.
+fn abort_tracked() {
+    let tasks = TRACKED.with(|t| std::mem::take(&mut *t.borrow_mut()));
+    for t in &tasks {
+        t.abort();
+    }
+    // Dropped with `TRACKED` not borrowed (see `track`).
+    drop(tasks);
 }
 
 /// Start the tasks queued for a current-thread runtime and register for more.
@@ -1419,12 +1475,17 @@ impl Runtime {
                 }
             }
             Kind::Current { inject } => {
-                let queued = {
+                let (queued, running) = {
                     let mut inj = lock(inject);
-                    std::mem::take(&mut inj.tasks)
+                    let running: Vec<Waker> = inj.wakers.iter().map(|(_, w)| w.clone()).collect();
+                    (std::mem::take(&mut inj.tasks), running)
                 };
                 // Cancelled: their `JoinHandle`s resolve.
                 drop(queued);
+                // Every running `block_on` (any thread) aborts its tasks at its next poll.
+                for w in running {
+                    w.wake();
+                }
             }
         }
         sweep_this_thread(&inner);

@@ -517,3 +517,155 @@ fn out_of_order_enter_guard_leaves_context_intact() {
     );
     drop(b);
 }
+
+// ===== #60: a current-thread task on another thread's ring at shutdown =====
+
+/// Records the thread its value was dropped on.
+struct DropProbe(Arc<std::sync::Mutex<Option<thread::ThreadId>>>);
+
+impl Drop for DropProbe {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread::current().id());
+    }
+}
+
+type Dropped = Arc<std::sync::Mutex<Option<thread::ThreadId>>>;
+
+/// A pending task that records where its future was dropped.
+fn probed_pending() -> (
+    Dropped,
+    impl std::future::Future<Output = ()> + Send + 'static,
+) {
+    let dropped: Dropped = Arc::default();
+    let probe = DropProbe(dropped.clone());
+    (dropped, async move {
+        let _probe = probe;
+        std::future::pending::<()>().await
+    })
+}
+
+/// Whether `jh` resolves cancelled within 5 s (waited on a plain executor thread).
+fn resolves_cancelled(jh: monoio::task::JoinHandle<()>) -> bool {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(futures::executor::block_on(jh));
+    });
+    match rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(r) => r.unwrap_err().is_cancelled(),
+        Err(_) => false,
+    }
+}
+
+/// #60: a task on thread B, which is inside a `block_on` of the runtime when it shuts down on
+/// another thread, is cancelled on B at once (the shutdown wakes B's `block_on`), not when B's
+/// `block_on` returns.
+#[test]
+fn current_thread_shutdown_cancels_tasks_of_a_running_block_on() {
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    let h = rt.handle().clone();
+    let (dropped, fut) = probed_pending();
+    let (jh_tx, jh_rx) = mpsc::channel();
+    let (end_tx, end_rx) = futures::channel::oneshot::channel::<()>();
+    let b = thread::spawn(move || {
+        h.block_on(async move {
+            jh_tx.send((spawn(fut), thread::current().id())).unwrap();
+            // Stays inside `block_on` until the main thread checked the cancellation.
+            let _ = end_rx.await;
+        });
+    });
+    let (jh, b_id) = jh_rx.recv().unwrap();
+    drop(rt);
+    assert!(
+        resolves_cancelled(jh),
+        "the task was not cancelled while B ran its block_on"
+    );
+    assert_eq!(
+        *dropped.lock().unwrap_or_else(|e| e.into_inner()),
+        Some(b_id),
+        "dropped on B, its ring's thread"
+    );
+    end_tx.send(()).unwrap();
+    b.join().unwrap();
+}
+
+/// #60: when B's `block_on` returns right after the shutdown (its future is ready at the poll
+/// the shutdown wakes), B's tasks are cancelled before `block_on` returns.
+#[test]
+fn current_thread_shutdown_cancels_tasks_before_block_on_returns() {
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    let h = rt.handle().clone();
+    let (dropped, fut) = probed_pending();
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (jh_tx, jh_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let b = {
+        let (dropped, ready) = (dropped.clone(), ready.clone());
+        thread::spawn(move || {
+            h.block_on(async move {
+                jh_tx.send(spawn(fut)).unwrap();
+                // Ready only once polled after `ready` is set; no wake of its own.
+                std::future::poll_fn(|_| {
+                    if ready.load(Ordering::SeqCst) {
+                        std::task::Poll::Ready(())
+                    } else {
+                        std::task::Poll::Pending
+                    }
+                })
+                .await
+            });
+            // Back from `block_on`: the task's future is gone already.
+            let gone = *dropped.lock().unwrap_or_else(|e| e.into_inner());
+            done_tx.send(gone == Some(thread::current().id())).unwrap();
+        })
+    };
+    let jh = jh_rx.recv().unwrap();
+    ready.store(true, Ordering::SeqCst);
+    // The shutdown's wake polls B's future first, which is ready: `block_on` returns.
+    drop(rt);
+    // Bounded: without the shutdown's wake B would stay in `block_on` (the thread is leaked).
+    let gone = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the shutdown did not wake B's block_on");
+    assert!(
+        gone,
+        "B's task was not cancelled before its block_on returned"
+    );
+    b.join().unwrap();
+    assert!(resolves_cancelled(jh));
+}
+
+/// #60, accepted difference (documented in `compat.rs`): a task on thread B, which is not inside
+/// a `block_on` of the runtime when it shuts down, is not cancelled by the shutdown (tokio drops
+/// it there); it is cancelled on B when B exits (or at B's next compat `block_on`, see
+/// `current_thread_task_on_another_thread_cancelled_at_its_next_block_on`).
+#[test]
+fn current_thread_shutdown_leaves_tasks_of_an_idle_thread_until_it_exits() {
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    let h = rt.handle().clone();
+    let (dropped, fut) = probed_pending();
+    let (jh_tx, jh_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let b = thread::spawn(move || {
+        let jh = h.block_on(async { spawn(fut) });
+        jh_tx.send((jh, thread::current().id())).unwrap();
+        // Idle (no `block_on`) through the shutdown, then exits.
+        go_rx.recv().unwrap();
+    });
+    let (jh, b_id) = jh_rx.recv().unwrap();
+    drop(rt);
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        *dropped.lock().unwrap_or_else(|e| e.into_inner()),
+        None,
+        "nothing runs B's ring while B is idle"
+    );
+    assert!(!jh.is_finished());
+    go_tx.send(()).unwrap();
+    b.join().unwrap();
+    assert_eq!(
+        *dropped.lock().unwrap_or_else(|e| e.into_inner()),
+        Some(b_id),
+        "dropped on B, when B exited"
+    );
+    assert!(resolves_cancelled(jh));
+}
