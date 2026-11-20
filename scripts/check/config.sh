@@ -29,5 +29,7 @@ GK_SHIM_TEST_FEATURES="${GK_SHIM_TEST_FEATURES:-full,test-util,gk,gk-ktls,gk-udp
 
 # tokio test subset (scripts/check/tokio-subset.sh): upstream files listed in tokio-shim-tests/SKIPPED.md and
 # `#[ignore]`d tests in the ported files. Both may only shrink: lower them when you port or un-ignore.
-GK_TOKIO_SKIPPED_MAX="${GK_TOKIO_SKIPPED_MAX:-57}"
-GK_TOKIO_IGNORED_MAX="${GK_TOKIO_IGNORED_MAX:-74}"
+# SH-VALIDATE part 2 raised the ignored count once (74 -> 83): porting 8 skipped rt_*/clock files brought
+# their known-difference #[ignore]s (block_in_place, worker_index, RLIMIT_NPROC) where the whole file was skipped.
+GK_TOKIO_SKIPPED_MAX="${GK_TOKIO_SKIPPED_MAX:-49}"
+GK_TOKIO_IGNORED_MAX="${GK_TOKIO_IGNORED_MAX:-83}"

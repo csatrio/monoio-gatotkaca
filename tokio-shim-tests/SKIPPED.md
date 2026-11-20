@@ -11,9 +11,7 @@ file's header.
 
 Reasons in short: *platform* = not Linux; *unstable* = needs `--cfg tokio_unstable`, which the shim
 doesn't build (taskdump, metrics, hooks, io-uring fs, alt timer); *not provided* = listed under "Not
-provided" in `tokio-shim/README.md`; *E5* = waits for the shim's paused clock (SH-RT: `start_paused`, `time::pause`);
-*part 2* = runtime (`rt_*`) tests ported by SH-VALIDATE part 2 after SH-RT lands (run 5's ports are
-parked on branch `pm/SH-VALIDATE-DEPS-run5-wip`).
+provided" in `tokio-shim/README.md`; *part 2* = still being ported by SH-VALIDATE part 2.
 
 ## Files
 
@@ -48,21 +46,14 @@ parked on branch `pm/SH-VALIDATE-DEPS-run5-wip`).
 | `process_kill_on_drop` | not provided: `process` |
 | `process_raw_handle` | platform: Windows (and `process`) |
 | `process_smoke` | not provided: `process` |
-| `rt_basic` | part 2: runtime (current-thread) tests; ported on the parked branch, need SH-RT runtime changes |
-| `rt_blocking_thread_exhaust` | part 2: runtime blocking pool |
-| `rt_busy_tick` | part 2: `Builder::max_io_events_per_busy_tick` (runtime API) |
-| `rt_common_before_park` | part 2: runtime park hooks |
 | `rt_emscripten_block_on` | platform: emscripten |
 | `rt_emscripten_jspi` | platform: emscripten |
 | `rt_metrics` | not provided: runtime metrics |
 | `rt_multi_thread_emscripten` | platform: emscripten |
 | `rt_poll_callbacks` | unstable: poll callbacks |
 | `rt_shutdown_err` | not provided: `runtime::is_rt_shutdown_err` (every test calls it) |
-| `rt_threaded` | part 2: multi-thread runtime tests; ported on the parked branch, need SH-RT runtime changes |
-| `rt_time_start_paused` | E5: `#[tokio::test(start_paused = true)]` |
 | `rt_unstable_eager_driver_handoff` | unstable: eager driver handoff |
 | `rt_unstable_metrics` | unstable: metrics |
-| `rt_worker_index` | part 2: `runtime::worker_index` (runtime API) |
 | `signal_info` | platform: SIGINFO (BSD/macOS) |
 | `sync_emscripten_blocking` | platform: emscripten |
 | `task_builder` | unstable: `task::Builder` (`tokio_unstable` + `tracing`) |
@@ -70,7 +61,6 @@ parked on branch `pm/SH-VALIDATE-DEPS-run5-wip`).
 | `task_hooks` | unstable: task hooks |
 | `task_trace_self` | unstable: taskdump |
 | `task_trace_wake` | unstable: taskdump |
-| `test_clock` | E5: every test pauses the clock |
 | `time_alt` | unstable: alternative timer |
 | `time_wasm` | platform: wasm |
 | `tracing_sync` | unstable: tracing instrumentation (`tokio_unstable` + `tracing`) |

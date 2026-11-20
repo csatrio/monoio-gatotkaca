@@ -1,7 +1,7 @@
 //! Adapted from tokio 1.54.1 tests/rt_common.rs (MIT, Copyright (c) Tokio Contributors).
 //!
 //! Changes: none.
-//! Skipped: none. Ignored: coop budget (E8), work stealing, IO polled off-ring, see `#[ignore]` reasons.
+//! Skipped: none. Ignored: work stealing, IO polled off-ring, see `#[ignore]` reasons.
 #![allow(clippy::needless_range_loop)]
 #![warn(rust_2018_idioms)]
 #![cfg(feature = "full")]
@@ -566,7 +566,6 @@ rt_test! {
 
     #[cfg(not(target_os="wasi"))] // Wasi does not support threads
     #[test]
-    #[ignore = "gk: part 2: a timer created on a non-worker thread with a multi-thread runtime entered (run 5 commit 61876c1, time code owned by SH-RT)"]
     fn sleep_from_blocking() {
         let rt = rt();
 
@@ -730,7 +729,7 @@ rt_test! {
     /// Same as above, but with cooperative scheduling.
     #[test]
     #[cfg(not(target_os="wasi"))]
-    #[ignore = "gk: coop budget (E8)"]
+    #[ignore = "gk: known difference: no work stealing; the test parks the other workers and needs the spawned task to run on the one free core (hangs with 4 workers)"]
     fn coop_yield_defers_until_park() {
         for _ in 0..10 {
             if yield_defers_until_park_inner(true) {
@@ -1210,7 +1209,6 @@ rt_test! {
     }
 
     #[test]
-    #[ignore = "gk: coop budget (E8)"]
     fn coop() {
         use std::task::Poll::Ready;
         use tokio::sync::mpsc;
