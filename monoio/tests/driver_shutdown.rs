@@ -668,6 +668,8 @@ fn not_send_future_dropped_on_owner_thread() {
 /// 7e. Issue #63 through a `JoinHandle`: a task parked only on a timer (a one hour `sleep`)
 ///     resolves cancelled when its runtime goes, and its future is dropped on that thread.
 #[test]
+// The handle is returned out of `block_on` on purpose: it is awaited after the runtime drop.
+#[allow(clippy::async_yields_async)]
 fn timer_parked_task_resolves_cancelled() {
     let _serial = serial();
     on_thread(|| {
@@ -749,6 +751,8 @@ fn spawn_and_panic_during_shutdown() {
 /// 7g. A runtime dropped inside a task of another runtime on the same thread: its tasks are
 ///     shut down inside it (not the outer one), and the outer runtime goes on.
 #[test]
+// The handle is returned out of `block_on` on purpose: it is awaited after the runtime drop.
+#[allow(clippy::async_yields_async)]
 fn runtime_dropped_inside_another_runtime() {
     let _serial = serial();
     on_thread(|| {
