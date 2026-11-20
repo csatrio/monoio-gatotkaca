@@ -212,6 +212,11 @@ tokio-test = "0.4.6"
 # tests/time_pause.rs (`paused_time_is_deterministic`), as upstream tokio's dev-dependency.
 rand = "0.9"
 
+# gk: as upstream tokio: the vendored loom models (`src/sync/tests/loom_*.rs`, `cfg_loom!` blocks) build only
+# with `--cfg loom` (scripts/check/loom-miri.sh, group `shim`).
+[target.'cfg(loom)'.dev-dependencies]
+loom = { version = "0.7", features = ["futures", "checkpoint"] }
+
 [[test]]
 name = "rt_smoke"
 required-features = ["rt-multi-thread", "macros"]
