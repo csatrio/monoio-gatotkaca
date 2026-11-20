@@ -359,3 +359,341 @@ required-features = ["rt-multi-thread", "macros"]
 [[test]]
 name = "rt_blocking_shim"
 required-features = ["rt-multi-thread", "macros", "sync"]
+
+# tokio 1.54.1 test files ported by SH-VALIDATE (scripts/check/tokio-subset.sh): tokio runs them
+# only with `full` (tests/_require_full.rs), so they are built only with it here too.
+[[test]]
+name = "async_send_sync"
+required-features = ["full"]
+
+[[test]]
+name = "buffered"
+required-features = ["full"]
+
+[[test]]
+name = "duplex_stream"
+required-features = ["full"]
+
+[[test]]
+name = "fs"
+required-features = ["full"]
+
+[[test]]
+name = "fs_file_join_error"
+required-features = ["full"]
+
+[[test]]
+name = "io_async_read"
+required-features = ["full"]
+
+[[test]]
+name = "io_buf_reader"
+required-features = ["full"]
+
+[[test]]
+name = "io_buf_writer"
+required-features = ["full"]
+
+[[test]]
+name = "io_chain"
+required-features = ["full"]
+
+[[test]]
+name = "io_copy"
+required-features = ["full"]
+
+[[test]]
+name = "io_copy_bidirectional"
+required-features = ["full"]
+
+[[test]]
+name = "io_copy_buf"
+required-features = ["full"]
+
+[[test]]
+name = "io_driver"
+required-features = ["full"]
+
+[[test]]
+name = "io_driver_drop"
+required-features = ["full"]
+
+[[test]]
+name = "io_fill_buf"
+required-features = ["full"]
+
+[[test]]
+name = "io_join"
+required-features = ["full"]
+
+[[test]]
+name = "io_lines"
+required-features = ["full"]
+
+[[test]]
+name = "io_mem_stream"
+required-features = ["full"]
+
+[[test]]
+name = "io_panic"
+required-features = ["full"]
+
+[[test]]
+name = "io_read"
+required-features = ["full"]
+
+[[test]]
+name = "io_read_buf"
+required-features = ["full"]
+
+[[test]]
+name = "io_read_exact"
+required-features = ["full"]
+
+[[test]]
+name = "io_read_int"
+required-features = ["full"]
+
+[[test]]
+name = "io_read_line"
+required-features = ["full"]
+
+[[test]]
+name = "io_read_to_end"
+required-features = ["full"]
+
+[[test]]
+name = "io_read_to_string"
+required-features = ["full"]
+
+[[test]]
+name = "io_read_until"
+required-features = ["full"]
+
+[[test]]
+name = "io_repeat"
+required-features = ["full"]
+
+[[test]]
+name = "io_sink"
+required-features = ["full"]
+
+[[test]]
+name = "io_split"
+required-features = ["full"]
+
+[[test]]
+name = "io_take"
+required-features = ["full"]
+
+[[test]]
+name = "io_util_empty"
+required-features = ["full"]
+
+[[test]]
+name = "io_write"
+required-features = ["full"]
+
+[[test]]
+name = "io_write_all"
+required-features = ["full"]
+
+[[test]]
+name = "io_write_all_buf"
+required-features = ["full"]
+
+[[test]]
+name = "io_write_buf"
+required-features = ["full"]
+
+[[test]]
+name = "io_write_int"
+required-features = ["full"]
+
+[[test]]
+name = "join_handle_panic"
+required-features = ["full"]
+
+[[test]]
+name = "net_bind_resource"
+required-features = ["full"]
+
+[[test]]
+name = "net_lookup_host"
+required-features = ["full"]
+
+[[test]]
+name = "net_panic"
+required-features = ["full"]
+
+[[test]]
+name = "net_quickack"
+required-features = ["full"]
+
+[[test]]
+name = "net_unix_pipe"
+required-features = ["full"]
+
+[[test]]
+name = "no_rt"
+required-features = ["full"]
+
+[[test]]
+name = "_require_full"
+required-features = ["full"]
+
+[[test]]
+name = "rt_common"
+required-features = ["full"]
+
+[[test]]
+name = "rt_handle_block_on"
+required-features = ["full"]
+
+[[test]]
+name = "rt_panic"
+required-features = ["full"]
+
+[[test]]
+name = "rt_spawn_blocking"
+required-features = ["full"]
+
+[[test]]
+name = "signal_no_rt"
+required-features = ["full"]
+
+[[test]]
+name = "signal_panic"
+required-features = ["full"]
+
+[[test]]
+name = "sync_barrier"
+required-features = ["full"]
+
+[[test]]
+name = "sync_broadcast"
+required-features = ["full"]
+
+[[test]]
+name = "sync_broadcast_weak"
+required-features = ["full"]
+
+[[test]]
+name = "sync_errors"
+required-features = ["full"]
+
+[[test]]
+name = "sync_mpsc"
+required-features = ["full"]
+
+[[test]]
+name = "sync_mpsc_weak"
+required-features = ["full"]
+
+[[test]]
+name = "sync_mutex"
+required-features = ["full"]
+
+[[test]]
+name = "sync_mutex_owned"
+required-features = ["full"]
+
+[[test]]
+name = "sync_notify"
+required-features = ["full"]
+
+[[test]]
+name = "sync_notify_owned"
+required-features = ["full"]
+
+[[test]]
+name = "sync_once_cell"
+required-features = ["full"]
+
+[[test]]
+name = "sync_oneshot"
+required-features = ["full"]
+
+[[test]]
+name = "sync_panic"
+required-features = ["full"]
+
+[[test]]
+name = "sync_rwlock"
+required-features = ["full"]
+
+[[test]]
+name = "sync_semaphore"
+required-features = ["full"]
+
+[[test]]
+name = "sync_semaphore_owned"
+required-features = ["full"]
+
+[[test]]
+name = "sync_set_once"
+required-features = ["full"]
+
+[[test]]
+name = "sync_watch"
+required-features = ["full"]
+
+[[test]]
+name = "task_panic"
+required-features = ["full"]
+
+[[test]]
+name = "tcp_accept"
+required-features = ["full"]
+
+[[test]]
+name = "tcp_accept_ready"
+required-features = ["full"]
+
+[[test]]
+name = "tcp_connect"
+required-features = ["full"]
+
+[[test]]
+name = "tcp_echo"
+required-features = ["full"]
+
+[[test]]
+name = "tcp_into_std"
+required-features = ["full"]
+
+[[test]]
+name = "tcp_peek"
+required-features = ["full"]
+
+[[test]]
+name = "tcp_shutdown"
+required-features = ["full"]
+
+[[test]]
+name = "tcp_socket"
+required-features = ["full"]
+
+[[test]]
+name = "uds_cred"
+required-features = ["full"]
+
+[[test]]
+name = "uds_datagram"
+required-features = ["full"]
+
+[[test]]
+name = "uds_socket"
+required-features = ["full"]
+
+[[test]]
+name = "uds_split"
+required-features = ["full"]
+
+[[test]]
+name = "unix_shutdown"
+required-features = ["full"]
+
+[[test]]
+name = "unwindsafe"
+required-features = ["full"]
