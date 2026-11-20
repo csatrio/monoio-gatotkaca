@@ -75,6 +75,17 @@ tokio 1.54.1's own tests run against the shim (`tokio-shim/tests/`, files not po
 - No work stealing, `block_in_place` runs the closure in place, concurrent `block_on`s of a
   current-thread runtime each report `worker_index() == Some(0)`: see the headers of `tests/rt_handle.rs`, `tests/task_blocking.rs`.
 
+### Known differences (behaviour)
+
+- A woken task isn't run in the waker's LIFO slot. Tasks are placed on a worker at spawn and never
+  migrate, so a task woken from another worker runs at once on its own worker, in parallel with
+  the waker. tokio runs it after the waking task yields. Races that tokio's ordering hides show up
+  here. Example: hyper's `client::conn::http1::SendRequest::send_request` called without awaiting
+  `SendRequest::ready()` first fails with "operation was canceled" (source: "connection was not
+  ready"). Call `ready()` before every `send_request`, as hyper requires. Test:
+  `tokio-shim-tests/tests/hyper_client_keepalive.rs` (the no-`ready()` variant is ignored as a
+  known difference; #1329, #1330).
+
 Every feature any crate in the tree requests exists (`full`, `fs`, `io-util`, `io-std`, `macros`, `net`,
 `process`, `rt`, `rt-multi-thread`, `signal`, `sync`, `test-util`, `time`, `parking_lot`, `tracing`,
 `stats`, `taskdump`), even when it has no content yet: Cargo fails resolution otherwise. Shim-only:
