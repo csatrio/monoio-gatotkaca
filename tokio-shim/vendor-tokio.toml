@@ -913,6 +913,8 @@ own = ["src/fs.rs", "src/gk/ktls.rs", "src/gk/udp_zc.rs", "src/gk.rs", "src/io/a
 #                            `use crate::net::sys as mio;` (the shim's mio replacement, src/net/sys/*,
 #                            own code: non-blocking std sockets/pipes, one syscall per read/write,
 #                            `writev` for vectored writes, accept4/socket/pipe2 with NONBLOCK|CLOEXEC).
+#   src/net/tcp/stream.rs    (gk) field `zc: gk::zc::ZcState`; `AsyncWrite` sends ranges of lent `Bytes` with
+#                            SEND_ZC (`gk::zc`, Z1); `poll_flush`/`poll_shutdown` wait for a send in flight.
 #   src/net/tcp/stream.rs    also `connect_mio` waits with `readiness(WRITABLE)` instead of
 #                            `poll_write_ready` (a fresh engine registration is optimistically
 #                            writable); `poll_fn` import dropped.

@@ -72,3 +72,5 @@ mod uring_fs {
 pub mod ktls;
 #[cfg(feature = "gk-udp-zc")]
 pub mod udp_zc;
+#[cfg(feature = "net")]
+pub mod zc;

@@ -74,6 +74,9 @@ cfg_net! {
     /// [`shutdown()`]: fn@crate::io::AsyncWriteExt::shutdown
     pub struct TcpStream {
         io: PollEvented<mio::net::TcpStream>,
+        // gk: zero-copy sends of lent buffers (Z1, `gk::zc`).
+        #[cfg(feature = "gk")]
+        pub(crate) zc: crate::gk::zc::ZcState,
     }
 }
 
@@ -171,7 +174,11 @@ impl TcpStream {
 
     pub(crate) fn new(connected: mio::net::TcpStream) -> io::Result<TcpStream> {
         let io = PollEvented::new(connected)?;
-        Ok(TcpStream { io })
+        Ok(TcpStream {
+            io,
+            #[cfg(feature = "gk")]
+            zc: crate::gk::zc::ZcState::new(),
+        })
     }
 
     /// A stream returned by `accept`: assumed readable and writable, so that
@@ -233,7 +240,11 @@ impl TcpStream {
 
         let io = mio::net::TcpStream::from_std(stream);
         let io = PollEvented::new(io)?;
-        Ok(TcpStream { io })
+        Ok(TcpStream {
+            io,
+            #[cfg(feature = "gk")]
+            zc: crate::gk::zc::ZcState::new(),
+        })
     }
 
     /// Turns a [`tokio::net::TcpStream`] into a [`std::net::TcpStream`].
@@ -1510,6 +1521,18 @@ impl AsyncWrite for TcpStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        // gk: a write of a lent buffer goes out zero-copy (`gk::zc`); one check otherwise.
+        #[cfg(feature = "gk")]
+        if !self.zc.idle() {
+            let this = self.get_mut();
+            let fd = std::os::fd::AsFd::as_fd(&*this.io);
+            return this
+                .zc
+                .poll_write_vectored(fd, cx, &[io::IoSlice::new(buf)], |cx, bufs| {
+                    this.io
+                        .poll_write(cx, bufs.first().map_or(&[][..], |b| &b[..]))
+                });
+        }
         self.poll_write_priv(cx, buf)
     }
 
@@ -1518,6 +1541,15 @@ impl AsyncWrite for TcpStream {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
+        // gk: see `poll_write`.
+        #[cfg(feature = "gk")]
+        if !self.zc.idle() {
+            let this = self.get_mut();
+            let fd = std::os::fd::AsFd::as_fd(&*this.io);
+            return this.zc.poll_write_vectored(fd, cx, bufs, |cx, bufs| {
+                this.io.poll_write_vectored(cx, bufs)
+            });
+        }
         self.poll_write_vectored_priv(cx, bufs)
     }
 
@@ -1526,13 +1558,27 @@ impl AsyncWrite for TcpStream {
     }
 
     #[inline]
-    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // gk: a zero-copy send in flight has its result first (kept for the next write).
+        #[cfg(feature = "gk")]
+        std::task::ready!(self.get_mut().zc.poll_settled(cx));
+        #[cfg(not(feature = "gk"))]
+        let _ = cx;
         // tcp flush is a no-op
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.shutdown_std(std::net::Shutdown::Write)?;
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // gk: the FIN must not overtake a zero-copy send in flight.
+        #[cfg(feature = "gk")]
+        let this = {
+            let this = self.get_mut();
+            std::task::ready!(this.zc.poll_settled(cx));
+            this
+        };
+        #[cfg(not(feature = "gk"))]
+        let (this, _) = (self, cx);
+        this.shutdown_std(std::net::Shutdown::Write)?;
         Poll::Ready(Ok(()))
     }
 }

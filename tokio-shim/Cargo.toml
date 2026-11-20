@@ -68,6 +68,8 @@ taskdump = []
 gk = ["fs", "bytes", "monoio/bytes"]
 # Public UDP `send_msg_zc` (Z2).
 gk-udp-zc = ["gk", "net", "rt", "monoio/udp-zc"]
+# `tokio::gk::zc::zc_stats` (zero-copy send counters of the current thread's ring; the zc proof).
+gk-metrics = ["gk", "monoio/metrics"]
 # kTLS under `tokio::gk::ktls`: `into_ktls` and AsyncRead/AsyncWrite for `KtlsStream`.
 gk-ktls = ["gk", "net", "monoio/ktls"]
 
