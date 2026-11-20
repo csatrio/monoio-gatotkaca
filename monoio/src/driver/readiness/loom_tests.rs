@@ -1,7 +1,9 @@
 //! loom models of the readiness cache: the packed state word (`fold`, `clear`, `update`) and
 //! the per-direction `Waiters` (register / fan-out wake). Checks that a `WouldBlock` clear
 //! never erases an event it did not see, that concurrent folds lose no bit and bump the tick
-//! once each, and that a waiter that registered is either told by the cache or woken.
+//! once each, and that a waiter that registered is either told by the cache or woken. The
+//! `try_io` path (`Waiter::Nobody`) arms without registering or pruning, and never takes a
+//! waiter's wake-up.
 //!
 //! No ring is involved: the models call the real `fold` / `clear` / `cached` / `observed` and
 //! `Waiters` functions, and the waits run the real skeleton of `poll_dir`
@@ -146,11 +148,12 @@ impl Wake for Flag {
 
 /// The "poll" of the model: event bits queued for the waiting side, as the driver queues a
 /// poll's CQE in its op slot (only touched under the direction's op lock by the drain, like the
-/// slot). `armed` once the skeleton armed it.
+/// slot). `armed` once the skeleton armed it; `pruned` once an arm let other rings' polls go.
 #[derive(Default)]
 struct Queue {
     bits: AtomicU32,
     armed: AtomicBool,
+    pruned: AtomicBool,
 }
 
 impl Queue {
@@ -193,8 +196,11 @@ impl PollOps for NoRing<'_> {
         _dir: Direction,
         _polls: &mut Polls,
         _waiters: &Waiters,
-        _prune: bool,
+        prune: bool,
     ) -> io::Result<()> {
+        if prune {
+            self.0.pruned.store(true, SeqCst);
+        }
         self.0.armed.store(true, SeqCst);
         Ok(())
     }
@@ -346,5 +352,80 @@ fn cached_bit_still_folds_queued_event() {
             waker
         ));
         assert!(io.cached().is_read_closed(), "{:?}", io.cached());
+    });
+}
+
+/// `try_io` after a `WouldBlock` (`Waiter::Nobody`), concurrent with the event: it arms this
+/// ring's poll without registering anything and without letting other rings' polls go (#1338),
+/// and the next `try_io` sees the event (folded by the first, or queued on the poll it armed).
+#[test]
+fn nobody_arms_without_waiter_or_prune() {
+    loom::model(|| {
+        let io = Arc::new(read_not_ready());
+        let _ = io.read.waiters();
+        let q = Arc::new(Queue::default());
+
+        let ev = {
+            let (io, q) = (io.clone(), q.clone());
+            thread::spawn(move || q.post(&io, Direction::Read, Ready::READABLE))
+        };
+        let waker = Waker::noop();
+        poll_dir_no_ring(&io, &q, Direction::Read, Waiter::Nobody, waker);
+        // Joined before asserting: a panic with a loom thread alive aborts the process.
+        ev.join().unwrap();
+        assert!(
+            q.armed.load(SeqCst),
+            "try_io's WouldBlock must arm the poll"
+        );
+        assert!(
+            !q.pruned.load(SeqCst),
+            "an arm with no waiter let other rings' polls go"
+        );
+        assert!(
+            !io.read.waiters().0.waits_on(1),
+            "Nobody counted as a waiter"
+        );
+
+        assert!(poll_dir_no_ring(
+            &io,
+            &q,
+            Direction::Read,
+            Waiter::Nobody,
+            waker
+        ));
+        assert!(!q.pruned.load(SeqCst));
+    });
+}
+
+/// A task waits (dedicated slot) while `try_io` (`Waiter::Nobody`) on another thread folds
+/// what the poll queued, and the event thread posts. `try_io` may consume the queued event
+/// into the cache, but must not take the waiter's place: the waiter either sees `READABLE` or
+/// is woken.
+#[test]
+fn nobody_does_not_steal_a_wakeup() {
+    loom::model(|| {
+        let io = Arc::new(read_not_ready());
+        let _ = io.read.waiters();
+        let q = Arc::new(Queue::default());
+        q.armed.store(true, SeqCst);
+
+        let ev = {
+            let (io, q) = (io.clone(), q.clone());
+            thread::spawn(move || q.post(&io, Direction::Read, Ready::READABLE))
+        };
+        let nobody = {
+            let (io, q) = (io.clone(), q.clone());
+            thread::spawn(move || {
+                poll_dir_no_ring(&io, &q, Direction::Read, Waiter::Nobody, Waker::noop());
+            })
+        };
+
+        let flag = std::sync::Arc::new(Flag(AtomicBool::new(false)));
+        let waker = Waker::from(flag.clone());
+        let saw = poll_dir_no_ring(&io, &q, Direction::Read, Waiter::Dedicated, &waker);
+        ev.join().unwrap();
+        nobody.join().unwrap();
+
+        assert!(saw || flag.0.load(SeqCst), "lost wake-up");
     });
 }
