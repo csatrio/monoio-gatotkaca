@@ -26,7 +26,7 @@ use futures::FutureExt;
 use monoio::{
     buf::IoBufMut,
     io::AsyncReadRentExt,
-    net::{tcp::WriteBytesZc, TcpListener, TcpStream},
+    net::{tcp::WriteBytesZc, TcpListener, TcpStream, MAX_ZC_LEN},
     IoUringDriver, RuntimeBuilder,
 };
 use socket2::{Domain, Socket, Type};
@@ -510,8 +510,11 @@ fn fd_links_to(ino: u64) -> usize {
 }
 
 fn socket_inode(fd: i32) -> u64 {
-    // SAFETY: `fd` is open; `st` is a valid out-pointer.
+    // SAFETY: `libc::stat` is a plain C struct of integers (and padding): all-zero bytes are a
+    // valid value of it.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is an open descriptor owned by the caller for the duration of the call, and
+    // `&mut st` is a valid, exclusive pointer to a `libc::stat` that `fstat` may write.
     assert_eq!(unsafe { libc::fstat(fd, &mut st) }, 0);
     st.st_ino
 }
@@ -657,4 +660,222 @@ async fn cancel_after_result_is_noop() {
     let s = monoio::driver_stats();
     assert!(ok, "dropped={} {s:?}", dropped.load(Ordering::SeqCst));
     assert_eq!(s.zc_sends, 1, "{s:?}");
+}
+
+/// The owner of a 4 GiB `Bytes` that commits no memory: an anonymous, read-only,
+/// `MAP_NORESERVE` mapping (every page reads as the shared zero page). Sets `dropped` when
+/// unmapped.
+struct ZeroMap {
+    ptr: *mut u8,
+    len: usize,
+    dropped: Arc<AtomicBool>,
+}
+
+impl ZeroMap {
+    fn new(len: usize, dropped: Arc<AtomicBool>) -> Self {
+        // SAFETY: an anonymous mapping at an address the kernel picks (NULL hint, no MAP_FIXED)
+        // cannot overlap or alias any existing Rust allocation; fd -1 and offset 0 are what
+        // MAP_ANONYMOUS requires. The result is checked against MAP_FAILED below.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(
+            ptr,
+            libc::MAP_FAILED,
+            "mmap: {}",
+            std::io::Error::last_os_error()
+        );
+        Self {
+            ptr: ptr.cast(),
+            len,
+            dropped,
+        }
+    }
+}
+
+// SAFETY: `ZeroMap` exclusively owns its mapping, which is never written (PROT_READ) and is only
+// unmapped in `Drop` (which needs `&mut self`); the raw pointer is what makes the type `!Send`,
+// and handing the mapping to another thread is as sound as handing over a `Box<[u8]>`.
+unsafe impl Send for ZeroMap {}
+
+impl AsRef<[u8]> for ZeroMap {
+    fn as_ref(&self) -> &[u8] {
+        // SAFETY: `ptr..ptr + len` is one live, readable (PROT_READ) mapping created in `new`
+        // and unmapped only in `drop`, so it outlives the returned borrow of `self`; nothing
+        // writes to it (it is read-only), and `len` (4 GiB) is below `isize::MAX` on 64-bit.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl Drop for ZeroMap {
+    fn drop(&mut self) {
+        // SAFETY: `ptr`/`len` are exactly the mapping from `new`, unmapped only here, once; no
+        // borrow from `as_ref` can outlive `self`, so nothing references the pages any more.
+        let rc = unsafe { libc::munmap(self.ptr.cast(), self.len) };
+        assert_eq!(rc, 0, "munmap: {}", std::io::Error::last_os_error());
+        self.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A connected loopback pair with default buffers: the sender (blocking std socket, for
+/// `TcpStream::from_std`) and the peer (blocking, 10 s read timeout).
+fn plain_pair() -> (StdTcpStream, StdTcpStream) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = StdTcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (peer, _) = listener.accept().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    (client, peer)
+}
+
+/// Read a blocking peer to EOF on a thread, counting and discarding the bytes; the count,
+/// whether the first `check` bytes were all zero, and whether EOF was seen (rather than the 10 s
+/// read timeout or an error) come on the channel.
+fn count_to_eof_on_thread(
+    mut peer: StdTcpStream,
+    check: usize,
+) -> mpsc::Receiver<(usize, bool, bool)> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut total, mut zero) = (0, true);
+        // 64 KiB: below glibc's mmap threshold. Freeing a larger (mmapped) block raises that
+        // threshold for the whole process, so later 1 MiB payloads of tests running alongside
+        // come from the heap instead of their own mapping, which `runtime_drop_drains_send`
+        // does not tolerate (its notification never comes: run it alone with
+        // `GLIBC_TUNABLES=glibc.malloc.mmap_threshold=33554432`).
+        let mut buf = vec![0; 64 * 1024];
+        let eof = loop {
+            match peer.read(&mut buf) {
+                Ok(0) => break true,
+                Ok(k) => {
+                    if total < check {
+                        let end = k.min(check - total);
+                        zero &= buf[..end].iter().all(|&b| b == 0);
+                    }
+                    total += k;
+                }
+                Err(_) => break false,
+            }
+        };
+        let _ = tx.send((total, zero, eof));
+    });
+    rx
+}
+
+/// `RLIMIT_MEMLOCK` (soft) in bytes. io_uring charges a non-fixed `SEND_ZC`'s whole length
+/// (pages) against it at submission (unless the process has `CAP_IPC_LOCK`) and fails the send
+/// with `ENOMEM` when it does not fit.
+fn memlock_limit() -> u64 {
+    // SAFETY: all-zero bytes are a valid `libc::rlimit` (two integers).
+    let mut rl: libc::rlimit = unsafe { std::mem::zeroed() };
+    // SAFETY: `&mut rl` is a valid, exclusive pointer to a `libc::rlimit` for `getrlimit` to
+    // fill; `RLIMIT_MEMLOCK` is a valid resource.
+    let rc = unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut rl) };
+    assert_eq!(rc, 0, "getrlimit: {}", std::io::Error::last_os_error());
+    rl.rlim_cur
+}
+
+/// 9. A `Bytes` of exactly 4 GiB (`1 << 32`, backed by an uncommitted zero mapping) does not
+///    resolve to `Ok(0)` (an SQE length truncated to `u32` is 0: nothing sent, "success"). It
+///    sends a short count `0 < n <= MAX_ZC_LEN`; the peer, reading as it comes, receives exactly
+///    `n` zero bytes and then EOF once the stream is dropped; the owner is dropped only at the
+///    notification, and within 5 s of the peer having read everything. Where `RLIMIT_MEMLOCK`
+///    is below `MAX_ZC_LEN`, io_uring refuses to pin the clamped length and the send fails with
+///    `ENOMEM` instead (nothing sent, the notification still comes): accepted there, and only
+///    there, as the honest outcome.
+#[test]
+fn four_gib_bytes_sends_clamped_count() {
+    const LEN: usize = 1 << 32;
+    bounded(Duration::from_secs(120), || {
+        timer_runtime().block_on(async {
+            let memlock = memlock_limit();
+            let (client, peer) = plain_pair();
+            let client = TcpStream::from_std(client).unwrap();
+            let dropped = Arc::new(AtomicBool::new(false));
+            let bytes = Bytes::from_owner(ZeroMap::new(LEN, dropped.clone()));
+            assert_eq!(bytes.len(), LEN);
+            monoio::reset_driver_stats();
+
+            let rx = count_to_eof_on_thread(peer, MIB);
+            let start = Instant::now();
+            let res = monoio::time::timeout(Duration::from_secs(60), client.write_bytes_zc(bytes))
+                .await
+                .expect("the 4 GiB send did not resolve within 60 s");
+            let took = start.elapsed();
+            let s = monoio::driver_stats();
+            let n = match res {
+                Ok(n) => {
+                    assert!(
+                        n > 0 && n <= MAX_ZC_LEN,
+                        "n = {n}, MAX_ZC_LEN = {MAX_ZC_LEN}"
+                    );
+                    n
+                }
+                Err(ref e)
+                    if e.raw_os_error() == Some(libc::ENOMEM) && memlock < MAX_ZC_LEN as u64 =>
+                {
+                    0
+                }
+                Err(e) => panic!("4 GiB send failed (RLIMIT_MEMLOCK = {memlock}): {e:?}"),
+            };
+            assert_eq!(s.zc_sends, 1, "{s:?}");
+            assert!(
+                !dropped.load(Ordering::SeqCst) || s.zc_notifs == 1,
+                "owner dropped before the notification: {s:?}"
+            );
+            drop(client);
+
+            // The runtime keeps ticking while the peer drains: the notification and the
+            // socket's close go through the ring. Every tick checks that the owner never goes
+            // before the notification (which comes also for a send that failed with `ENOMEM`).
+            let mut got = None;
+            let mut early = None;
+            let done = wait_until(Duration::from_secs(60), || {
+                let s = monoio::driver_stats();
+                if dropped.load(Ordering::SeqCst) && s.zc_notifs == 0 {
+                    early.get_or_insert(format!("{s:?}"));
+                }
+                got = got.take().or_else(|| rx.try_recv().ok());
+                got.is_some()
+            })
+            .await;
+            assert!(done, "the peer did not reach EOF within 60 s (n = {n})");
+            let (received, zero, eof) = got.unwrap();
+            assert!(
+                eof,
+                "no EOF after the stream drop (received {received} of {n})"
+            );
+            assert_eq!(received, n, "the peer received a different count");
+            assert!(zero, "the first MiB received is not all zero");
+
+            let ok = wait_until(Duration::from_secs(5), || {
+                let s = monoio::driver_stats();
+                if dropped.load(Ordering::SeqCst) && s.zc_notifs == 0 {
+                    early.get_or_insert(format!("{s:?}"));
+                }
+                dropped.load(Ordering::SeqCst) && s.zc_notifs == 1
+            })
+            .await;
+            assert_eq!(early, None, "owner dropped before the notification");
+            let s = monoio::driver_stats();
+            assert!(
+                ok,
+                "owner not dropped within 5 s of the peer's EOF: dropped={} {s:?}",
+                dropped.load(Ordering::SeqCst)
+            );
+            assert_eq!((s.zc_sends, s.zc_notifs), (1, 1), "{s:?}");
+            eprintln!(
+                "four_gib_bytes_sends_clamped_count: {res:?} (MAX_ZC_LEN = {MAX_ZC_LEN}, \
+                 RLIMIT_MEMLOCK = {memlock}), send took {took:?}, total {:?}",
+                start.elapsed()
+            );
+        })
+    });
 }
