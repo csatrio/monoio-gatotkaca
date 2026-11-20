@@ -701,3 +701,134 @@ fn runtime_drop_closes_a_lingering_socket() {
         }
     }
 }
+
+/// A `KtlsStream` with records held, as its drop sees it: dropping it hands the socket to
+/// `linger_close` (with a target never reached) and records what that returned.
+struct Held {
+    io: Option<crate::net::TcpStream>,
+    lingered: Arc<std::sync::Mutex<Option<bool>>>,
+}
+
+impl Held {
+    fn new(io: crate::net::TcpStream) -> (Self, Arc<std::sync::Mutex<Option<bool>>>) {
+        let lingered = Arc::new(std::sync::Mutex::new(None));
+        let held = Self {
+            io: Some(io),
+            lingered: lingered.clone(),
+        };
+        (held, lingered)
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        use super::drain::{linger_close, DrainTarget};
+        let io = self.io.take().unwrap();
+        *self.lingered.lock().unwrap() = Some(linger_close(io, DrainTarget::never()));
+    }
+}
+
+/// Polls the peer until it sees the socket closed, for at most 1 s; it must be a FIN.
+fn closed_within_1s(peer: &mut std::net::TcpStream) {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match peer_sees(peer) {
+            PeerSees::Open => {
+                assert!(
+                    Instant::now() < deadline,
+                    "socket not closed by runtime drop"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            seen => {
+                assert_eq!(seen, PeerSees::Fin);
+                return;
+            }
+        }
+    }
+}
+
+/// A stream with records held, dropped while the runtime shuts its tasks down (its task is
+/// dropped by the runtime's drop), closes at once: no drain task is spawned then.
+#[test]
+fn runtime_drop_closes_a_stream_dropped_in_shutdown() {
+    let mut rt = RuntimeBuilder::<IoUringDriver>::new()
+        .enable_timer()
+        .build()
+        .unwrap();
+    let (mut peer, lingered) = rt.block_on(async {
+        let (io, peer) = tcp_pair().await;
+        let (held, lingered) = Held::new(io);
+        drop(crate::spawn(async move {
+            let _held = held;
+            std::future::pending::<()>().await;
+        }));
+        // The task runs once and parks.
+        crate::task::yield_now().await;
+        (peer, lingered)
+    });
+    assert_eq!(peer_sees(&mut peer), PeerSees::Open);
+    assert_eq!(
+        *lingered.lock().unwrap(),
+        None,
+        "dropped before the runtime"
+    );
+    let start = Instant::now();
+    drop(rt);
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(1), "runtime drop took {took:?}");
+    assert_eq!(
+        *lingered.lock().unwrap(),
+        Some(false),
+        "must close at once during shutdown"
+    );
+    closed_within_1s(&mut peer);
+}
+
+/// The same under the shim's multi-thread runtime: a worker aborts its tasks while its ring
+/// still runs, so the drop may linger in a local task, which goes with the worker's runtime.
+#[cfg(feature = "sync")]
+#[test]
+fn compat_runtime_drop_closes_a_stream_dropped_in_shutdown() {
+    use crate::multi_thread::compat;
+    let rt = compat::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (mut peer, lingered) = rt.block_on(async {
+        // Accepted on `block_on`'s ring (an accept is not `Send`), then moved to a worker.
+        let (io, peer) = tcp_pair().await;
+        let (held, lingered) = Held::new(io);
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(compat::spawn(async move {
+            let _held = held;
+            tx.send(()).unwrap();
+            std::future::pending::<()>().await;
+        }));
+        // Not a blocking wait: the spawn reaches the worker with this ring's next submission.
+        let deadline = Instant::now() + IO_TIMEOUT;
+        while rx.try_recv().is_err() {
+            assert!(Instant::now() < deadline, "the task never ran");
+            crate::time::sleep(Duration::from_millis(1)).await;
+        }
+        (peer, lingered)
+    });
+    // The task holds the stream and is parked on its worker.
+    assert_eq!(peer_sees(&mut peer), PeerSees::Open);
+    assert_eq!(
+        *lingered.lock().unwrap(),
+        None,
+        "dropped before the runtime"
+    );
+    let start = Instant::now();
+    drop(rt);
+    let took = start.elapsed();
+    let lingered = *lingered.lock().unwrap();
+    println!("compat runtime drop took {took:?}, linger_close returned {lingered:?}");
+    assert!(took < Duration::from_secs(1), "runtime drop took {took:?}");
+    // Observed: `Some(true)` (the abort runs with the worker's ring up, the drain task lingers
+    // until the worker's runtime drops), the drop ~1-2 ms. Only the close is guaranteed.
+    assert!(lingered.is_some(), "the task's drop never ran");
+    closed_within_1s(&mut peer);
+}
