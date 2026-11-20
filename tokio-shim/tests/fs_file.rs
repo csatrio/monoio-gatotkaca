@@ -8,10 +8,6 @@
 //! - `tokio_test::{assert_ok, assert_err}` -> local copies in `support`;
 //! - the `full`/emscripten/wasi/miri/windows cfgs are dropped (Linux only);
 //!
-//! - `coop` is `#[ignore]`d: `task::coop` is a placeholder until SH-RT, and with the open on the
-//!   blocking pool and `RWF_NOWAIT` reads every poll completes, so the loop never yields. Re-enable
-//!   with SH-RT's coop budget.
-//!
 //! Skipped: the windows-only tests (`file_debug_fmt` windows variant, `windows_handle`).
 #![warn(rust_2018_idioms)]
 #![cfg(all(
@@ -156,7 +152,6 @@ fn buf_reader_seek_after_write() {
 }
 
 #[test]
-#[ignore = "needs the coop budget (task::coop is a placeholder until SH-RT): with the open on the blocking pool and NOWAIT reads every poll completes, so the loop never yields"]
 fn coop() {
     run(async {
         let mut tempfile = tempfile();

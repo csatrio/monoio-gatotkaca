@@ -662,10 +662,17 @@ impl File {
         loop {
             match std::task::ready!(inner.poll_op(cx)) {
                 None => {
+                    // Coop budget, as the ring ops spend it: the staged bytes and the
+                    // `RWF_NOWAIT` read complete without one, so a read loop over cached data
+                    // would never yield. Checked before anything is read (the state is idle, so
+                    // a `Pending` here leaves nothing in flight); spent only by those two paths,
+                    // a ring read spends it in its own poll.
+                    let budget = std::task::ready!(crate::task::coop::poll_budget(cx));
                     let mut buf = inner.take_buf();
                     if !buf.is_empty() || dst.is_empty() {
                         let n = buf.copy_to(dst);
                         inner.state = State::Idle(Some(buf));
+                        crate::task::coop::consume(budget);
                         return Poll::Ready(Ok(n));
                     }
                     let want = cmp::min(dst.len(), max_buf_size);
@@ -677,6 +684,7 @@ impl File {
                         match read_nowait(fd, &mut dst[..want]) {
                             NoWait::Read(n) => {
                                 inner.state = State::Idle(Some(buf));
+                                crate::task::coop::consume(budget);
                                 return Poll::Ready(Ok(n));
                             }
                             NoWait::Miss => {}
