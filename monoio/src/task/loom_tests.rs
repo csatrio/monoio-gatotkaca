@@ -7,6 +7,9 @@
 //!   Checks that the join waker is never lost, the waker and output slots are never accessed
 //!   concurrently, the output is dropped exactly once by the task or the `JoinHandle` (never left
 //!   to whoever drops the last reference), and the cell is released exactly once.
+//! - Runtime drop (`*_shutdown`): the owner shutting a task down (`OwnedTasks`) racing a
+//!   `JoinHandle` polled or dropped on another thread, or an abort from another thread: the
+//!   same checks, and a notification queued before the shutdown runs nothing.
 //!
 //! RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=3 CARGO_TARGET_DIR=target/loom \
 //!     cargo test -p adaptif-gatotkaca-monoio --features sync --lib --release task::loom_tests
@@ -19,7 +22,7 @@ use loom::{
     thread,
 };
 
-use super::state::{Snapshot, State, TransitionToIdle, TransitionToNotified};
+use super::state::{Snapshot, State, TransitionToIdle, TransitionToNotified, TransitionToRunning};
 
 /// What the owner thread's future did.
 #[derive(Default)]
@@ -35,7 +38,7 @@ struct Owner {
 /// A task that was polled once and is idle (not notified), as after `spawn` + a `Pending` poll.
 fn idle_task() -> State {
     let state = State::new();
-    assert!(!state.transition_to_running());
+    assert_eq!(state.transition_to_running(), TransitionToRunning::Success);
     assert!(matches!(state.transition_to_idle(), TransitionToIdle::Ok));
     state
 }
@@ -44,7 +47,13 @@ fn idle_task() -> State {
 /// `ready_after`: the future returns `Ready` on this poll number (`usize::MAX`: never).
 fn run(state: &State, owner: &Owner, ready_after: usize) {
     loop {
-        if state.transition_to_running() {
+        let to_running = state.transition_to_running();
+        if to_running == TransitionToRunning::Failed {
+            // Shut down while this notification was queued: nothing runs.
+            assert!(state.load().is_complete());
+            return;
+        }
+        if to_running == TransitionToRunning::Cancelled {
             assert!(!owner.completed.load(SeqCst));
             owner.cancelled.store(true, SeqCst);
             state.transition_to_complete();
@@ -291,7 +300,41 @@ impl Cell {
     /// The task's only poll returns `Ready`: store the output, then `Harness::complete`, then the
     /// scheduler drops the task's reference (`drop_reference`).
     fn run_to_completion(&self) {
-        assert!(!self.state.transition_to_running());
+        assert_eq!(
+            self.state.transition_to_running(),
+            TransitionToRunning::Success
+        );
+        self.store_and_complete();
+        self.drop_reference();
+    }
+
+    /// The owned-task list's reference (`OwnedTasks::bind`).
+    fn bind(&self) {
+        self.state.ref_inc();
+    }
+
+    /// `Harness::shutdown` (the runtime is dropped, on the owner thread), then the list's
+    /// reference goes (`Task::shutdown`).
+    fn shutdown(&self) {
+        if self.state.transition_to_shutdown() {
+            // `cancel_task` stores the cancelled output, then `complete`.
+            self.store_and_complete();
+        }
+        self.drop_reference();
+    }
+
+    /// A notification still queued when its task was shut down: the queue drops it, or a poll
+    /// of it does nothing (`TransitionToRunning::Failed`), then its reference goes.
+    fn stale_notification(&self) {
+        assert_eq!(
+            self.state.transition_to_running(),
+            TransitionToRunning::Failed
+        );
+        self.drop_reference();
+    }
+
+    /// Store the output (RUNNING held), then `Harness::complete`.
+    fn store_and_complete(&self) {
         // SAFETY: RUNNING; only the task touches the stage while it runs.
         self.output
             .with_mut(|p| unsafe { *p = Some(Output(self.outputs_dropped.clone())) });
@@ -307,7 +350,6 @@ impl Cell {
                 None => panic!("waker missing"),
             });
         }
-        self.drop_reference();
     }
 
     /// `can_read_output` + `set_join_waker`.
@@ -477,5 +519,85 @@ fn join_drop_after_poll_races_completion() {
         cell.run_to_completion();
         join.join().unwrap();
         cell.assert_released();
+    });
+}
+
+// ===== Runtime drop: `OwnedTasks` shutdown =====
+
+/// The runtime is dropped while its never-polled task (notification still queued) is awaited by
+/// a JoinHandle on another thread: the JoinHandle gets the (cancelled) output, never a lost
+/// wake; the queued notification runs nothing; the output is dropped once and the cell released
+/// once.
+#[test]
+fn join_races_shutdown() {
+    loom::model(|| {
+        let cell = Cell::new();
+        cell.bind();
+        let owner = {
+            let cell = cell.clone();
+            thread::spawn(move || {
+                cell.shutdown();
+                cell.stale_notification();
+            })
+        };
+        let out = loom::future::block_on(std::future::poll_fn(|cx| cell.poll_join(cx)));
+        drop(out);
+        cell.drop_join_handle();
+        owner.join().unwrap();
+        cell.assert_released();
+    });
+}
+
+/// The JoinHandle is dropped on another thread while the runtime shuts the task down.
+#[test]
+fn join_drop_races_shutdown() {
+    loom::model(|| {
+        let cell = Cell::new();
+        cell.bind();
+        let join = {
+            let cell = cell.clone();
+            thread::spawn(move || cell.drop_join_handle())
+        };
+        cell.shutdown();
+        cell.stale_notification();
+        join.join().unwrap();
+        cell.assert_released();
+    });
+}
+
+/// An abort (and the wake it forwards) from another thread races the owner's shutdown of an
+/// idle task: the task ends cancelled exactly once, and the forwarded wake, handled after the
+/// shutdown, polls nothing.
+#[test]
+fn shutdown_races_remote_abort() {
+    loom::model(|| {
+        let state = Arc::new(idle_task());
+        let owner = Arc::new(Owner::default());
+        let fwd = Arc::new(AtomicBool::new(false));
+
+        let remote = {
+            let (state, fwd) = (state.clone(), fwd.clone());
+            thread::spawn(move || {
+                if abort_remote(&state) {
+                    fwd.store(true, SeqCst);
+                }
+            })
+        };
+
+        // `Harness::shutdown`.
+        if state.transition_to_shutdown() {
+            assert!(!owner.cancelled.load(SeqCst));
+            owner.cancelled.store(true, SeqCst);
+            state.transition_to_complete();
+        }
+        remote.join().unwrap();
+        // The remote queue's wake reaches nothing that runs (the runtime is gone), but even a
+        // poll of it does nothing.
+        take_forwarded(&fwd, &state, &owner, usize::MAX);
+
+        let snap = state.load();
+        assert!(snap.is_complete() && snap.is_cancelled(), "{snap:?}");
+        assert!(owner.cancelled.load(SeqCst));
+        assert_eq!(owner.polls.load(SeqCst), 0);
     });
 }

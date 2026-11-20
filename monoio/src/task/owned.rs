@@ -103,3 +103,106 @@ impl<S: 'static> OwnedTasks<S> {
         unsafe { (*self.list.get()).len() }
     }
 }
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use std::{
+        cell::RefCell,
+        future::Future,
+        pin::Pin,
+        rc::Rc,
+        task::{Context, Poll},
+    };
+
+    use super::*;
+    use crate::task::{new_task, JoinHandle, Schedule};
+
+    /// Queues nothing: the tests never poll through a waker.
+    struct NoQueue;
+    impl Schedule for NoQueue {
+        fn schedule(&self, task: Task<Self>) {
+            drop(task);
+        }
+    }
+
+    /// Records its drop.
+    struct Probe(Rc<RefCell<Vec<usize>>>, usize);
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            self.0.borrow_mut().push(self.1);
+        }
+    }
+
+    fn task(log: &Rc<RefCell<Vec<usize>>>, i: usize) -> (Task<NoQueue>, JoinHandle<usize>) {
+        let probe = Probe(log.clone(), i);
+        new_task(
+            16,
+            async move {
+                let probe = probe;
+                probe.1
+            },
+            NoQueue,
+        )
+    }
+
+    fn poll_join(h: &mut JoinHandle<usize>) -> Poll<Result<usize, crate::task::JoinError>> {
+        Pin::new(h).poll(&mut Context::from_waker(std::task::Waker::noop()))
+    }
+
+    /// Indices stay consistent through swap-removal; the list's references are released.
+    #[test]
+    fn bind_remove_close() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let owned = OwnedTasks::default();
+        let tasks: Vec<_> = (0..3).map(|i| task(&log, i)).collect();
+        for (t, _) in &tasks {
+            assert!(owned.bind(t));
+        }
+        assert_eq!(owned.len(), 3);
+        // Remove the first: the last moves into its slot.
+        drop(owned.remove(&tasks[0].0).unwrap());
+        assert_eq!(tasks[0].0.header().owned_idx.get(), NOT_OWNED);
+        assert_eq!(tasks[2].0.header().owned_idx.get(), 0);
+        assert!(owned.remove(&tasks[0].0).is_none());
+        drop(owned.remove(&tasks[2].0).unwrap());
+        assert_eq!(tasks[1].0.header().owned_idx.get(), 0);
+        let rest = owned.close_and_take();
+        assert_eq!(rest.len(), 1);
+        assert!(!owned.bind(&tasks[0].0), "closed");
+        drop(rest);
+        drop(tasks);
+        // Every future dropped exactly once (with its last reference: nothing ran here).
+        let mut dropped = log.borrow().clone();
+        dropped.sort_unstable();
+        assert_eq!(dropped, [0, 1, 2]);
+    }
+
+    /// `shutdown` drops the future, resolves the JoinHandle cancelled; the queued notification
+    /// then runs nothing; a completed task is left alone.
+    #[test]
+    fn shutdown_cancels() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let owned = OwnedTasks::default();
+        let (queued, mut h1) = task(&log, 1);
+        let (done, mut h2) = task(&log, 2);
+        assert!(owned.bind(&queued));
+        assert!(owned.bind(&done));
+        // `done` leaves the list as it would on completion (`NoQueue::release` is the default
+        // `None`, so the test does it), then runs to completion.
+        drop(owned.remove(&done).unwrap());
+        done.run();
+        assert_eq!(poll_join(&mut h2).map(|r| r.unwrap()), Poll::Ready(2));
+        for t in owned.close_and_take() {
+            t.shutdown();
+        }
+        assert_eq!(*log.borrow(), [2, 1], "future dropped by the shutdown");
+        match poll_join(&mut h1) {
+            Poll::Ready(Err(e)) => assert!(e.is_cancelled()),
+            _ => panic!("not cancelled"),
+        }
+        // The notification queued since the spawn: a poll of it runs nothing.
+        queued.run();
+        drop(h1);
+        drop(h2);
+    }
+}

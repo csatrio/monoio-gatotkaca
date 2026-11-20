@@ -27,7 +27,7 @@ PKG=(-p adaptif-gatotkaca-monoio --features sync --lib)
 
 # <test-name filter> <LOOM_MAX_PREEMPTIONS> <minimum number of tests>
 LOOM_GROUPS=(
-  "task::loom_tests 3 9"
+  "task::loom_tests 3 12"
   "blocking::loom_tests 2 4"
   "utils::spin_lock::loom_tests 2 2"
   "time::driver::loom_tests 3 8"
@@ -46,6 +46,7 @@ MIRI_MODULES=(
   driver::op::send:: driver::chain
   blocking::queue blocking::mpmc blocking::idle
   io::ready io::interest io::util::split time::driver::wheel
+  task::owned
 )
 # Modules that leak on purpose (a handle in driver::shared_fd, `Box::leak` for 'static buffers in
 # buf::io_buf): run with -Zmiri-ignore-leaks.
