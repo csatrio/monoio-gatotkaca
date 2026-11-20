@@ -1054,18 +1054,49 @@ const FULL_TCP_BUFFERS: [(usize, i32); 4] = [
     (16 << 10, 16 << 10),
 ];
 
+/// What the peer sends after the server closed, before it reads anything.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PeerSends {
+    Nothing,
+    /// A pipelined request: one application-data record.
+    Request,
+    /// The request, then a close_notify alert.
+    RequestCloseNotify,
+}
+
+/// A pipelined request the peer sends into a lingering socket (one record).
+const PIPELINED: usize = 4 << 10;
+
+/// The inode of the socket open at `fd`, `None` when `fd` is not an open socket.
+fn socket_inode(fd: i32) -> Option<u64> {
+    use monoio::uring::libc;
+    // SAFETY: `stat` is plain integers; all-zero is a valid value.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `st` is a live, writable `stat` for the duration of the call; on a closed fd the
+    // call fails with EBADF and writes nothing.
+    let rc = unsafe { libc::fstat(fd, &mut st) };
+    (rc == 0 && st.st_mode & libc::S_IFMT == libc::S_IFSOCK).then_some(st.st_ino)
+}
+
 /// One round: the peer reads nothing until the server has filled the path (a 64 KiB write
 /// stays pending for 200 ms) and closed. A record TCP took only part of when its queue filled
-/// stays in kTLS; the close must not lose it.
+/// stays in kTLS; the close must not lose it. With `peer` other than `Nothing` (drop only), the
+/// peer first sends into the lingering socket, then reads.
 ///
 /// The peer's small receive buffer (set before connect: small window scale) bounds TCP's size
 /// goal to half its window, so a 16 KiB record spans many skbs and TCP's memory check (at
 /// each new skb) runs inside records; the server's small send buffer makes it trip early.
-fn full_tcp_buffer_close(suite: SupportedCipherSuite, shutdown: bool, round: usize) {
+fn full_tcp_buffer_close(
+    suite: SupportedCipherSuite,
+    shutdown: bool,
+    round: usize,
+    peer: PeerSends,
+) {
     use std::os::fd::AsRawFd;
     use std::sync::mpsc;
     const CHUNK: usize = 64 << 10;
     const LEN: usize = 4 << 20;
+    assert!(!shutdown || peer == PeerSends::Nothing);
     let (rcvbuf, sndbuf) = FULL_TCP_BUFFERS[round];
     let data = xorshift(0x9e37_79b9_7f4a_7c15 ^ round as u64, LEN);
     let ccfg = client_config(suite);
@@ -1085,6 +1116,13 @@ fn full_tcp_buffer_close(suite: SupportedCipherSuite, shutdown: bool, round: usi
             go_rx
                 .recv_timeout(Duration::from_secs(10))
                 .expect("server never closed");
+            if peer != PeerSends::Nothing {
+                c.write_all(&xorshift(0x5eed, PIPELINED)).unwrap();
+            }
+            if peer == PeerSends::RequestCloseNotify {
+                c.conn.send_close_notify();
+                c.flush().unwrap();
+            }
             let mut got = Vec::new();
             let mut buf = vec![0u8; 64 << 10];
             let end = loop {
@@ -1117,14 +1155,34 @@ fn full_tcp_buffer_close(suite: SupportedCipherSuite, shutdown: bool, round: usi
                 .expect("shutdown hung")
                 .unwrap();
             drop(s);
-        } else {
+        } else if peer == PeerSends::Nothing {
             drop(s);
+            go_tx.send(()).unwrap();
+        } else {
+            let fd = s.as_raw_fd();
+            let inode = socket_inode(fd).unwrap();
+            drop(s);
+            // Time for an immediate close to happen; a linger can't end meanwhile (the peer
+            // reads nothing).
+            monoio::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(
+                socket_inode(fd),
+                Some(inode),
+                "{:?}, round {}: the dropped stream did not linger (no record held), the test \
+                 proves nothing",
+                suite.suite(),
+                round + 1,
+            );
             go_tx.send(()).unwrap();
         }
         (total, join(client).await)
     });
     let diff = got.iter().zip(&data[..total]).position(|(a, b)| a != b);
-    let what = if shutdown { "shutdown" } else { "drop" };
+    let what = match (shutdown, peer) {
+        (true, _) => "shutdown".to_string(),
+        (false, PeerSends::Nothing) => "drop".to_string(),
+        (false, peer) => format!("drop, peer sends {peer:?}"),
+    };
     assert!(
         got.len() == total && diff.is_none(),
         "{what}, round {}/{}, {:?}, rcvbuf {rcvbuf}, sndbuf {sndbuf}: server wrote {total} \
@@ -1145,6 +1203,17 @@ fn full_tcp_buffer_close(suite: SupportedCipherSuite, shutdown: bool, round: usi
             suite.suite(),
         );
     }
+    if peer != PeerSends::Nothing {
+        // A FIN without close_notify (the server dropped without `shutdown()`), not a reset.
+        assert!(
+            matches!(&end, Err(e) if e.kind() == io::ErrorKind::UnexpectedEof),
+            "{what}, round {}/{}, {:?}, rcvbuf {rcvbuf}, sndbuf {sndbuf}: expected FIN \
+             (UnexpectedEof), got {end:?}",
+            round + 1,
+            FULL_TCP_BUFFERS.len(),
+            suite.suite(),
+        );
+    }
 }
 
 /// Fill TCP's send queue (the peer reads nothing), drop without `shutdown()`, then let the
@@ -1153,7 +1222,7 @@ fn full_tcp_buffer_close(suite: SupportedCipherSuite, shutdown: bool, round: usi
 fn drop_with_full_tcp_buffer_delivers_every_record() {
     for suite in FULL_TCP_SUITES {
         for round in 0..FULL_TCP_BUFFERS.len() {
-            full_tcp_buffer_close(suite, false, round);
+            full_tcp_buffer_close(suite, false, round, PeerSends::Nothing);
         }
     }
 }
@@ -1165,7 +1234,32 @@ fn drop_with_full_tcp_buffer_delivers_every_record() {
 fn shutdown_with_full_tcp_buffer_delivers_every_record() {
     for suite in FULL_TCP_SUITES {
         for round in 0..FULL_TCP_BUFFERS.len() {
-            full_tcp_buffer_close(suite, true, round);
+            full_tcp_buffer_close(suite, true, round, PeerSends::Nothing);
+        }
+    }
+}
+
+/// Bug #1393: fill TCP's send queue, drop without `shutdown()` (records held: the stream
+/// lingers), then the peer sends a pipelined request (and, in a second pass, a close_notify)
+/// before it reads anything. Every byte written must still arrive, and the end must be a FIN,
+/// not a reset: a close with unread receive data sends RST and drops TCP's send queue, so the
+/// linger has to read and discard what arrives.
+///
+/// Deterministic: the linger ends only once TCP has every record, and TCP's queue is full until
+/// the peer reads, which it does only after its records were sent (and on loopback, arrived:
+/// they go out ahead of the ACKs its reads trigger). So the server's socket always holds unread
+/// data while the linger waits; the test checks that the stream did linger.
+#[test]
+fn drop_with_peer_data_delivers_every_record_then_fin() {
+    for suite in [
+        cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        cs::TLS13_AES_128_GCM_SHA256,
+    ] {
+        for peer in [PeerSends::Request, PeerSends::RequestCloseNotify] {
+            // The rounds that hold a record in every suite (see `FULL_TCP_BUFFERS`).
+            for round in 0..2 {
+                full_tcp_buffer_close(suite, false, round, peer);
+            }
         }
     }
 }

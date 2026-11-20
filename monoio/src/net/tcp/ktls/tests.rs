@@ -971,3 +971,137 @@ fn runtime_drop_closes_a_stream_lingering_on_another_runtime() {
 fn runtime_drop_closes_a_stream_lingering_after_its_first_runtime_is_gone() {
     runtime_drop_with_the_stream_on_another_runtime(true);
 }
+
+// ---- the drain target and a pending socket error (`DrainTarget::reached`, POLLERR) ----
+
+/// How the client makes the server's kernel fail the receive side.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BadRecord {
+    /// A well-formed application-data record whose payload is garbage: it fails authentication
+    /// when the server's kernel decrypts it, i.e. in the server's `recv`.
+    BadMac,
+    /// A record header whose length exceeds the maximum: the kernel's record parser rejects it
+    /// as soon as the header arrives, without any `recv`.
+    Oversized,
+}
+
+impl BadRecord {
+    fn bytes(self) -> Vec<u8> {
+        match self {
+            // Longer than any cipher's overhead, so the parser takes it as a record.
+            Self::BadMac => [&[0x17, 0x03, 0x03, 0x00, 0x40][..], &[0xa5; 0x40]].concat(),
+            // The header plus the TLS 1.2 explicit nonce: the parser looks at a record only
+            // once it has the header and the nonce (`prot->prepend_size`).
+            Self::Oversized => [&[0x17, 0x03, 0x03, 0xff, 0xff][..], &[0xa5; 8]].concat(),
+        }
+    }
+}
+
+/// A plain rustls client (no kTLS): handshake, read the server's "!" (its kernel has the keys
+/// from then on), write `bad` straight onto the TCP socket, report `sent`, then keep the socket
+/// open until `done`.
+fn bad_record_client(
+    addr: SocketAddr,
+    suite: SupportedCipherSuite,
+    bad: Vec<u8>,
+    sent: mpsc::Sender<()>,
+    done: mpsc::Receiver<()>,
+) {
+    use std::io::{Read, Write};
+    let mut sock = std::net::TcpStream::connect(addr).unwrap();
+    sock.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+    let mut conn =
+        ClientConnection::new(client_config(suite), ServerName::try_from(DOMAIN).unwrap()).unwrap();
+    while conn.is_handshaking() {
+        conn.complete_io(&mut sock).unwrap();
+    }
+    while conn.wants_write() {
+        conn.write_tls(&mut sock).unwrap();
+    }
+    let mut bang = [0u8; 1];
+    loop {
+        match conn.reader().read(&mut bang) {
+            Ok(1) => break,
+            Ok(n) => panic!("read {n} bytes"),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => panic!("read: {e}"),
+        }
+        assert!(conn.read_tls(&mut sock).unwrap() > 0, "server closed early");
+        conn.process_new_packets().unwrap();
+    }
+    assert_eq!(&bang, b"!");
+    sock.write_all(&bad).unwrap();
+    sent.send(()).unwrap();
+    let _ = done.recv_timeout(IO_TIMEOUT);
+}
+
+/// `DrainTarget::reached` once the socket has an error pending (`sk_err`, POLLERR) while TCP is
+/// still ESTABLISHED: the kernel's later pushes of held records would fail, so a lingering
+/// close must not wait for them. The target is one TCP never reaches while open, so only the
+/// POLLERR branch of `sys::tcp_tx_at_most` can make it true.
+///
+/// Two ways to get `sk_err` set, checked where each leaves it pending:
+/// - `BadMac`: the failed decryption in `recv` sets `sk_err` (`tls_err_abort`) and returns the
+///   error directly, so `sk_err` stays set after the read (before it: no error, not reached);
+/// - `Oversized`: the record parser sets `sk_err` when the header arrives, before any read (a
+///   read then returns it through `sock_error`, which clears it).
+#[test]
+fn drain_target_reached_on_pending_socket_error() {
+    use super::drain::DrainTarget;
+    for suite in BOTH {
+        for bad in [BadRecord::BadMac, BadRecord::Oversized] {
+            let what = format!("{suite:?}, {bad:?}");
+            let (sent_tx, sent_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel::<()>();
+            let mut rt = RuntimeBuilder::<IoUringDriver>::new()
+                .enable_timer()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let client = thread::spawn(move || {
+                    bad_record_client(addr, suite, bad.bytes(), sent_tx, done_rx)
+                });
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut s = tcp.into_ktls(server_config(suite)).await.unwrap();
+                let fd = s.as_raw_fd();
+                // Control: an open, healthy connection does not reach the target.
+                assert!(!DrainTarget::never().reached(fd), "{what}: before");
+                s.write_all(b"!").await.unwrap();
+                sent_rx.recv_timeout(IO_TIMEOUT).unwrap();
+                // Let the record arrive (loopback: well within this).
+                crate::time::sleep(Duration::from_millis(50)).await;
+                let pending = |when: &str| {
+                    let tcp = sys::tcp_tx(fd).unwrap();
+                    assert!(tcp.open, "{what}: {when}: TCP left ESTABLISHED: {tcp:?}");
+                    assert!(
+                        DrainTarget::never().reached(fd),
+                        "{what}: {when}: no POLLERR"
+                    );
+                };
+                match bad {
+                    BadRecord::BadMac => {
+                        // Not decrypted yet: no error.
+                        assert!(!DrainTarget::never().reached(fd), "{what}: before the read");
+                        let err = read_err(&mut s).await;
+                        assert!(err.to_string().contains("bad MAC"), "{what}: {err}");
+                        pending("after the read");
+                    }
+                    BadRecord::Oversized => {
+                        pending("before any read");
+                        let err = read_err(&mut s).await;
+                        assert!(err.to_string().contains("too large"), "{what}: {err}");
+                    }
+                }
+                drop(done_tx);
+                while !client.is_finished() {
+                    crate::time::sleep(Duration::from_millis(2)).await;
+                }
+                if let Err(p) = client.join() {
+                    std::panic::resume_unwind(p);
+                }
+            });
+        }
+    }
+}
