@@ -14,7 +14,7 @@ GK_SHIM_SMOKE_MIN="${GK_SHIM_SMOKE_MIN:-8}"
 # The same for the shim's net tests: "<file>:<tests it has>" (update when a file gains tests).
 GK_SHIM_NET_MIN="${GK_SHIM_NET_MIN:-tcp_stream:8 tcp_split:1 tcp_into_split:3 udp:29 uds_stream:10 net_send_sync:1 net_shim:5 gk_ktls:3}"
 # And its fs tests (tokio's ported ones and tests/fs_shim.rs).
-GK_SHIM_FS_MIN="${GK_SHIM_FS_MIN:-fs_file:20 fs_dir:7 fs_link:5 fs_open_options:8 fs_copy:2 fs_canonicalize_dir:1 fs_try_exists:1 fs_remove_dir_all:1 fs_remove_file:1 fs_rename:1 fs_write:1 fs_shim:10}"
+GK_SHIM_FS_MIN="${GK_SHIM_FS_MIN:-fs_file:21 fs_dir:7 fs_link:5 fs_open_options:8 fs_copy:2 fs_canonicalize_dir:1 fs_try_exists:1 fs_remove_dir_all:1 fs_remove_file:1 fs_rename:1 fs_write:1 fs_shim:10}"
 # The same for the shim's signal tests (one binary each: signal handlers are process-wide).
 GK_SHIM_SIGNAL_MIN="${GK_SHIM_SIGNAL_MIN:-signal_ctrl_c:1 signal_usr1:1 signal_twice:1 signal_drop_recv:1 signal_drop_rt:1 signal_drop_signal:1 signal_multi_rt:1 signal_notify_both:1 signal_realtime:1 signal_shim:5}"
 # The same for the time / io-std tests (tokio 1.54.1's ports, paused clock included, and the shim's own).

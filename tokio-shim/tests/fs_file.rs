@@ -205,6 +205,35 @@ fn coop_seek_only() {
     });
 }
 
+/// Issue #1339: a flush-only loop yields. Each `start_seek` leaves a completed op in flight;
+/// `flush` waits on it, which in tokio polls the `spawn_blocking` `JoinHandle` and spends a coop
+/// budget unit. The loop is bounded so a flush that never yields makes the task complete.
+#[test]
+fn coop_flush_only() {
+    run(async {
+        const FLUSHES: usize = 10_000;
+        let mut tempfile = tempfile();
+        tempfile.write_all(HELLO).unwrap();
+        let mut file = File::from_std(std::fs::File::open(tempfile.path()).unwrap());
+
+        let mut task = task::spawn(async move {
+            for _ in 0..FLUSHES {
+                tokio::io::AsyncSeek::start_seek(
+                    std::pin::Pin::new(&mut file),
+                    std::io::SeekFrom::Start(0),
+                )
+                .unwrap();
+                file.flush().await.unwrap();
+            }
+        });
+
+        assert!(
+            task.poll().is_pending(),
+            "did not yield: {FLUSHES} flushes completed in one poll without a Pending (#1339)"
+        );
+    });
+}
+
 #[test]
 #[cfg_attr(
     target_os = "emscripten",

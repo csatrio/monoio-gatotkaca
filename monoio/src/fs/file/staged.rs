@@ -563,18 +563,42 @@ impl Inner {
         if let Some(e) = self.last_write_err.take() {
             return Poll::Ready(Err(e.into()));
         }
-        match std::task::ready!(self.poll_op(cx)) {
-            Some(Operation::Write(res)) => Poll::Ready(res),
-            _ => Poll::Ready(Ok(())),
+        let coop = self.poll_coop(cx);
+        let coop = std::task::ready!(coop);
+        let out = match std::task::ready!(self.poll_op(cx)) {
+            Some(Operation::Write(res)) => res,
+            _ => Ok(()),
+        };
+        if let Some(coop) = coop {
+            coop.made_progress();
+        }
+        Poll::Ready(out)
+    }
+
+    /// With an op to wait for, spends one unit of the task's coop budget, as tokio's
+    /// `JoinHandle` poll does (given back if the op is pending: the guard is dropped without
+    /// `made_progress`). Idle: no spend (#1339).
+    fn poll_coop(
+        &self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<crate::task::coop::RestoreOnPending>> {
+        match self.state {
+            State::Busy(_) => crate::task::coop::poll_proceed(cx).map(Some),
+            State::Idle(_) => Poll::Ready(None),
         }
     }
 
     /// Waits until idle; a write error is kept for the next write or flush (tokio's
     /// `complete_inflight`).
     pub(crate) fn poll_complete_inflight(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        let coop = self.poll_coop(cx);
+        let coop = std::task::ready!(coop);
         // At most one op is in flight, so one result leaves the state idle.
         if let Some(Operation::Write(Err(e))) = std::task::ready!(self.poll_op(cx)) {
             self.last_write_err = Some(e.kind());
+        }
+        if let Some(coop) = coop {
+            coop.made_progress();
         }
         Poll::Ready(())
     }
