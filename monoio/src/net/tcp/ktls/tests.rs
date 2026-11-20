@@ -406,3 +406,55 @@ fn server_sends_alert_record() {
         );
     }
 }
+
+/// The TCP stream ends after data without close_notify: `UnexpectedEof` (a possible truncation,
+/// as with rustls/tokio-rustls), on every read; never a clean `Ok(0)`.
+#[test]
+fn eof_without_close_notify_is_unexpected() {
+    for suite in BOTH {
+        with_pair(
+            suite,
+            |c| {
+                c.send_data(b"data");
+                c.sock.shutdown(std::net::Shutdown::Write).unwrap();
+                c.wait_closed();
+            },
+            |mut s| async move {
+                crate::time::sleep(Duration::from_millis(50)).await;
+                let mut buf = [0u8; 64];
+                let n = s.read(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"data");
+                for _ in 0..2 {
+                    let e = read_err(&mut s).await;
+                    assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof, "{e}");
+                }
+                assert!(!s.is_read_closed());
+            },
+        );
+    }
+}
+
+/// close_notify, then the TCP FIN: a clean end of stream (`Ok(0)`), also on later reads.
+#[test]
+fn close_notify_then_fin_is_clean_eof() {
+    for suite in BOTH {
+        with_pair(
+            suite,
+            |c| {
+                c.send_data(b"data");
+                c.send(RecordType::ALERT, &[1, 0]);
+                c.sock.shutdown(std::net::Shutdown::Write).unwrap();
+                c.wait_closed();
+            },
+            |mut s| async move {
+                crate::time::sleep(Duration::from_millis(50)).await;
+                let mut buf = [0u8; 64];
+                let n = s.read(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"data");
+                assert_eq!(s.read(&mut buf).await.unwrap(), 0);
+                assert!(s.is_read_closed());
+                assert_eq!(s.read(&mut buf).await.unwrap(), 0);
+            },
+        );
+    }
+}
