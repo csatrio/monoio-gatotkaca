@@ -16,7 +16,7 @@ scripts/selftest.sh              # tests the tooling itself (tree guard + zero-c
 | fmt | `check/fmt.sh` | `cargo fmt --all -- --check` |
 | clippy | `check/clippy.sh` | `cargo clippy --workspace --all-targets <features> -- -D warnings` |
 | test | `check/test.sh` | `cargo test --workspace --no-fail-fast <features>` under `/tmp/test.lock` |
-| loom-miri | `check/loom-miri.sh` | the engine's loom models (every `*::loom_tests` group with its `LOOM_MAX_PREEMPTIONS` and a minimum test count, `--cfg loom`, release, `target/loom`) and miri over the lib modules without io_uring FFI (nightly + `miri` component, `target/miri`); under `/tmp/test.lock`, about 3 min |
+| loom-miri | `check/loom-miri.sh` | the engine's loom models (every `*::loom_tests` group with its `LOOM_MAX_PREEMPTIONS` and a minimum test count, `--cfg loom`, release, `target/loom`) plus the tokio shim's vendored loom models (`SHIM_LOOM_GROUPS`), and miri over the engine's and the shim's lib modules without io_uring FFI (nightly + `miri` component, `target/miri`); under `/tmp/test.lock` |
 | tree | `check/tree-guard.sh` | `tower-service`, native-tls/openssl/boring, a second async runtime, a non-shim or second `tokio` must be absent from the whole tree (normal+build+dev, all targets, the repo feature set) |
 | shim | `check/shim-build.sh` | the `tokio` shim (tokio-shim/, tokio-shim-macros/): every feature builds alone, fmt, clippy, doc, cargo deny (licenses, bans), vendored files match `vendor-tokio.toml`, one tokio = the shim and it pulls no mio/tokio-util/openssl |
 | zc | `zc-check.sh` | zero-copy proof, see below |

@@ -42,9 +42,13 @@ LOOM_GROUPS=(
 )
 
 SHIM_LOOM_PKG=(-p tokio --features full --lib)
-# Same format. Minimums = the number of `#[test]`s in the vendored files.
+# Same format, plus optional libtest arguments after the minimum. Minimums = the number of `#[test]`s
+# in the vendored files (56 + 2). Three models run with one preemption instead of tokio's two: at two,
+# `loom_watch::wait_for_test` alone did not finish in 35 min and `loom_mpsc::try_recv` and
+# `loom_rwlock::concurrent_read_write` took several minutes each (workstation, 2026-11-21).
 SHIM_LOOM_GROUPS=(
-  "sync::tests::loom_ 2 56"
+  "sync::tests::loom_ 2 53 --skip loom_watch::wait_for_test --skip loom_mpsc::try_recv --skip loom_rwlock::concurrent_read_write"
+  "sync::tests::loom_watch::wait_for_test 1 3 sync::tests::loom_mpsc::try_recv sync::tests::loom_rwlock::concurrent_read_write --exact"
   "sync::watch::tests 2 2"
 )
 
@@ -86,17 +90,18 @@ passed() { awk '/^test result:/ { for (i=1;i<=NF;i++) if ($i ~ /^passed;?$/) n=$
 
 # <LOOM_MAX_BRANCHES> <package args...> -- <groups...>
 run_loom_groups() {
-  local rc=0 g filter pre min log n pkg=() branches="$1"
+  local rc=0 g filter pre min extra log n pkg=() branches="$1"
   shift
   while [ "$1" != -- ]; do pkg+=("$1"); shift; done
   shift
   for g in "$@"; do
-    read -r filter pre min <<<"$g"
+    read -r filter pre min extra <<<"$g"
     log="$(mktemp)"
-    gk_info "loom: $filter (LOOM_MAX_PREEMPTIONS=$pre; ${pkg[*]})"
+    gk_info "loom: $filter $extra (LOOM_MAX_PREEMPTIONS=$pre; ${pkg[*]})"
+    # $extra unquoted on purpose: libtest arguments, none with a space.
     RUSTFLAGS="--cfg loom -C debug-assertions -C overflow-checks" LOOM_MAX_PREEMPTIONS="$pre" LOOM_MAX_BRANCHES="$branches" \
       CARGO_TARGET_DIR="$GK_ROOT/target/loom" \
-      cargo test "${pkg[@]}" --release -- "$filter" 2>&1 | tee "$log"
+      cargo test "${pkg[@]}" --release -- "$filter" $extra 2>&1 | tee "$log"
     if [ "${PIPESTATUS[0]}" != 0 ]; then
       gk_fail "loom: $filter"; rc=1
     else
