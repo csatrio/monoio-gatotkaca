@@ -4,24 +4,33 @@
 //! once each, and that a waiter that registered is either told by the cache or woken.
 //!
 //! No ring is involved: the models call the real `fold` / `clear` / `cached` / `observed` and
-//! `Waiters` functions; the op-slot drain of `poll_dir` (which needs a ring) is left out.
+//! `Waiters` functions, and the waits run the real skeleton of `poll_dir`
+//! (`ScheduledIo::poll_dir_with`: check and fold, register, op lock, drain or arm, check again)
+//! with a [`PollOps`] that has no ring: its "poll" is a word of queued event bits that another
+//! thread fills, as the driver queues a CQE in the op slot before it wakes the fan-out waker.
 //!
 //! RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=3 CARGO_TARGET_DIR=target/loom \
 //!     cargo test -p adaptif-gatotkaca-monoio --features sync --lib --release \
 //!     driver::readiness::loom_tests
 
-use std::task::{Wake, Waker};
+use std::{
+    io,
+    task::{Context, Poll, Wake, Waker},
+};
 
 use loom::{
     sync::{
-        atomic::{AtomicBool, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicU32, Ordering::SeqCst},
         Arc,
     },
     thread,
 };
 
-use super::{Direction, ScheduledIo, Waiter, ASSUMED_WRITE};
-use crate::io::{Interest, Ready};
+use super::{Direction, PollOps, Polls, ScheduledIo, Waiter, Waiters, ASSUMED_WRITE};
+use crate::{
+    driver::ring::RingId,
+    io::{Interest, Ready},
+};
 
 /// A state whose read direction has had its first event (no assumed bit) and is not ready:
 /// what a socket looks like after a `WouldBlock` was cleared. Tick 2.
@@ -135,20 +144,82 @@ impl Wake for Flag {
     }
 }
 
-/// `poll_dir` without a ring, step for step: check the cache, register, take the
-/// direction's op lock, check the cache again. The real code drains the armed poll's queued
-/// events between the lock and the second check (or arms one); with no ring nothing is
-/// armed, so the drain finds nothing and `Pending` is returned. `true`: ready.
-fn poll_dir_no_ring(io: &ScheduledIo, dir: Direction, mut waiter: Waiter<'_>, w: &Waker) -> bool {
-    let mask = dir.mask();
-    if !ScheduledIo::observed(io.cached(), dir, mask, &waiter).is_empty() {
-        return true;
+/// The "poll" of the model: event bits queued for the waiting side, as the driver queues a
+/// poll's CQE in its op slot (only touched under the direction's op lock by the drain, like the
+/// slot). `armed` once the skeleton armed it.
+#[derive(Default)]
+struct Queue {
+    bits: AtomicU32,
+    armed: AtomicBool,
+}
+
+impl Queue {
+    /// What the driver does on a CQE: queue the event, then wake the op slot's waker (the
+    /// direction's fan-out).
+    fn post(&self, io: &ScheduledIo, dir: Direction, event: Ready) {
+        self.bits.fetch_or(event.to_packed(), SeqCst);
+        io.dir(dir).waiters().1.wake_by_ref();
     }
-    let d = io.dir(dir);
-    let (waiters, _fan_out) = d.waiters();
-    waiters.register(&mut waiter, w);
-    let _slot = d.op.lock();
-    !ScheduledIo::observed(io.cached(), dir, mask, &waiter).is_empty()
+}
+
+/// [`PollOps`] without a ring: the drain folds what [`Queue::post`] queued.
+struct NoRing<'a>(&'a Queue);
+
+impl PollOps for NoRing<'_> {
+    fn ring(&self) -> RingId {
+        1
+    }
+
+    fn drain(
+        &mut self,
+        io: &ScheduledIo,
+        dir: Direction,
+        _polls: &mut Polls,
+        _fan: &mut Context<'_>,
+        _error: &mut Option<io::Error>,
+    ) -> bool {
+        if !self.0.armed.load(SeqCst) {
+            return false;
+        }
+        let bits = self.0.bits.swap(0, SeqCst);
+        if bits != 0 {
+            io.fold(dir, Ready::from_packed(bits));
+        }
+        true
+    }
+
+    fn arm(
+        &mut self,
+        _dir: Direction,
+        _polls: &mut Polls,
+        _waiters: &Waiters,
+        _prune: bool,
+    ) -> io::Result<()> {
+        self.0.armed.store(true, SeqCst);
+        Ok(())
+    }
+
+    fn arm_for_cached(&self) -> bool {
+        false
+    }
+}
+
+/// `poll_dir` without a ring: the real skeleton (`poll_dir_with`) with [`NoRing`]. `true`:
+/// ready.
+fn poll_dir_no_ring(
+    io: &ScheduledIo,
+    q: &Queue,
+    dir: Direction,
+    waiter: Waiter<'_>,
+    w: &Waker,
+) -> bool {
+    match io.poll_dir_with(&mut NoRing(q), dir, dir.mask(), waiter, w) {
+        Poll::Ready(r) => {
+            r.unwrap();
+            true
+        }
+        Poll::Pending => false,
+    }
 }
 
 /// A waiter thread polls the read direction while an event thread folds a read event (under
@@ -182,7 +253,7 @@ fn no_lost_wakeup(list: bool) {
         } else {
             Waiter::Dedicated
         };
-        let saw = poll_dir_no_ring(&io, Direction::Read, waiter, &waker);
+        let saw = poll_dir_no_ring(&io, &Queue::default(), Direction::Read, waiter, &waker);
         ev.join().unwrap();
 
         assert!(saw || flag.0.load(SeqCst), "lost wake-up");
@@ -197,4 +268,83 @@ fn no_lost_wakeup_dedicated() {
 #[test]
 fn no_lost_wakeup_list() {
     no_lost_wakeup(true);
+}
+
+/// The event is queued (not folded) by the event thread, as the driver queues a CQE: only a
+/// drain under the op lock folds it. The poll is armed first (the waiter already waited once).
+/// The waiter either sees `READABLE` from its own drain or is woken by the post.
+fn no_lost_queued_event(list: bool) {
+    loom::model(move || {
+        let io = Arc::new(read_not_ready());
+        let _ = io.read.waiters();
+        let q = Arc::new(Queue::default());
+        q.armed.store(true, SeqCst);
+
+        let ev = {
+            let (io, q) = (io.clone(), q.clone());
+            thread::spawn(move || q.post(&io, Direction::Read, Ready::READABLE))
+        };
+
+        let flag = std::sync::Arc::new(Flag(AtomicBool::new(false)));
+        let waker = Waker::from(flag.clone());
+        let mut token = 0;
+        let waiter = if list {
+            Waiter::List(&mut token)
+        } else {
+            Waiter::Dedicated
+        };
+        let saw = poll_dir_no_ring(&io, &q, Direction::Read, waiter, &waker);
+        ev.join().unwrap();
+
+        assert!(saw || flag.0.load(SeqCst), "lost wake-up");
+    });
+}
+
+#[test]
+fn no_lost_queued_event_dedicated() {
+    no_lost_queued_event(false);
+}
+
+#[test]
+fn no_lost_queued_event_list() {
+    no_lost_queued_event(true);
+}
+
+/// #73: `READABLE` is cached (no `WouldBlock` since), and the peer's close is queued on the
+/// armed poll. A poll that finds the cached bit must still fold the queued event, so a loop on
+/// `ready()` waiting for `READ_CLOSED` ends: after the post, the next poll sees it.
+#[test]
+fn cached_bit_still_folds_queued_event() {
+    loom::model(|| {
+        let io = Arc::new(read_not_ready());
+        io.fold(Direction::Read, Ready::READABLE);
+        let _ = io.read.waiters();
+        let q = Arc::new(Queue::default());
+        q.armed.store(true, SeqCst);
+
+        let ev = {
+            let (io, q) = (io.clone(), q.clone());
+            thread::spawn(move || q.post(&io, Direction::Read, Ready::READ_CLOSED))
+        };
+        let waker = Waker::noop();
+        // Concurrent with the post: sees `READABLE` at least.
+        assert!(poll_dir_no_ring(
+            &io,
+            &q,
+            Direction::Read,
+            Waiter::Dedicated,
+            waker
+        ));
+        ev.join().unwrap();
+        // After it: the cached `READABLE` does not hide the queued close.
+        let mut token = 0;
+        assert!(poll_dir_no_ring(
+            &io,
+            &q,
+            Direction::Read,
+            Waiter::List(&mut token),
+            waker
+        ));
+        assert!(io.cached().is_read_closed(), "{:?}", io.cached());
+    });
 }
