@@ -285,14 +285,52 @@ mod cloexec_tests {
             .unwrap();
         let rfd = rx.as_raw_fd();
         drop(tx);
-        // the write end is closed when the engine drops it; wait for the driver-less close
+        // poll with a timeout: a child holding the write end must fail the test, not hang it
+        let mut pfd = libc::pollfd {
+            fd: rfd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid single pollfd; `rfd` is open while `rx` lives.
+        let r = unsafe { libc::poll(&mut pfd, 1, 2000) };
         let mut buf = [0u8; 1];
-        // SAFETY: `rfd` is open while `rx` lives; `buf` is valid for 1 byte.
-        let n = unsafe { libc::read(rfd, buf.as_mut_ptr().cast(), 1) };
+        let n = if r == 1 {
+            // SAFETY: `rfd` is open while `rx` lives; `buf` is valid for 1 byte.
+            unsafe { libc::read(rfd, buf.as_mut_ptr().cast(), 1) }
+        } else {
+            -1
+        };
         let _ = child.kill();
         let _ = child2.kill();
         let _ = child.wait();
         let _ = child2.wait();
+        assert_eq!(r, 1, "reader must see POLLHUP/POLLIN within 2 s");
+        assert_ne!(pfd.revents & (libc::POLLIN | libc::POLLHUP), 0);
         assert_eq!(n, 0, "reader must see EOF");
+    }
+
+    /// #1321: a write end converted with `Stdio::from` and given to a child as stdout
+    /// still delivers the bytes and then EOF (Command clears CLOEXEC when it dup2s onto fd 1).
+    #[test]
+    fn pipe_as_child_stdout_delivers_bytes_then_eof() {
+        use std::io::Read;
+        use std::os::fd::FromRawFd;
+        use std::process::{Command, Stdio};
+
+        let (rx, tx) = new_pipe().unwrap();
+        let mut child = Command::new("echo")
+            .arg("hi")
+            .stdout(Stdio::from(tx))
+            .spawn()
+            .unwrap();
+        child.wait().unwrap();
+        let rfd = rx
+            .try_into_raw_fd()
+            .unwrap_or_else(|_| panic!("read end still in use"));
+        // SAFETY: `rfd` is an open fd whose ownership was just handed over.
+        let mut f = unsafe { std::fs::File::from_raw_fd(rfd) };
+        let mut out = String::new();
+        f.read_to_string(&mut out).unwrap();
+        assert_eq!(out, "hi\n");
     }
 }
