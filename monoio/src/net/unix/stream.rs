@@ -406,6 +406,7 @@ unsafe impl Split for UnixStream {
         // However, for simplicity, we just close the socket using direct syscall.
         let fd = self.as_raw_fd();
         async move {
+            // SAFETY: `shutdown(2)` takes no memory; on a stale fd it only fails.
             match unsafe { libc::shutdown(fd, libc::SHUT_WR) } {
                 -1 => Err(io::Error::last_os_error()),
                 _ => Ok(()),
@@ -506,6 +507,7 @@ unsafe impl CancelableSplit for UnixStream {
         // We could use shutdown op here, which requires kernel 5.11+.
         // However, for simplicity, we just close the socket using direct syscall.
         let fd = self.as_raw_fd();
+        // SAFETY: `shutdown(2)` takes no memory; on a stale fd it only fails.
         match unsafe { libc::shutdown(fd, libc::SHUT_WR) } {
             -1 => Err(io::Error::last_os_error()),
             _ => Ok(()),
@@ -513,28 +515,30 @@ unsafe impl CancelableSplit for UnixStream {
     }
 }
 
-// The `&mut self` traits forward to the shared methods.
-// SAFETY (every forward below): the methods of `Split`/`CancelableSplit` for UnixStream have no
-// precondition beyond those of the trait, and `&mut self` excludes any other future of this
-// stream for as long as the returned one lives.
+// The `&mut self` traits forward to the shared methods of `Split`/`CancelableSplit`, whose only
+// precondition is the trait's caller contract; `&mut self` is its strongest form.
 impl AsyncWriteRent for UnixStream {
     #[inline]
     fn write<T: IoBuf>(&mut self, buf: T) -> impl Future<Output = BufResult<usize, T>> {
+        // SAFETY: `&mut self` excludes every other future of this stream while this one lives.
         unsafe { self.write_shared(buf) }
     }
 
     #[inline]
     fn writev<T: IoVecBuf>(&mut self, buf_vec: T) -> impl Future<Output = BufResult<usize, T>> {
+        // SAFETY: `&mut self` excludes every other future of this stream while this one lives.
         unsafe { self.writev_shared(buf_vec) }
     }
 
     #[inline]
     fn flush(&mut self) -> impl Future<Output = std::io::Result<()>> {
+        // SAFETY: `&mut self` excludes every other future of this stream while this one lives.
         unsafe { self.flush_shared() }
     }
 
     #[inline]
     fn shutdown(&mut self) -> impl Future<Output = std::io::Result<()>> {
+        // SAFETY: `&mut self` excludes every other future of this stream while this one lives.
         unsafe { self.shutdown_shared() }
     }
 }
@@ -546,6 +550,7 @@ impl CancelableAsyncWriteRent for UnixStream {
         buf: T,
         c: CancelHandle,
     ) -> impl Future<Output = BufResult<usize, T>> {
+        // SAFETY: `&mut self` excludes every other future of this stream while this one lives.
         unsafe { self.cancelable_write_shared(buf, c) }
     }
 
@@ -555,16 +560,19 @@ impl CancelableAsyncWriteRent for UnixStream {
         buf_vec: T,
         c: CancelHandle,
     ) -> impl Future<Output = BufResult<usize, T>> {
+        // SAFETY: `&mut self` excludes every other future of this stream while this one lives.
         unsafe { self.cancelable_writev_shared(buf_vec, c) }
     }
 
     #[inline]
     fn cancelable_flush(&mut self, c: CancelHandle) -> impl Future<Output = io::Result<()>> {
+        // SAFETY: `&mut self` excludes every other future of this stream while this one lives.
         unsafe { self.cancelable_flush_shared(c) }
     }
 
     #[inline]
     fn cancelable_shutdown(&mut self, c: CancelHandle) -> impl Future<Output = io::Result<()>> {
+        // SAFETY: `&mut self` excludes every other future of this stream while this one lives.
         unsafe { self.cancelable_shutdown_shared(c) }
     }
 }
@@ -572,11 +580,13 @@ impl CancelableAsyncWriteRent for UnixStream {
 impl AsyncReadRent for UnixStream {
     #[inline]
     fn read<T: IoBufMut>(&mut self, buf: T) -> impl Future<Output = BufResult<usize, T>> {
+        // SAFETY: `&mut self` excludes every other future of this stream while this one lives.
         unsafe { self.read_shared(buf) }
     }
 
     #[inline]
     fn readv<T: IoVecBufMut>(&mut self, buf: T) -> impl Future<Output = BufResult<usize, T>> {
+        // SAFETY: `&mut self` excludes every other future of this stream while this one lives.
         unsafe { self.readv_shared(buf) }
     }
 }
@@ -588,6 +598,7 @@ impl CancelableAsyncReadRent for UnixStream {
         buf: T,
         c: CancelHandle,
     ) -> impl Future<Output = BufResult<usize, T>> {
+        // SAFETY: `&mut self` excludes every other future of this stream while this one lives.
         unsafe { self.cancelable_read_shared(buf, c) }
     }
 
@@ -597,6 +608,7 @@ impl CancelableAsyncReadRent for UnixStream {
         buf: T,
         c: CancelHandle,
     ) -> impl Future<Output = BufResult<usize, T>> {
+        // SAFETY: `&mut self` excludes every other future of this stream while this one lives.
         unsafe { self.cancelable_readv_shared(buf, c) }
     }
 }

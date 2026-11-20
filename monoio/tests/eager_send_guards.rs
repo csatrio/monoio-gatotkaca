@@ -200,10 +200,10 @@ async fn splice_counts() {
 
     let (a, b) = tcp_pair().await;
     let (ar, mut aw) = a.into_split();
-    let (mut br, _bw) = b.into_split();
-    // A second handle of each stream, to call `try_*` while the splice borrows the half.
-    let a_stream = aw.0.clone();
-    let b_stream = br.0.clone();
+    let (mut br, bw) = b.into_split();
+    // The stream through the other half, to call `try_*` while the splice borrows this one.
+    let a_stream: &monoio::net::TcpStream = ar.as_ref();
+    let b_stream: &monoio::net::TcpStream = bw.as_ref();
     let mut buf = [0u8; 16];
 
     // pipe → socket

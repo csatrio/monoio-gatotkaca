@@ -17,13 +17,15 @@ use crate::{
 /// Owned Read Half Part
 ///
 /// The halves share the stream behind an `Rc` and only ever take `&T`: they do IO through the
-/// shared-reference methods of [`Split`], so no `&mut T` exists while both halves live.
+/// shared-reference methods of [`Split`], so no `&mut T` exists while both halves live. The `Rc`
+/// is private to the crate: a half cannot be copied, so there is one read side and one write
+/// side ([`AsRef`] gives `&T` for the stream's `&self` methods).
 #[derive(Debug)]
-pub struct OwnedReadHalf<T>(pub Rc<T>);
-/// Owned Write Half Part
+pub struct OwnedReadHalf<T>(pub(crate) Rc<T>);
+/// Owned Write Half Part (see [`OwnedReadHalf`]).
 #[derive(Debug)]
 #[repr(transparent)]
-pub struct OwnedWriteHalf<T>(pub Rc<T>)
+pub struct OwnedWriteHalf<T>(pub(crate) Rc<T>)
 where
     T: Split;
 
@@ -40,14 +42,20 @@ where
 /// Implementors guarantee that one read-side future and one write-side future may be alive and
 /// polled interleaved (on one thread, or on several if `Self: Sync`) without undefined
 /// behavior: state that both sides touch must sit behind interior mutability, and no reference
-/// to it that conflicts with the other side may be held across an `.await`.
+/// to it that conflicts with the other side may be held across an `.await`. The safe `&self`
+/// methods of `Self` (and its `Debug`) must stay sound while such futures are alive and
+/// suspended: the halves hand out `&Self` ([`AsRef`]).
 ///
 /// # Safety of the methods (callers)
 ///
 /// While a future returned by a read-side method is alive, the caller starts no other read-side
 /// method on the same value; the same holds for the write side. No `&mut Self` exists while any
-/// such future is alive. The owned halves uphold this: each half is unique, its methods take
-/// `&mut self`, and the returned future borrows the half.
+/// such future is alive. The owned halves uphold this: there is exactly one of each (their `Rc`
+/// is private to the crate and `into_split` makes two), their methods take `&mut self` and the
+/// returned future borrows the half, and `&mut Self` comes back only from [`reunite`], which
+/// consumes both halves.
+///
+/// [`reunite`]: OwnedReadHalf::reunite
 pub unsafe trait Split {
     /// Read side: [`AsyncReadRent::read`] through `&self`.
     ///
@@ -197,9 +205,10 @@ where
 impl<Inner: Split> AsyncReadRent for OwnedReadHalf<Inner> {
     #[inline]
     fn read<T: IoBufMut>(&mut self, buf: T) -> impl Future<Output = BufResult<usize, T>> {
-        // SAFETY: this half is the only read side of the stream; the future borrows `self`
-        // mutably, so no other read-side future of this half can start while it lives. Nothing
-        // forms `&mut Inner` while the `Rc` is shared.
+        // SAFETY: this half is the stream's only read side (the `Rc` is crate-private and
+        // `into_split` makes one read half); the future borrows `self` mutably, so no other
+        // read-side future can start while it lives. Nothing forms `&mut Inner` while the `Rc`
+        // is shared: `reunite` takes both halves by value.
         unsafe { self.0.read_shared(buf) }
     }
 
@@ -235,9 +244,10 @@ impl<Inner: CancelableSplit> CancelableAsyncReadRent for OwnedReadHalf<Inner> {
 impl<Inner: Split> AsyncWriteRent for OwnedWriteHalf<Inner> {
     #[inline]
     fn write<T: IoBuf>(&mut self, buf: T) -> impl Future<Output = BufResult<usize, T>> {
-        // SAFETY: this half is the only write side of the stream; the future borrows `self`
-        // mutably, so no other write-side future of this half can start while it lives. Nothing
-        // forms `&mut Inner` while the `Rc` is shared.
+        // SAFETY: this half is the stream's only write side (the `Rc` is crate-private and
+        // `into_split` makes one write half); the future borrows `self` mutably, so no other
+        // write-side future can start while it lives. Nothing forms `&mut Inner` while the `Rc`
+        // is shared: `reunite` takes both halves by value.
         unsafe { self.0.write_shared(buf) }
     }
 
@@ -297,6 +307,23 @@ impl<Inner: CancelableSplit> CancelableAsyncWriteRent for OwnedWriteHalf<Inner> 
     }
 }
 
+impl<T> AsRef<T> for OwnedReadHalf<T> {
+    /// The stream, shared with the write half: only its `&self` methods are reachable, which
+    /// `Split` implementors keep sound while the halves do IO.
+    #[inline]
+    fn as_ref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: Split> AsRef<T> for OwnedWriteHalf<T> {
+    /// The stream, shared with the read half (see [`OwnedReadHalf::as_ref`]).
+    #[inline]
+    fn as_ref(&self) -> &T {
+        &self.0
+    }
+}
+
 impl<T> OwnedReadHalf<T>
 where
     T: Split,
@@ -327,10 +354,11 @@ where
     fn drop(&mut self) {
         // Notes:: shutdown is an async function but rust currently does not support async drop
         // this drop will only execute sync part of `shutdown` function.
-        // SAFETY: no write-side future is alive (each borrows this half, which is being
-        // dropped), and only `&T` is formed: the read half may be in the middle of a read.
         #[allow(unused_must_use)]
         {
+            // SAFETY: no other write-side future is alive (each borrows this half, which is being
+            // dropped) and this one is dropped at once; only `&T` is formed, so the read half may
+            // be in the middle of a read.
             unsafe { self.0.shutdown_shared() };
         }
     }
@@ -413,8 +441,12 @@ mod tests {
     }
 
     impl Mock {
-        // Callers: the read side only (Split contract).
+        /// # Safety
+        ///
+        /// Read side only, one future at a time (the `Split` caller contract).
         async unsafe fn do_read<T: IoBufMut>(&self, mut buf: T) -> BufResult<usize, T> {
+            // SAFETY: only the read side touches `rx`, and the caller runs one read-side future
+            // at a time, so this `&mut` (held across the await below) is the only reference.
             let rx = unsafe { &mut *self.rx.get() };
             YieldOnce(false).await;
             self.ops.set(self.ops.get() + 1);
@@ -428,8 +460,11 @@ mod tests {
             (Ok(n), buf)
         }
 
-        // Callers: the write side only (Split contract).
+        /// # Safety
+        ///
+        /// Write side only, one future at a time (the `Split` caller contract).
         async unsafe fn do_write<T: IoBuf>(&self, buf: T) -> BufResult<usize, T> {
+            // SAFETY: as in `do_read`, for `tx` and the write side.
             let tx = unsafe { &mut *self.tx.get() };
             YieldOnce(false).await;
             self.ops.set(self.ops.get() + 1);
@@ -445,6 +480,7 @@ mod tests {
     // `Cell`s; `UnsafeCell` keeps `Mock` `!Sync`.
     unsafe impl Split for Mock {
         async unsafe fn read_shared<T: IoBufMut>(&self, buf: T) -> BufResult<usize, T> {
+            // SAFETY: read side, under our caller's contract.
             unsafe { self.do_read(buf) }.await
         }
 
@@ -453,6 +489,7 @@ mod tests {
         }
 
         async unsafe fn write_shared<T: IoBuf>(&self, buf: T) -> BufResult<usize, T> {
+            // SAFETY: write side, under our caller's contract.
             unsafe { self.do_write(buf) }.await
         }
 
@@ -478,6 +515,7 @@ mod tests {
             buf: T,
             _c: CancelHandle,
         ) -> BufResult<usize, T> {
+            // SAFETY: read side, under our caller's contract.
             unsafe { self.do_read(buf) }.await
         }
 
@@ -494,6 +532,7 @@ mod tests {
             buf: T,
             _c: CancelHandle,
         ) -> BufResult<usize, T> {
+            // SAFETY: write side, under our caller's contract.
             unsafe { self.do_write(buf) }.await
         }
 
@@ -598,6 +637,57 @@ mod tests {
             assert_eq!(buf, b"xy");
         }
         assert_eq!(r.0.shutdowns.get(), 1);
+    }
+
+    /// `PrefixedReadIo` split: the read side serves the prefix from its cell, then reads the
+    /// inner stream and is suspended there while the write side writes through, and a `&self`
+    /// method of the stream is called through the other half meanwhile.
+    #[test]
+    fn prefixed_halves_interleaved() {
+        let io = crate::io::PrefixedReadIo::new(mock(b"body"), &b"pre"[..]);
+        let (mut r, mut w) = io.into_split();
+        let mut cx = Context::from_waker(Waker::noop());
+        {
+            // The prefix needs no await.
+            let mut rf = std::pin::pin!(r.read(Vec::with_capacity(8)));
+            let Poll::Ready((res, buf)) = rf.as_mut().poll(&mut cx) else {
+                panic!("prefix read pending")
+            };
+            assert_eq!(res.unwrap(), 3);
+            assert_eq!(buf, b"pre");
+        }
+        assert!(!w.as_ref().prefix_finished());
+        {
+            let mut rf = std::pin::pin!(r.read(Vec::with_capacity(8)));
+            let mut wf = std::pin::pin!(w.write(b"out".to_vec()));
+            assert!(rf.as_mut().poll(&mut cx).is_pending());
+            assert!(wf.as_mut().poll(&mut cx).is_pending());
+            let Poll::Ready((res, buf)) = rf.as_mut().poll(&mut cx) else {
+                panic!("read not ready")
+            };
+            assert_eq!(res.unwrap(), 4);
+            assert_eq!(buf, b"body");
+            assert!(matches!(wf.as_mut().poll(&mut cx), Poll::Ready((Ok(3), _))));
+        }
+        {
+            // Cancelable read and write, both suspended at once.
+            let canceller = Canceller::new();
+            let mut rf =
+                std::pin::pin!(r.cancelable_read(Vec::with_capacity(8), canceller.handle()));
+            assert!(rf.as_mut().poll(&mut cx).is_pending());
+            // A `&self` method through the write half while the read future holds its borrow.
+            assert!(w.as_ref().prefix_finished());
+            let mut wf = std::pin::pin!(w.cancelable_write(b"!".to_vec(), canceller.handle()));
+            assert!(wf.as_mut().poll(&mut cx).is_pending());
+            assert!(matches!(rf.as_mut().poll(&mut cx), Poll::Ready((Ok(0), _))));
+            assert!(matches!(wf.as_mut().poll(&mut cx), Poll::Ready((Ok(1), _))));
+        }
+        let Ok(io) = r.reunite(w) else {
+            panic!("halves of one stream")
+        };
+        let io = io.into_inner();
+        assert_eq!(io.tx.into_inner(), b"out!");
+        assert_eq!(io.shutdowns.get(), 0);
     }
 
     #[test]

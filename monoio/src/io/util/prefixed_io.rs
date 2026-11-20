@@ -57,7 +57,7 @@ impl<I, P> PrefixedReadIo<I, P> {
     }
 
     /// If the prefix has read to eof
-    pub fn prefix_finished(&self) -> bool {
+    pub const fn prefix_finished(&self) -> bool {
         self.prefix_finished.get()
     }
 
@@ -81,6 +81,9 @@ fn read_prefix<P: io::Read, T: IoBufMut>(
     if finished.get() {
         return None;
     }
+    // SAFETY: `buf` owns `bytes_total` bytes at `write_ptr`, valid for writes, and we hold the
+    // only reference to it (`&mut T`) for as long as the slice lives. Known gap kept from
+    // upstream (issue #1307): the bytes past `bytes_init` may be uninitialized.
     let slice =
         unsafe { &mut *std::ptr::slice_from_raw_parts_mut(buf.write_ptr(), buf.bytes_total()) };
     match prefix.read(slice) {
@@ -90,6 +93,8 @@ fn read_prefix<P: io::Read, T: IoBufMut>(
             None
         }
         Ok(n) => {
+            // SAFETY: `P::read` wrote the first `n` bytes of the slice; `n <= bytes_total` is
+            // `io::Read`'s contract (not checked, issue #1307).
             unsafe { buf.set_init(n) };
             Some(Ok(n))
         }
@@ -212,8 +217,10 @@ impl<I: CancelableAsyncWriteRent, P> CancelableAsyncWriteRent for PrefixedReadIo
 
 // SAFETY: the write side only forwards to `io`'s write side. The read side touches the prefix
 // state and `io`'s read side; the `&mut P` it forms lives only inside the synchronous
-// `read_prefix` call, and the `Split` caller contract allows one read-side future at a time.
-// `UnsafeCell` makes the type `!Sync`, so both sides stay on one thread.
+// `read_prefix` call (the user's `P::read` cannot reach it again: that needs the read half,
+// which the running read borrows), and the `Split` caller contract allows one read-side future
+// at a time. The only `&self` method, `prefix_finished`, reads a `Cell`. `UnsafeCell` makes the
+// type `!Sync`, so both sides stay on one thread.
 unsafe impl<I: Split, P: io::Read> Split for PrefixedReadIo<I, P> {
     async unsafe fn read_shared<T: IoBufMut>(&self, mut buf: T) -> BufResult<usize, T> {
         // SAFETY: only the read side uses the prefix, and this read-side future is the only one
@@ -235,6 +242,7 @@ unsafe impl<I: Split, P: io::Read> Split for PrefixedReadIo<I, P> {
         let (result, slice) = unsafe { self.read_shared(slice) }.await;
         buf = slice.into_inner();
         if let Ok(n) = result {
+            // SAFETY: the read initialized `n` bytes of the first iovec, which the wrapper covers.
             unsafe { buf.set_init(n) };
         }
         (result, buf)
@@ -297,6 +305,7 @@ unsafe impl<I: CancelableSplit, P: io::Read> CancelableSplit for PrefixedReadIo<
         let (result, slice) = unsafe { self.cancelable_read_shared(slice, c) }.await;
         buf = slice.into_inner();
         if let Ok(n) = result {
+            // SAFETY: as in `readv_shared`.
             unsafe { buf.set_init(n) };
         }
         (result, buf)

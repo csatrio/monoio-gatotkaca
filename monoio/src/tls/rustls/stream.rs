@@ -1,5 +1,5 @@
 use std::{
-    cell::{Cell, UnsafeCell},
+    cell::{Cell, Ref, RefCell, UnsafeCell},
     fmt,
     future::Future,
     io::{self, IoSlice, Read, Write},
@@ -40,10 +40,11 @@ pub(crate) struct StreamOptions {
 //
 // Aliasing rules (what makes the `&self` split paths sound; `Stream` is `!Sync` through the
 // cells, so all of this is on one thread):
-// - `session` is used by both sides. Every access in the split paths is one `with_session` call:
-//   a `&mut C` that lives for a synchronous closure which neither awaits nor reaches the cell
-//   again. So no `&mut C` exists across an `.await`, i.e. whenever the other side (or user code
-//   calling `alpn_protocol`) runs.
+// - `session` is used by both sides, through a `RefCell`: every access is one `with_session`
+//   call, a `RefMut` that lives for a synchronous closure and never across an `.await`. So the
+//   other side (or user code calling `alpn_protocol`) always finds it free. A re-entrant access
+//   (a rustls callback of the user's that reaches this stream while rustls runs) panics instead
+//   of aliasing.
 // - `rd` is only used by the read side, `wr` only by the write side. A side's future holds a
 //   `&mut` to its state across awaits; `Split`'s caller contract allows at most one future per
 //   side at a time and no `&mut Stream` meanwhile, and no `&self` method touches `rd`/`wr`.
@@ -51,11 +52,11 @@ pub(crate) struct StreamOptions {
 //   write side only through the write-side `*_shared` methods (`SharedWriter`), each side's calls
 //   being sequential: that is `IO`'s own `Split` contract.
 // - `coalesce` is a `Cell`: it is copied out, never borrowed.
-// The `&mut self` paths reach the same state through `get_mut` or a `&UnsafeCell` reborrowed
-// from `&mut self`, so nothing else can alias it there.
+// The `&mut self` paths reach the same state through `get_mut` or a `&RefCell`/`&UnsafeCell`
+// reborrowed from `&mut self`, so nothing else can alias it there.
 pub struct Stream<IO, C> {
     pub(crate) io: IO,
-    session: UnsafeCell<C>,
+    session: RefCell<C>,
     rd: UnsafeCell<ReadState>,
     wr: UnsafeCell<WriteState>,
     /// Write coalescing: `write` only buffers, `flush`/`shutdown` (or a full buffer) send.
@@ -77,24 +78,23 @@ struct WriteState {
     pending: Vec<u8>,
 }
 
-/// Run `f` on the session.
+/// Run `f` on the session. The borrow ends when the synchronous `f` returns, so it is never held
+/// across an `.await` (aliasing rules on [`Stream`]).
 ///
-/// # Safety
+/// # Panics
 ///
-/// No other reference to the session is live during the call (see the aliasing rules on
-/// [`Stream`]), and `f` does not reach `session` itself.
+/// If the session is already borrowed: only a re-entrant call can do that (a rustls callback of
+/// the user's that reaches this stream while rustls runs).
 #[inline]
-unsafe fn with_session<C, T>(session: &UnsafeCell<C>, f: impl FnOnce(&mut C) -> T) -> T {
-    // SAFETY: the caller guarantees that this `&mut` is the only reference to the session; it
-    // ends when the synchronous `f` returns.
-    f(unsafe { &mut *session.get() })
+fn with_session<C, T>(session: &RefCell<C>, f: impl FnOnce(&mut C) -> T) -> T {
+    f(&mut session.borrow_mut())
 }
 
 impl<IO: fmt::Debug, C: fmt::Debug> fmt::Debug for Stream<IO, C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Stream")
             .field("io", &self.io)
-            .field("session", self.session_ref())
+            .field("session", &self.session)
             .field("coalesce", &self.coalesce.get())
             .finish_non_exhaustive()
     }
@@ -126,7 +126,7 @@ impl<IO, C> Stream<IO, C> {
     pub(crate) fn with_options(io: IO, session: C, opts: StreamOptions) -> Self {
         Self {
             io,
-            session: UnsafeCell::new(session),
+            session: RefCell::new(session),
             rd: UnsafeCell::new(ReadState {
                 r_buffer: ReadBuffer::new(opts.read_buffer),
                 read_err: None,
@@ -160,14 +160,10 @@ impl<IO, C> Stream<IO, C> {
         self.coalesce.get()
     }
 
-    /// The session, shared.
-    fn session_ref(&self) -> &C {
-        // SAFETY: a `&mut C` only exists inside a synchronous `with_session` closure or behind
-        // `&mut self` (aliasing rules on `Stream`); neither can be live while this `&self` method
-        // runs on the stream's (only, `!Sync`) thread, and the returned `&C` borrows `self`, so
-        // it is gone before the next `&mut self` access. The split futures hold no `&mut C`
-        // across their awaits, which is the only time user code can run while they are alive.
-        unsafe { &*self.session.get() }
+    /// The session, shared. Free whenever user code runs: the split futures borrow it only
+    /// inside synchronous `with_session` calls.
+    fn session_ref(&self) -> Ref<'_, C> {
+        self.session.borrow()
     }
 
     /// The read side of the TLS logic over `&mut self.io`.
@@ -303,7 +299,7 @@ impl<IO: Split> AsyncWriteRent for SharedWriter<'_, IO> {
 /// (`&mut IO`, or [`SharedReader`] when split). It never writes.
 struct Reader<'a, C, R> {
     st: &'a mut ReadState,
-    session: &'a UnsafeCell<C>,
+    session: &'a RefCell<C>,
     io: R,
     /// Set with an error after which rustls has an alert for the peer: the `&mut` path sends it
     /// through the write side; the split read side leaves it to the write half.
@@ -317,9 +313,7 @@ where
     async fn read_io(&mut self) -> io::Result<usize> {
         let n = loop {
             let r_buffer = &mut self.st.r_buffer;
-            // SAFETY: aliasing rules on `Stream`: a synchronous session access that does not
-            // reach the cell; no other session reference is live.
-            match unsafe { with_session(self.session, |s| s.read_tls(r_buffer)) } {
+            match with_session(self.session, |s| s.read_tls(r_buffer)) {
                 Ok(n) => {
                     break n;
                 }
@@ -331,13 +325,10 @@ where
             }
         };
 
-        // SAFETY: as above.
-        let state = unsafe {
-            with_session(self.session, |s| {
-                s.process_new_packets()
-                    .map(|state| state.peer_has_closed() && s.is_handshaking())
-            })
-        };
+        let state = with_session(self.session, |s| {
+            s.process_new_packets()
+                .map(|state| state.peer_has_closed() && s.is_handshaking())
+        });
         match state {
             Ok(true) => Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -357,34 +348,28 @@ where
     /// the peer's close) is available. Returns false if nothing more can be had without IO.
     fn read_buffered(&mut self) -> bool {
         let ReadState { r_buffer, read_err } = &mut *self.st;
-        // SAFETY: aliasing rules on `Stream`: a synchronous session access that does not reach
-        // the cell; no other session reference is live.
-        unsafe {
-            with_session(self.session, |s| {
-                if s.is_handshaking() {
-                    return false;
+        with_session(self.session, |s| {
+            if s.is_handshaking() {
+                return false;
+            }
+            while r_buffer.has_buffered() {
+                match s.read_tls(r_buffer) {
+                    Ok(n) if n > 0 => (),
+                    _ => return false,
                 }
-                while r_buffer.has_buffered() {
-                    match s.read_tls(r_buffer) {
-                        Ok(n) if n > 0 => (),
-                        _ => return false,
+                match s.process_new_packets() {
+                    Ok(state) if state.plaintext_bytes_to_read() > 0 || state.peer_has_closed() => {
+                        return true
                     }
-                    match s.process_new_packets() {
-                        Ok(state)
-                            if state.plaintext_bytes_to_read() > 0 || state.peer_has_closed() =>
-                        {
-                            return true
-                        }
-                        Ok(_) => (),
-                        Err(err) => {
-                            *read_err = Some(io::Error::new(io::ErrorKind::InvalidData, err));
-                            return false;
-                        }
+                    Ok(_) => (),
+                    Err(err) => {
+                        *read_err = Some(io::Error::new(io::ErrorKind::InvalidData, err));
+                        return false;
                     }
                 }
-                false
-            })
-        }
+            }
+            false
+        })
     }
 
     async fn read<T: IoBufMut>(&mut self, mut buf: T) -> BufResult<usize, T> {
@@ -401,9 +386,7 @@ where
             }
             // read from rustls to buffer
             let dst = &mut slice[filled..];
-            // SAFETY: aliasing rules on `Stream`: a synchronous session access that does not
-            // reach the cell; no other session reference is live.
-            match unsafe { with_session(self.session, |s| s.reader().read(dst)) } {
+            match with_session(self.session, |s| s.reader().read(dst)) {
                 Ok(n) => {
                     filled += n;
                     // Keep filling from records already received, as long as that needs no IO.
@@ -454,7 +437,7 @@ where
 /// `W` (`&mut IO`, or [`SharedWriter`] when split).
 struct Writer<'a, C, W> {
     st: &'a mut WriteState,
-    session: &'a UnsafeCell<C>,
+    session: &'a RefCell<C>,
     io: W,
     coalesce: bool,
 }
@@ -465,30 +448,24 @@ where
 {
     /// Whether rustls has records to send.
     fn wants_write(&self) -> bool {
-        // SAFETY: aliasing rules on `Stream`: a synchronous session access that does not reach
-        // the cell; no other session reference is live.
-        unsafe { with_session(self.session, |s| s.wants_write()) }
+        with_session(self.session, |s| s.wants_write())
     }
 
     /// Move queued TLS records from rustls into the write staging buffer, as many as fit.
     fn fill_w_buffer(&mut self) -> io::Result<usize> {
         let w_buffer = &mut self.st.w_buffer;
-        // SAFETY: aliasing rules on `Stream`: a synchronous session access that does not reach
-        // the cell; no other session reference is live.
-        unsafe {
-            with_session(self.session, |s| {
-                let mut n = 0;
-                while s.wants_write() && w_buffer.available() > 0 {
-                    match s.write_tls(w_buffer) {
-                        Ok(0) => break,
-                        Ok(k) => n += k,
-                        Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(err) => return Err(err),
-                    }
+        with_session(self.session, |s| {
+            let mut n = 0;
+            while s.wants_write() && w_buffer.available() > 0 {
+                match s.write_tls(w_buffer) {
+                    Ok(0) => break,
+                    Ok(k) => n += k,
+                    Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(err) => return Err(err),
                 }
-                Ok(n)
-            })
-        }
+            }
+            Ok(n)
+        })
     }
 
     /// Fill the write staging buffer from rustls, then write it out with one `write_all`.
@@ -546,13 +523,10 @@ where
             }
             let k = if bufs.len() == 1 {
                 let src = &bufs[0][done..done + take];
-                // SAFETY: aliasing rules on `Stream`: a synchronous session access that does not
-                // reach the cell; no other session reference is live.
-                unsafe { with_session(self.session, |s| s.writer().write(src)) }?
+                with_session(self.session, |s| s.writer().write(src))?
             } else {
                 let limited = sub_slices(bufs, done, take);
-                // SAFETY: as above.
-                unsafe { with_session(self.session, |s| s.writer().write_vectored(&limited)) }?
+                with_session(self.session, |s| s.writer().write_vectored(&limited))?
             };
             if k == 0 {
                 break;
@@ -627,17 +601,14 @@ where
 
     async fn flush(&mut self) -> io::Result<()> {
         self.push_pending().await?;
-        // SAFETY: aliasing rules on `Stream`: a synchronous session access that does not reach
-        // the cell; no other session reference is live.
-        unsafe { with_session(self.session, |s| s.writer().flush()) }?;
+        with_session(self.session, |s| s.writer().flush())?;
         self.flush_tls().await?;
         self.io.flush().await
     }
 
     async fn shutdown(&mut self) -> io::Result<()> {
         self.push_pending().await?;
-        // SAFETY: as in `flush`.
-        unsafe { with_session(self.session, |s| s.send_close_notify()) };
+        with_session(self.session, |s| s.send_close_notify());
         self.flush_tls().await?;
         self.io.shutdown().await
     }
@@ -747,8 +718,8 @@ where
     }
 }
 
-// SAFETY: the aliasing rules on `Stream`. The session, used by both sides, is behind an
-// `UnsafeCell` and only borrowed in synchronous `with_session` scopes, never across an await;
+// SAFETY: the aliasing rules on `Stream`. The session, used by both sides, is behind a
+// `RefCell` and only borrowed in synchronous `with_session` scopes, never across an await;
 // the read side's future touches only `rd`, the session and `IO`'s read side (`SharedReader`);
 // the write side's future only `wr`, the session and `IO`'s write side (`SharedWriter`), so one
 // future per side may be polled interleaved. `Stream` is `!Sync` (`UnsafeCell`), so that only
