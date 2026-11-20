@@ -160,7 +160,10 @@ async fn close_wakes_waiting_receiver() {
         });
         go_tx.send(()).unwrap();
         let got = monoio::time::timeout(Duration::from_secs(10), rx.recv()).await;
-        assert!(matches!(got, Ok(None)), "round {round}: the close was not seen");
+        assert!(
+            matches!(got, Ok(None)),
+            "round {round}: the close was not seen"
+        );
         t.join().unwrap();
         #[cfg(feature = "metrics")]
         assert!(rx.wakeups() <= 1, "round {round}: {}", rx.wakeups());
