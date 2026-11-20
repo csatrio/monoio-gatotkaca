@@ -408,14 +408,15 @@ impl SharedFd {
     }
 
     /// tokio's `try_io`: `WouldBlock` without calling `f` if `interest` is not cached as
-    /// ready; on `f`'s `WouldBlock`, clear what was seen.
+    /// ready; on `f`'s `WouldBlock`, clear what was seen and arm the direction's poll (see
+    /// [`ScheduledIo::try_io`]).
     #[inline]
     pub(crate) fn try_io<R>(
         &self,
         interest: Interest,
         f: impl FnOnce() -> io::Result<R>,
     ) -> io::Result<R> {
-        self.inner.io.try_io(interest, f)
+        self.inner.io.try_io(self, interest, f)
     }
 
     /// tokio's `async_io`: wait for `interest`, call `f`, retry on `WouldBlock`.

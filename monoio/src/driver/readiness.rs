@@ -18,7 +18,9 @@
 //!   `POLLPRI` too (`sock_def_readable`), so there is no `PRIORITY` readiness (it would be set
 //!   on every read).
 //! - One multishot poll per direction, armed lazily: only when a direction is polled while
-//!   its bits are clear. It then stays armed for the life of the file; each wakeup of the
+//!   its bits are clear, or when [`try_io`](ScheduledIo::try_io) finds them clear or gets a
+//!   `WouldBlock` (no waiter then; tokio's edge-triggered registration reports the next edge
+//!   to a later `try_io` the same way, issue #1317). It then stays armed for the life of the file; each wakeup of the
 //!   socket posts a CQE with the `poll(2)` mask, which the driver queues in the op slot,
 //!   merged into one (`MultishotOp::set_coalesce`), and wakes the op's waker.
 //! - `poll_ready` folds the queued masks into the cached set and returns the bits of its
@@ -166,6 +168,8 @@ impl Direction {
 /// Who waits: the dedicated slot of `poll_*_ready`, or a [`Readiness`] future's list entry.
 enum Waiter<'a> {
     Dedicated,
+    /// Nobody: [`ScheduledIo::try_io`] folds queued events and arms the poll, without waiting.
+    Nobody,
     /// The entry's token; 0 until the first registration assigns one.
     List(&'a mut u64),
 }
@@ -177,7 +181,7 @@ impl Waiter<'_> {
     /// arms the poll, which reports the current state at once.
     #[inline]
     fn takes_assumed(&self) -> bool {
-        matches!(self, Waiter::Dedicated)
+        matches!(self, Waiter::Dedicated | Waiter::Nobody)
     }
 }
 
@@ -205,6 +209,7 @@ impl Waiters {
     fn register(&self, waiter: &mut Waiter<'_>, waker: &Waker) {
         let mut w = self.inner.lock();
         match waiter {
+            Waiter::Nobody => {}
             Waiter::Dedicated => match &mut w.dedicated {
                 Some(old) if old.will_wake(waker) => {}
                 slot => *slot = Some(waker.clone()),
@@ -517,21 +522,58 @@ impl ScheduledIo {
 
     /// tokio's `try_io`: `WouldBlock` without calling `f` if no bit of `interest` is cached;
     /// otherwise `f()`, and on its `WouldBlock` clear what was seen.
-    pub(crate) fn try_io<R>(
+    ///
+    /// tokio's driver sets readiness as events arrive, with an edge-triggered registration
+    /// that reports every new edge. Here events are queued in the direction's poll and folded
+    /// by the next poll, and the poll is armed lazily, so `try_io` does both itself (issue
+    /// #1317): with nothing cached it folds what the armed polls queued, and after a
+    /// `WouldBlock` it arms the poll of each direction of `interest` that has none, without a
+    /// waiter. A later `try_io` then sees the kernel's next event without any task having
+    /// awaited readiness (a datagram `try_send` after the send buffer drained). Both are
+    /// skipped outside a runtime (there is no ring to arm on); a failed arm is left to the
+    /// next call.
+    pub(crate) fn try_io<R, S: FdSource + ?Sized>(
         &self,
+        fd: &S,
         interest: Interest,
         f: impl FnOnce() -> io::Result<R>,
     ) -> io::Result<R> {
-        let ev = self.ready_now(interest);
+        let mut ev = self.ready_now(interest);
         if ev.is_empty() {
-            return Err(io::ErrorKind::WouldBlock.into());
+            self.refresh(fd, interest);
+            ev = self.ready_now(interest);
+            if ev.is_empty() {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
         }
         match f() {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 self.clear(ev);
+                self.refresh(fd, interest);
                 Err(e)
             }
             res => res,
+        }
+    }
+
+    /// For each direction of `interest` whose bits are clear: fold the events its poll
+    /// queued, and arm the poll if it has none (or moves it to this ring). No waiter is
+    /// registered. A no-op outside a runtime; errors (SQ full, a poll ended with an error)
+    /// are dropped: the next wait or `try_io` arms again.
+    #[cold]
+    fn refresh<S: FdSource + ?Sized>(&self, fd: &S, interest: Interest) {
+        if !crate::driver::CURRENT.is_set() {
+            return;
+        }
+        let fd = fd.fd_ref();
+        let mut cx = Context::from_waker(Waker::noop());
+        for (dir, mask) in [
+            (Direction::Read, interest.read_mask()),
+            (Direction::Write, interest.write_mask()),
+        ] {
+            if !mask.is_empty() {
+                let _ = self.poll_dir(fd, dir, mask, Waiter::Nobody, &mut cx);
+            }
         }
     }
 

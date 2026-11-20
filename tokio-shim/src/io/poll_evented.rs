@@ -15,8 +15,9 @@
 //!   [`Registration::readiness`];
 //! - one unit of coop budget per ready poll (the engine's `poll_*_ready` and `async_io` take it).
 //!
-//! Differences from tokio: nothing is registered at construction (the first wait arms the poll on the
-//! current monoio runtime's ring, which reports the current state at once), and
+//! Differences from tokio: nothing is registered at construction (the first wait, or a `try_io` that finds
+//! nothing ready or gets `WouldBlock`, arms the poll on the current monoio runtime's ring, which
+//! reports the current state at once), and
 //! `Interest::PRIORITY` is `ErrorKind::Unsupported` (see `io/engine.rs`). As in tokio a fresh
 //! registration has empty readiness (`AsyncFd::new_unassumed`); only `assume_ready` (accepted and
 //! connected sockets, `pair()`) makes the first syscall be tried before an event.

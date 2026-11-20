@@ -289,7 +289,7 @@ impl<T: AsRawFd> AsyncFd<T> {
         interest: Interest,
         f: impl FnOnce(&T) -> io::Result<R>,
     ) -> io::Result<R> {
-        self.io.try_io(interest, || f(self.get_ref()))
+        self.io.try_io(&self.fd, interest, || f(self.get_ref()))
     }
 
     /// [`try_io`](Self::try_io) with mutable access to the wrapped value.
@@ -298,8 +298,9 @@ impl<T: AsRawFd> AsyncFd<T> {
         interest: Interest,
         f: impl FnOnce(&mut T) -> io::Result<R>,
     ) -> io::Result<R> {
-        let inner = self.inner.as_mut().expect("AsyncFd inner taken");
-        self.io.try_io(interest, || f(inner))
+        let Self { io, fd, inner, .. } = self;
+        let inner = inner.as_mut().expect("AsyncFd inner taken");
+        io.try_io(&*fd, interest, || f(inner))
     }
 
     /// Clear readiness bits after a `WouldBlock`, outside a guard (the sockets'
