@@ -59,6 +59,14 @@ pub(crate) fn current_ring() -> RingId {
     CURRENT_RING.try_with(Cell::get).unwrap_or(NO_RING)
 }
 
+/// Whether [`enter`] (and the runtime's own scoped thread-local) can still be used on this
+/// thread: `false` while its thread-local storage is being destroyed.
+pub(crate) fn can_enter() -> bool {
+    CURRENT_RING.try_with(|_| ()).is_ok()
+        && CURRENT.is_accessible()
+        && crate::runtime::CURRENT.is_accessible()
+}
+
 /// Run `f` with `inner` as the current driver of ring `id` (`IoUringDriver::with`).
 pub(crate) fn enter<R>(id: RingId, inner: &Inner, f: impl FnOnce() -> R) -> R {
     struct Reset(RingId);

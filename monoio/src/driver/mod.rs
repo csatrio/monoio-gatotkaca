@@ -84,6 +84,13 @@ pub trait Driver {
     /// Get Unpark.
     #[cfg(feature = "sync")]
     fn unpark(&self) -> Self::Unpark;
+
+    /// The runtime is being dropped (inside it, before its tasks are shut down): let the
+    /// in-flight ops marked to finish at shutdown (staged file writes) complete, for a bounded
+    /// time, so that dropping their tasks does not cancel them. Their completions wake tasks
+    /// that will not run any more.
+    #[doc(hidden)]
+    fn finish_marked_ops(&self) {}
 }
 
 scoped_thread_local!(pub(crate) static CURRENT: Inner);

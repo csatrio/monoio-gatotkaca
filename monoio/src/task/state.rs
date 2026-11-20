@@ -69,6 +69,17 @@ const REF_ONE: usize = 1 << REF_COUNT_SHIFT;
 const INITIAL_STATE: usize = (REF_ONE * 2) | JOIN_INTEREST | NOTIFIED;
 
 #[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TransitionToRunning {
+    /// Poll the future.
+    Success,
+    /// The task was aborted: drop the future instead of polling it.
+    Cancelled,
+    /// The task is complete (shut down while notified): do nothing.
+    Failed,
+}
+
+#[must_use]
 pub(super) enum TransitionToIdle {
     Ok,
     OkNotified,
@@ -92,14 +103,46 @@ impl State {
     /// Attempt to transition the lifecycle to `Running`. This sets the
     /// notified bit to false so notifications during the poll can be detected.
     ///
-    /// Returns `true` if the task was aborted: the caller must cancel it instead of polling it.
-    pub(super) fn transition_to_running(&self) -> bool {
+    /// Returns [`TransitionToRunning::Cancelled`] if the task was aborted: the caller must cancel
+    /// it instead of polling it. Returns [`TransitionToRunning::Failed`] (and changes nothing)
+    /// if the task is complete already: its runtime shut it down (see
+    /// [`transition_to_shutdown`](Self::transition_to_shutdown)) while this notification was
+    /// still queued; the caller only drops its reference.
+    pub(super) fn transition_to_running(&self) -> TransitionToRunning {
         self.fetch_update_action(|mut curr| {
+            if curr.is_complete() {
+                return (TransitionToRunning::Failed, None);
+            }
             debug_assert!(curr.is_notified());
             debug_assert!(curr.is_idle());
             curr.set_running();
             curr.unset_notified();
-            (curr.is_cancelled(), Some(curr))
+            let action = if curr.is_cancelled() {
+                TransitionToRunning::Cancelled
+            } else {
+                TransitionToRunning::Success
+            };
+            (action, Some(curr))
+        })
+    }
+
+    /// The task's runtime shuts it down (on the owner thread, the runtime being dropped): mark
+    /// it aborted and, if it is idle (neither running nor complete), take the run lifecycle as
+    /// a poll would, whether or not it is notified.
+    ///
+    /// Returns `true` if the caller took the lifecycle: it must cancel the task (drop the future,
+    /// store the cancelled output) and complete it. Returns `false` if the task is complete (or
+    /// running, which the owner thread excludes while it drops its runtime): nothing to do. A
+    /// notification still queued afterwards fails its
+    /// [`transition_to_running`](Self::transition_to_running).
+    pub(super) fn transition_to_shutdown(&self) -> bool {
+        self.fetch_update_action(|mut curr| {
+            if !curr.is_idle() {
+                return (false, None);
+            }
+            curr.set_running();
+            curr.set_cancelled();
+            (true, Some(curr))
         })
     }
 

@@ -662,7 +662,7 @@ impl Placed {
             // No waker of the task exists yet (never polled), so the owner is set before any
             // wake can read it.
             task.set_owner_id(ctx.thread_id);
-            ctx.tasks.push(task);
+            ctx.bind(task);
         });
     }
 }

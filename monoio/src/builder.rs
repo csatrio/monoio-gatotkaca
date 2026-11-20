@@ -629,10 +629,7 @@ where
 {
     /// Build the runtime
     fn build(this: RuntimeBuilder<Self>) -> io::Result<Runtime<TimeDriver<D>>> {
-        let Runtime {
-            driver,
-            mut context,
-        } = Buildable::build(RuntimeBuilder::<D> {
+        let (driver, mut context) = Buildable::build(RuntimeBuilder::<D> {
             entries: this.entries,
             urb: this.urb,
             opts: this.opts,
@@ -649,14 +646,12 @@ where
             #[cfg(feature = "sync")]
             blocking_handle: this.blocking_handle,
             _mark: PhantomData,
-        })?;
+        })?
+        .into_parts();
 
         let timer_driver = TimeDriver::new(driver, Clock::new(this.clock), context.thread_id);
         context.time_handle = Some(timer_driver.handle.clone());
-        Ok(Runtime {
-            driver: timer_driver,
-            context,
-        })
+        Ok(Runtime::new(context, timer_driver))
     }
 }
 

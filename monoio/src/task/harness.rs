@@ -65,6 +65,9 @@ where
                     }
                 }));
                 self.complete();
+                // Out of the runtime's owned-task list. The caller's notification keeps the
+                // task alive until `poll` returns, so the list's reference may go here.
+                drop(self.core().scheduler.release(&self.get_new_task_ref()));
             }
             PollFuture::Done => (),
         }
@@ -76,7 +79,13 @@ where
     /// alive when call this method
     fn poll_inner(&self) -> PollFuture {
         // notified -> running
-        let cancelled = self.header().state.transition_to_running();
+        use super::state::TransitionToRunning;
+        let cancelled = match self.header().state.transition_to_running() {
+            TransitionToRunning::Success => false,
+            TransitionToRunning::Cancelled => true,
+            // Shut down while this notification was queued: nothing to run.
+            TransitionToRunning::Failed => return PollFuture::Done,
+        };
         let id = self.header().id;
         let _id = IdGuard::enter(id);
 
@@ -121,7 +130,24 @@ where
     /// notification, as `poll` does.
     pub(super) fn cancel_unpolled(self) {
         trace!("MONOIO DEBUG[Harness]:: cancel_unpolled");
+        // Never polled and never bound to a runtime, so never shut down: not `Failed`.
         let _ = self.header().state.transition_to_running();
+        let id = self.header().id;
+        let _id = IdGuard::enter(id);
+        cancel_task(&self.core().stage, id);
+        self.complete();
+    }
+
+    /// Shut the task down: its runtime is dropped (see `OwnedTasks`). On the owner thread, with
+    /// no poll of the task running; the caller holds a ref-count. Unless the task is complete,
+    /// the future is dropped here (on its own thread, never on another) and the `JoinHandle`
+    /// resolves to a cancelled `JoinError`. A notification of the task still queued finds it
+    /// complete and does nothing.
+    pub(super) fn shutdown(self) {
+        trace!("MONOIO DEBUG[Harness]:: shutdown");
+        if !self.header().state.transition_to_shutdown() {
+            return;
+        }
         let id = self.header().id;
         let _id = IdGuard::enter(id);
         cancel_task(&self.core().stage, id);
@@ -336,7 +362,7 @@ where
     // ====== internal ======
 
     /// Complete the task. This method assumes that the state is RUNNING.
-    fn complete(self) {
+    fn complete(&self) {
         // The future has completed and its output has been written to the task
         // stage. We transition from running to complete.
 
@@ -356,6 +382,13 @@ where
                 self.trailer().wake_join();
             }
         }));
+    }
+
+    /// A `Task` of this task that does not own a reference: only to be borrowed (it must not be
+    /// dropped, see `ManuallyDrop`).
+    fn get_new_task_ref(&self) -> mem::ManuallyDrop<Task<S>> {
+        // SAFETY: wrapped in `ManuallyDrop`, the `Task` never drops the reference it does not own.
+        mem::ManuallyDrop::new(unsafe { Task::from_raw(self.cell.cast()) })
     }
 
     /// Create a new task that holds its own ref-count.

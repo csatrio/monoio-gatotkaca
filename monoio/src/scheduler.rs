@@ -78,6 +78,12 @@ impl Schedule for LocalScheduler {
     fn yield_now(&self, task: Task<Self>) {
         crate::runtime::CURRENT.with(|cx| cx.tasks.push(task));
     }
+
+    /// Tasks complete inside their owner's `block_on`, so `CURRENT` is the runtime whose list
+    /// holds them.
+    fn release(&self, task: &Task<Self>) -> Option<Task<Self>> {
+        crate::runtime::CURRENT.try_with(|cx| cx.and_then(|cx| cx.owned.remove(task)))
+    }
 }
 
 pub(crate) struct TaskQueue {

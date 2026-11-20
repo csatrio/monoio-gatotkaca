@@ -121,6 +121,13 @@ impl<T> ScopedKey<T> {
         }
     }
 
+    /// Whether this thread's slot of the key is still accessible (`false` once thread-local
+    /// storage is being destroyed).
+    #[inline]
+    pub fn is_accessible(&'static self) -> bool {
+        self.inner.try_with(|_| ()).is_ok()
+    }
+
     /// Test whether this TLS key has been `set` for the current thread.
     #[inline]
     pub fn is_set(&'static self) -> bool {

@@ -576,6 +576,10 @@ where
     fn unpark(&self) -> Self::Unpark {
         self.park.unpark()
     }
+
+    fn finish_marked_ops(&self) {
+        self.park.finish_marked_ops()
+    }
 }
 
 impl<D: std::os::unix::io::AsRawFd> std::os::unix::io::AsRawFd for TimeDriver<D> {

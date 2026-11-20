@@ -123,7 +123,7 @@ impl LocalSet {
         crate::runtime::CURRENT.with(|ctx| {
             for task in pending {
                 task.set_owner_id(ctx.thread_id);
-                ctx.tasks.push(task);
+                ctx.bind(task);
             }
         });
     }

@@ -50,6 +50,9 @@ pub(crate) struct Header {
     /// `small_io_priority`: small completions still needed before this task's completion
     /// wakes count as priority wakes again (0: they do). Only touched on the owner thread.
     pub(crate) bulk: std::cell::Cell<u8>,
+    /// Index of this task in its runtime's owned-task list (`OwnedTasks`), or
+    /// [`NOT_OWNED`](super::owned::NOT_OWNED). Only touched on the owner thread.
+    pub(crate) owned_idx: std::cell::Cell<usize>,
 }
 
 impl Header {
@@ -81,6 +84,7 @@ impl<T: Future, S: Schedule> Cell<T, S> {
                 owner_id: std::sync::atomic::AtomicUsize::new(owner_id),
                 id: Id::next(),
                 bulk: std::cell::Cell::new(0),
+                owned_idx: std::cell::Cell::new(super::owned::NOT_OWNED),
             },
             core: Core {
                 scheduler,

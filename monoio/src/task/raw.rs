@@ -38,6 +38,9 @@ pub(crate) struct Vtable {
 
     /// Cancel a task that was never polled
     pub(crate) cancel_unpolled: unsafe fn(NonNull<Header>),
+
+    /// Shut the task down (its runtime is dropped)
+    pub(crate) shutdown: unsafe fn(NonNull<Header>),
 }
 
 /// Get the vtable for the requested `T` and `S` generics.
@@ -50,6 +53,7 @@ pub(super) fn vtable<T: Future, S: Schedule>() -> &'static Vtable {
         drop_reference: drop_reference::<T, S>,
         abort: abort::<T, S>,
         cancel_unpolled: cancel_unpolled::<T, S>,
+        shutdown: shutdown::<T, S>,
     }
 }
 
@@ -71,6 +75,10 @@ impl RawTask {
 
     pub(crate) fn header(&self) -> &Header {
         unsafe { self.ptr.as_ref() }
+    }
+
+    pub(crate) fn header_ptr(&self) -> NonNull<Header> {
+        self.ptr
     }
 
     /// Safety: mutual exclusion is required to call this function.
@@ -112,6 +120,13 @@ impl RawTask {
         (vtable.abort)(self.ptr)
     }
 
+    /// Safety: the caller holds a ref-count for the duration of the call, on the task's owner
+    /// thread, with no poll of the task running.
+    pub(crate) unsafe fn shutdown(self) {
+        let vtable = self.header().vtable;
+        (vtable.shutdown)(self.ptr)
+    }
+
     /// Safety: the caller owns the task's notification (it would otherwise poll it) and the
     /// task was never polled.
     pub(crate) unsafe fn cancel_unpolled(self) {
@@ -133,6 +148,11 @@ unsafe fn dealloc<T: Future, S: Schedule>(ptr: NonNull<Header>) {
 unsafe fn cancel_unpolled<T: Future, S: Schedule>(ptr: NonNull<Header>) {
     let harness = Harness::<T, S>::from_raw(ptr);
     harness.cancel_unpolled();
+}
+
+unsafe fn shutdown<T: Future, S: Schedule>(ptr: NonNull<Header>) {
+    let harness = Harness::<T, S>::from_raw(ptr);
+    harness.shutdown();
 }
 
 unsafe fn drop_reference<T: Future, S: Schedule>(ptr: NonNull<Header>) {

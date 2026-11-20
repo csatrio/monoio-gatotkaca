@@ -59,6 +59,9 @@ pub mod compat {
     pub use crate::multi_thread::compat::spawn;
 }
 
+mod owned;
+pub(crate) use self::owned::OwnedTasks;
+
 mod raw;
 use self::raw::RawTask;
 
@@ -88,6 +91,18 @@ impl<S: 'static> Task<S> {
 
     fn header(&self) -> &Header {
         self.raw.header()
+    }
+
+    /// Another `Task` of the same task, holding a reference of its own.
+    fn new_ref(&self) -> Task<S> {
+        self.header().state.ref_inc();
+        // SAFETY: the reference just taken is owned by the returned `Task`.
+        unsafe { Task::from_raw(self.raw.header_ptr()) }
+    }
+
+    /// Whether both name the same task.
+    fn ptr_eq(&self, other: &Task<S>) -> bool {
+        self.raw.header_ptr() == other.raw.header_ptr()
     }
 
     /// Set the owner of a task that was never polled; see [`Header::set_owner_id`].
@@ -127,6 +142,15 @@ impl<S: 'static> Task<S> {
         // callers (`BlockingTask`) only hold tasks that never ran.
         unsafe { self.raw.cancel_unpolled() };
     }
+
+    /// Shut the task down: its runtime is being dropped, on the owner thread. Unless the task
+    /// is complete, its future is dropped here and its `JoinHandle` resolves to a cancelled
+    /// `JoinError`. Takes the reference of the owned-task list.
+    pub(crate) fn shutdown(self) {
+        // SAFETY: `self` holds a reference for the call; the caller is the owner thread, where
+        // the runtime is not polling (it is being dropped), so no poll runs concurrently.
+        unsafe { self.raw.shutdown() };
+    }
 }
 
 impl<S: 'static> Drop for Task<S> {
@@ -146,6 +170,11 @@ pub(crate) trait Schedule: Sized + 'static {
     /// other tasks.
     fn yield_now(&self, task: Task<Self>) {
         self.schedule(task);
+    }
+    /// The task completed (on its owner thread): take it out of its runtime's owned-task list.
+    /// Returns the list's reference, if it was in one.
+    fn release(&self, _task: &Task<Self>) -> Option<Task<Self>> {
+        None
     }
 }
 

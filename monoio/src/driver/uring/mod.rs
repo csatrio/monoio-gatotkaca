@@ -930,6 +930,20 @@ impl Driver for IoUringDriver {
     fn unpark(&self) -> Self::Unpark {
         UringInner::unpark(&self.inner)
     }
+
+    fn finish_marked_ops(&self) {
+        let start = std::time::Instant::now();
+        loop {
+            // SAFETY: called by the runtime's drop with the runtime entered and nothing of the
+            // driver borrowed; the reap below wakes tasks (queued, never run) as `park` does.
+            let inner = unsafe { &mut *self.inner.get() };
+            let (_, finish) = inner.in_flight();
+            if finish == 0 || start.elapsed() >= SHUTDOWN_FINISH_WAIT {
+                return;
+            }
+            inner.wait_cqes(SHUTDOWN_POLL);
+        }
+    }
 }
 
 impl UringInner {

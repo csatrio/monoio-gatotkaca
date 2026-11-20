@@ -6,7 +6,7 @@ use crate::{
     task::{
         new_task,
         waker_fn::{dummy_waker, poll_pending, set_poll, should_poll},
-        JoinHandle,
+        JoinHandle, OwnedTasks, Task,
     },
     time::driver::Handle as TimeHandle,
 };
@@ -17,6 +17,7 @@ thread_local! {
         thread_id: crate::utils::thread_id::DEFAULT_THREAD_ID,
         remote_targets: Default::default(),
         tasks: Default::default(),
+        owned: Default::default(),
         time_handle: None,
         blocking_handle: crate::blocking::BlockingHandle::Empty(crate::blocking::BlockingStrategy::Panic),
         task_budget: None,
@@ -49,8 +50,11 @@ impl ParkHooks {
 scoped_thread_local!(pub(crate) static CURRENT: Context);
 
 pub(crate) struct Context {
-    /// Owned task set and local run queue
+    /// Local run queue
     pub(crate) tasks: TaskQueue,
+
+    /// Every unfinished task of this runtime, shut down when the runtime is dropped.
+    pub(crate) owned: OwnedTasks<LocalScheduler>,
 
     /// Thread id(not the kernel thread id but a generated unique number)
     pub(crate) thread_id: usize,
@@ -89,16 +93,40 @@ pub(crate) struct Context {
 
 impl Drop for Context {
     fn drop(&mut self) {
-        // The runtime's queued tasks (dropped after its driver drained, see `Runtime`). Their
-        // drops may wake other tasks of this runtime (an fd's `close()` waiter, a buffer
-        // waiter), with no runtime left to schedule them on: those wakes are dropped, as in the
-        // driver's drain.
+        // The runtime's queued notifications (dropped after its driver drained, see `Runtime`).
+        // Its tasks were shut down by `Runtime`'s drop, so these only drop references; any task
+        // still bound (a runtime whose drop could not enter it) is shut down here. Drops may wake
+        // other tasks of this runtime (an fd's `close()` waiter, a buffer waiter), with no
+        // runtime left to schedule them on: those wakes are dropped, as in the driver's drain.
         let tasks = std::mem::take(&mut self.tasks);
-        crate::task::drop_wakes_of(self.thread_id, || drop(tasks));
+        crate::task::drop_wakes_of(self.thread_id, || {
+            self.shutdown_tasks();
+            drop(tasks)
+        });
     }
 }
 
 impl Context {
+    /// Make `task` (new, never polled, owned by this runtime) a task of this runtime and queue
+    /// its first run. If the runtime is shutting down, the task is cancelled at once instead
+    /// (its future dropped here, its `JoinHandle` resolving to a cancelled `JoinError`).
+    pub(crate) fn bind(&self, task: Task<LocalScheduler>) {
+        if self.owned.bind(&task) {
+            self.tasks.push(task);
+        } else {
+            task.cancel_unpolled();
+        }
+    }
+
+    /// Shut down every task of this runtime (the runtime is dropped): their futures are dropped
+    /// here, on the owner thread, and their `JoinHandle`s resolve to a cancelled `JoinError`.
+    /// Tasks spawned meanwhile (by a future's drop) are cancelled as they are bound.
+    pub(crate) fn shutdown_tasks(&self) {
+        for task in self.owned.close_and_take() {
+            task.shutdown();
+        }
+    }
+
     #[cfg(feature = "sync")]
     pub(crate) fn new(blocking_handle: crate::blocking::BlockingHandle) -> Self {
         let thread_id = crate::builder::BUILD_THREAD_ID.with(|id| *id);
@@ -107,6 +135,7 @@ impl Context {
             thread_id,
             remote_targets: Default::default(),
             tasks: TaskQueue::default(),
+            owned: Default::default(),
             time_handle: None,
             blocking_handle,
             task_budget: None,
@@ -126,6 +155,7 @@ impl Context {
         Self {
             thread_id,
             tasks: TaskQueue::default(),
+            owned: Default::default(),
             time_handle: None,
             task_budget: None,
             coop_budget: None,
@@ -247,11 +277,57 @@ pub struct Runtime<D> {
     // and their ops are cancelled by the ring's final drain.
     pub(crate) driver: D,
     pub(crate) context: Context,
+    // `shutdown::<D>`: kept as a function pointer so that `Drop` needs no `D: Driver` bound.
+    shutdown: fn(&D, &Context),
+}
+
+impl<D> Drop for Runtime<D> {
+    fn drop(&mut self) {
+        // Before the driver drains: shut every task down with the runtime entered, so their
+        // futures drop as in a running runtime (ops cancelled through the ring, timers taken off
+        // the wheel), on this thread.
+        (self.shutdown)(&self.driver, &self.context);
+    }
+}
+
+/// [`Runtime`]'s drop: shut down the runtime's tasks inside it (see
+/// [`Context::shutdown_tasks`]).
+fn shutdown<D: Driver>(driver: &D, context: &Context) {
+    // Thread-local storage being torn down (a runtime kept in a thread local): the driver can't
+    // be entered; `Context`'s drop shuts the tasks down without it.
+    if !crate::driver::ring::can_enter() {
+        return;
+    }
+    // Nested inside another runtime's `block_on` (a runtime dropped by a task): entering
+    // replaces that runtime's thread-locals for the duration, as `enter` would.
+    // Staged file writes in flight finish first (tokio lets them finish too): their tasks'
+    // drops below would cancel them.
+    driver.with(|| {
+        CURRENT.set(context, || {
+            driver.finish_marked_ops();
+            context.shutdown_tasks()
+        })
+    });
 }
 
 impl<D> Runtime<D> {
-    pub(crate) fn new(context: Context, driver: D) -> Self {
-        Self { context, driver }
+    pub(crate) fn new(context: Context, driver: D) -> Self
+    where
+        D: Driver,
+    {
+        Self {
+            context,
+            driver,
+            shutdown: shutdown::<D>,
+        }
+    }
+
+    /// Take the runtime apart without shutting its tasks down (the builder wraps the driver).
+    pub(crate) fn into_parts(self) -> (D, Context) {
+        let this = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `this` is never used or dropped again, so each field is moved out exactly
+        // once; `shutdown` is a function pointer (nothing to drop).
+        unsafe { (std::ptr::read(&this.driver), std::ptr::read(&this.context)) }
     }
 
     /// The driver of this runtime.
@@ -529,7 +605,7 @@ where
     );
 
     CURRENT.with(|ctx| {
-        ctx.tasks.push(task);
+        ctx.bind(task);
         metric!(ctx.stats.with(|s| s.tasks_spawned += 1));
     });
     join
@@ -548,7 +624,7 @@ where
     );
 
     CURRENT.with(|ctx| {
-        ctx.tasks.push(task);
+        ctx.bind(task);
         metric!(ctx.stats.with(|s| s.tasks_spawned += 1));
     });
     join
