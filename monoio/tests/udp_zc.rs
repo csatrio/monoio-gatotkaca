@@ -790,3 +790,133 @@ fn steady_state_allocates_nothing() {
         assert_eq!(received, 3 * (N + 1), "three datagrams per send");
     });
 }
+
+// ---------------------------------------------------------------------------------------------
+// I4: usage report (`IORING_SEND_ZC_REPORT_USAGE`) and the eager send.
+
+/// Every zero-copy send asks for the usage report, and the driver counts the notifications and
+/// those whose data the kernel copied. Over loopback the kernel always copies, so each send
+/// shows up in both counters (the counters are process-wide and other tests run in parallel:
+/// at least, not exactly). Before the driver cleared the report bit, a copied notification
+/// (result `1 << 31`) read as a negative errno and overflowed in debug builds.
+#[test]
+fn usage_report_counts_copied_sends_on_loopback() {
+    const N: u64 = 8;
+    on_fresh_thread(|| async {
+        let a = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_nonblocking(true).unwrap();
+        let rx_addr = rx.local_addr().unwrap();
+        let cmsg = UdpCmsg {
+            segment_size: Some(1200),
+            ..Default::default()
+        };
+        let before = monoio::zero_copy_usage();
+        let mut bufs = VecBuf::from(vec![payload(16 * 1200, 7)]);
+        let mut got = 0;
+        let mut buf = [0u8; 2048];
+        for _ in 0..N {
+            let (r, b) = a.send_msg_zc(bufs, Some(rx_addr), cmsg).await;
+            assert_eq!(
+                r.unwrap(),
+                16 * 1200,
+                "the usage report does not change the result"
+            );
+            bufs = b;
+            // Drain each batch: all 128 datagrams at once overflow the default receive buffer.
+            while let Ok(n) = rx.recv(&mut buf) {
+                assert_eq!(n, 1200);
+                got += 1;
+            }
+        }
+        let after = monoio::zero_copy_usage();
+        assert!(
+            after.notifications - before.notifications >= N,
+            "one notification per send: {before:?} -> {after:?}"
+        );
+        assert!(
+            after.copied - before.copied >= N,
+            "loopback copies every send: {before:?} -> {after:?}"
+        );
+        assert!(after.copied <= after.notifications, "{after:?}");
+        assert_eq!(got, 16 * N, "16 datagrams per send");
+    });
+}
+
+/// `send_msg_zc_eager` submits before it returns: a datagram sent right after it with a direct
+/// `sendto(2)` on the same socket, before the future is polled, arrives after the GSO batch.
+/// (With the SQE only pushed, the ring would submit it at the next park, after the `sendto`.)
+#[test]
+fn eager_send_leaves_before_a_later_direct_send() {
+    on_fresh_thread(|| async {
+        let a = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let rx_addr = rx.local_addr().unwrap();
+        let cmsg = UdpCmsg {
+            segment_size: Some(1000),
+            ..Default::default()
+        };
+        for round in 0..20u8 {
+            let fut = a.send_msg_zc_eager(
+                VecBuf::from(vec![payload(3000, round)]),
+                Some(rx_addr),
+                cmsg,
+            );
+            let small = [0xEEu8; 10];
+            let sa = socket2::SockAddr::from(rx_addr);
+            // SAFETY: `small` and `sa` are live for the call; the fd is `a`'s open socket.
+            let n = unsafe {
+                libc::sendto(
+                    a.as_raw_fd(),
+                    small.as_ptr().cast(),
+                    small.len(),
+                    0,
+                    sa.as_ptr().cast(),
+                    sa.len(),
+                )
+            };
+            assert_eq!(n, 10, "{}", io::Error::last_os_error());
+            let mut lens = Vec::new();
+            let mut buf = [0u8; 2048];
+            for _ in 0..4 {
+                lens.push(rx.recv(&mut buf).unwrap());
+            }
+            assert_eq!(
+                lens,
+                [1000, 1000, 1000, 10],
+                "round {round}: the batch first"
+            );
+            let (r, back) = fut.await;
+            assert_eq!(r.unwrap(), 3000);
+            assert_eq!(Vec::<Vec<u8>>::from(back), vec![payload(3000, round)]);
+        }
+    });
+}
+
+/// The eager future borrows nothing: the socket may be dropped before it is awaited. The op
+/// holds the fd, so the send completes and the buffers come back after the notification.
+#[test]
+fn eager_send_outlives_its_socket() {
+    on_fresh_thread(|| async {
+        let a = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let b = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let b_addr = b.local_addr().unwrap();
+        let drops = Rc::new(Cell::new(0));
+        let bufs = TrackedVecs::new(vec![payload(20_000, 3)], drops.clone());
+        let cmsg = UdpCmsg {
+            segment_size: Some(1250),
+            ..Default::default()
+        };
+        let fut = a.send_msg_zc_eager(bufs, Some(b_addr), cmsg);
+        drop(a);
+        let (r, bufs) = fut.await;
+        assert_eq!(r.unwrap(), 20_000);
+        assert_eq!(drops.get(), 0, "the buffers come back to the caller");
+        drop(bufs);
+        assert_eq!(drops.get(), 1);
+        let (r, got) = b.recv_from(vec![0u8; 2048]).await;
+        assert_eq!(r.unwrap().0, 1250);
+        assert_eq!(&got[..1250], &payload(20_000, 3)[..1250]);
+    });
+}

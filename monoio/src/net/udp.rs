@@ -298,6 +298,59 @@ impl UdpSocket {
         dst: Option<SocketAddr>,
         cmsg: UdpCmsg,
     ) -> crate::BufResult<usize, T> {
+        let ctrl = match self.udp_ctrl(dst, cmsg) {
+            Ok(ctrl) => ctrl,
+            Err(e) => return (Err(e), bufs),
+        };
+        match Op::send_msg_zc_udp(self.fd.clone(), bufs, dst, &ctrl) {
+            Ok(op) => op.result().await,
+            Err((e, bufs)) => (Err(e), bufs),
+        }
+    }
+
+    /// [`send_msg_zc`](Self::send_msg_zc), but the send is pushed to the ring *and submitted to
+    /// the kernel* before this method returns, not at the future's first poll: datagrams sent
+    /// with it and with direct `sendmsg(2)` calls on the same socket leave in call order (unless
+    /// the kernel has to wait for socket buffer space). Costs one `io_uring_enter` per call.
+    ///
+    /// The future borrows nothing (`'static`); it resolves after the notification CQE, like
+    /// `send_msg_zc`, and dropping it keeps the buffers until the kernel released them. Outside
+    /// of a runtime it resolves to an error (`ErrorKind::Other`) with the buffers, sending
+    /// nothing.
+    pub fn send_msg_zc_eager<T: crate::buf::IoVecBuf>(
+        &self,
+        bufs: T,
+        dst: Option<SocketAddr>,
+        cmsg: UdpCmsg,
+    ) -> impl std::future::Future<Output = crate::BufResult<usize, T>> + 'static {
+        let submitted = if !crate::driver::CURRENT.is_set() {
+            Err((
+                io::Error::other("send_msg_zc_eager outside of a monoio runtime"),
+                bufs,
+            ))
+        } else {
+            match self.udp_ctrl(dst, cmsg) {
+                Ok(ctrl) => Op::send_msg_zc_udp(self.fd.clone(), bufs, dst, &ctrl),
+                Err(e) => Err((e, bufs)),
+            }
+        };
+        if submitted.is_ok() {
+            crate::driver::ring::flush_current();
+        }
+        async move {
+            match submitted {
+                Ok(op) => op.result().await,
+                Err((e, bufs)) => (Err(e), bufs),
+            }
+        }
+    }
+
+    /// The control messages of a zero-copy send, resolved to the socket family.
+    fn udp_ctrl(
+        &self,
+        dst: Option<SocketAddr>,
+        cmsg: UdpCmsg,
+    ) -> io::Result<crate::driver::op::send_zc::UdpCtrl> {
         let ecn = cmsg.ecn & 0b11;
         let tos = if ecn == 0 {
             None
@@ -309,22 +362,18 @@ impl UdpSocket {
                     Ok(peer) => is_v4_path(peer.ip()),
                     // Not connected: the error the send itself gives without `ecn`.
                     Err(e) if e.raw_os_error() == Some(libc::ENOTCONN) => {
-                        return (Err(io::Error::from_raw_os_error(libc::EDESTADDRREQ)), bufs)
+                        return Err(io::Error::from_raw_os_error(libc::EDESTADDRREQ))
                     }
-                    Err(e) => return (Err(e), bufs),
+                    Err(e) => return Err(e),
                 },
             };
             Some((v4, ecn))
         };
-        let ctrl = crate::driver::op::send_zc::UdpCtrl {
+        Ok(crate::driver::op::send_zc::UdpCtrl {
             segment_size: cmsg.segment_size,
             src_ip: cmsg.src_ip,
             tos,
-        };
-        match Op::send_msg_zc_udp(self.fd.clone(), bufs, dst, &ctrl) {
-            Ok(op) => op.result().await,
-            Err((e, bufs)) => (Err(e), bufs),
-        }
+        })
     }
 }
 
