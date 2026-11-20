@@ -458,3 +458,72 @@ fn close_notify_then_fin_is_clean_eof() {
         );
     }
 }
+
+/// The drain ledger (`drain.rs`, issue #1390) balances exactly once TCP has every record: TCP's
+/// byte count since the key went in equals plaintext + records × overhead, for each version and
+/// cipher, across large writes, many-slice vectored writes, control records and a TLS 1.3
+/// KeyUpdate. (An overcount would make `shutdown` and the close wait for nothing; an undercount
+/// would let them run while the kernel still holds records.)
+#[test]
+fn tx_ledger_balances_exactly() {
+    const BIG: usize = 100_000;
+    const SLICES: usize = 40;
+    const SLICE: usize = 37;
+    const READ: usize = BIG + SLICES * SLICE + 3;
+    for suite in [
+        cs::TLS13_AES_128_GCM_SHA256,
+        cs::TLS13_AES_256_GCM_SHA384,
+        cs::TLS13_CHACHA20_POLY1305_SHA256,
+        cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        cs::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+        cs::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+    ] {
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        with_pair(
+            suite,
+            move |c| {
+                let mut got = 0;
+                while got < READ {
+                    let (ty, data) = c.recv();
+                    assert_eq!(ty, RecordType::APPLICATION_DATA, "{suite:?}");
+                    assert!(!data.is_empty(), "{suite:?}: EOF after {got}");
+                    got += data.len();
+                }
+                assert_eq!(got, READ, "{suite:?}");
+                // Read no further (a KeyUpdate would need the next key); keep the socket open
+                // until the server has checked.
+                done_rx.recv_timeout(IO_TIMEOUT).unwrap();
+            },
+            |mut s| async move {
+                s.write_all(&vec![7u8; BIG]).await.unwrap();
+                let piece = [9u8; SLICE];
+                let slices = [IoSlice::new(&piece); SLICES];
+                // 1480 bytes into a send buffer the client keeps draining: one call takes all.
+                let n = s.write_vectored(&slices).await.unwrap();
+                assert_eq!(n, SLICES * SLICE, "{suite:?}");
+                assert_eq!(
+                    s.send_record(RecordType::APPLICATION_DATA, b"rec")
+                        .await
+                        .unwrap(),
+                    3
+                );
+                if s.version() == KtlsVersion::Tls13 {
+                    s.request_key_update(false).unwrap();
+                    s.flush().await.unwrap();
+                    assert_eq!(s.tx_key_updates(), 1);
+                    s.write_all(b"after the KeyUpdate").await.unwrap();
+                }
+                let deadline = Instant::now() + IO_TIMEOUT;
+                let (tcp, wire) = loop {
+                    let (tcp, wire) = s.tx_balance();
+                    if tcp >= wire || Instant::now() > deadline {
+                        break (tcp, wire);
+                    }
+                    crate::time::sleep(Duration::from_millis(5)).await;
+                };
+                assert_eq!(tcp, wire, "{suite:?}: TCP bytes vs record bytes");
+                done_tx.send(()).unwrap();
+            },
+        );
+    }
+}

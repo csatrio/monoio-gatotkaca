@@ -19,6 +19,7 @@
 //! Not here yet (task KTLS-KEYS): TLS 1.3 KeyUpdate (a peer KeyUpdate is reported as an error)
 //! and the TLS 1.2 close at the AES-GCM record limit.
 
+mod drain;
 mod handshake;
 mod probe;
 mod stream;

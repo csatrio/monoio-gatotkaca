@@ -203,6 +203,28 @@ impl CryptoInfo {
         }
     }
 
+    /// Pointer and length for `getsockopt` to fill (the same struct as [`as_ptr_len`]).
+    ///
+    /// [`as_ptr_len`]: Self::as_ptr_len
+    fn as_mut_ptr_len(&mut self) -> (*mut c_void, socklen_t) {
+        match &mut self.inner {
+            Inner::Aes128Gcm(c) => (c as *mut _ as *mut c_void, mem::size_of_val(c) as socklen_t),
+            Inner::Aes256Gcm(c) => (c as *mut _ as *mut c_void, mem::size_of_val(c) as socklen_t),
+            Inner::Chacha20Poly1305(c) => {
+                (c as *mut _ as *mut c_void, mem::size_of_val(c) as socklen_t)
+            }
+        }
+    }
+
+    /// The record sequence number field (big endian).
+    fn rec_seq(&self) -> u64 {
+        u64::from_be_bytes(match &self.inner {
+            Inner::Aes128Gcm(c) => c.rec_seq,
+            Inner::Aes256Gcm(c) => c.rec_seq,
+            Inner::Chacha20Poly1305(c) => c.rec_seq,
+        })
+    }
+
     /// Zeroes key, iv, salt and rec_seq.
     fn wipe(&mut self) {
         match &mut self.inner {
@@ -368,6 +390,120 @@ pub(crate) fn get_crypto(fd: RawFd, dir: Direction) -> io::Result<(u16, u16)> {
         return Err(io::Error::other("kTLS: short TLS crypto info"));
     }
     Ok(out)
+}
+
+/// The sequence number of the next record the kernel encrypts under the current transmit key
+/// (`getsockopt(SOL_TLS, TLS_TX)` with the full struct of `cipher`). Every record the kernel
+/// built advanced it, whether or not the record has reached TCP yet.
+///
+/// The kernel also copies the key into the struct; it is zeroed when the struct drops here.
+pub(crate) fn tx_rec_seq(fd: RawFd, cipher: KtlsCipher) -> io::Result<u64> {
+    let mut out = CryptoInfo::zeroed_layout(
+        cipher,
+        libc::tls_crypto_info {
+            version: 0,
+            cipher_type: 0,
+        },
+    );
+    let (ptr, len) = out.as_mut_ptr_len();
+    let mut got = len;
+    // SAFETY: `ptr` points to `out`'s `#[repr(C)]` crypto_info struct, writable for `len` bytes
+    // and alive for the call; `got` is a valid out pointer. The kernel writes at most `len` bytes
+    // (exactly `len` for this cipher, EINVAL for any other length) and updates `got`.
+    cvt(unsafe { libc::getsockopt(fd, libc::SOL_TLS, libc::TLS_TX, ptr, &mut got) })?;
+    if got != len || out.header().cipher_type != cipher.to_kernel() {
+        return Err(io::Error::other("kTLS: unexpected TLS_TX crypto info"));
+    }
+    Ok(out.rec_seq())
+}
+
+/// `TCP_ESTABLISHED` and `TCP_CLOSE_WAIT` from `include/net/tcp_states.h`.
+const TCP_ESTABLISHED: u8 = 1;
+const TCP_CLOSE_WAIT: u8 = 8;
+
+/// What TCP holds of the transmit side, for [`tcp_tx`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TcpTx {
+    /// Bytes ever queued to TCP since the connection started, up to a per-connection constant:
+    /// the acknowledged ones (`tcpi_bytes_acked`) plus the rest (`SIOCOUTQ`, `write_seq -
+    /// snd_una`).
+    pub(crate) queued: u64,
+    /// ESTABLISHED or CLOSE_WAIT: what TCP holds can still reach the peer.
+    pub(crate) open: bool,
+}
+
+fn tcp_info(fd: RawFd) -> io::Result<libc::tcp_info> {
+    // SAFETY: `tcp_info` is plain integers; all-zero is a valid value.
+    let mut info: libc::tcp_info = unsafe { mem::zeroed() };
+    let mut len = mem::size_of::<libc::tcp_info>() as socklen_t;
+    // SAFETY: `info` is writable for `len` bytes and `len` is a valid out pointer; the kernel
+    // writes at most `len` bytes and updates `len`.
+    cvt(unsafe {
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            &mut info as *mut libc::tcp_info as *mut c_void,
+            &mut len,
+        )
+    })?;
+    let need = mem::offset_of!(libc::tcp_info, tcpi_bytes_acked) + mem::size_of::<u64>();
+    if (len as usize) < need {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "TCP_INFO without tcpi_bytes_acked",
+        ));
+    }
+    Ok(info)
+}
+
+/// How many bytes TCP has taken in total ([`TcpTx`]).
+///
+/// `SIOCOUTQ` is read between two `TCP_INFO`s; `tcpi_bytes_acked` grows exactly when `snd_una`
+/// moves, so equal values on both sides mean `snd_una` did not move and the sum is exact for
+/// the moment of the `SIOCOUTQ`. Retried while ACKs keep arriving in between.
+pub(crate) fn tcp_tx(fd: RawFd) -> io::Result<TcpTx> {
+    for _ in 0..16 {
+        let before = tcp_info(fd)?;
+        let mut unacked: c_int = 0;
+        // SAFETY: `SIOCOUTQ` (`TIOCOUTQ` on Linux) writes one c_int through the pointer, which
+        // points to a live c_int on the stack.
+        cvt(unsafe { libc::ioctl(fd, libc::TIOCOUTQ, &mut unacked as *mut c_int) })?;
+        let after = tcp_info(fd)?;
+        if before.tcpi_bytes_acked == after.tcpi_bytes_acked {
+            return Ok(TcpTx {
+                queued: after
+                    .tcpi_bytes_acked
+                    .wrapping_add(u64::try_from(unacked).unwrap_or(0)),
+                open: matches!(after.tcpi_state, TCP_ESTABLISHED | TCP_CLOSE_WAIT),
+            });
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "TCP send counters kept moving",
+    ))
+}
+
+/// `SO_LINGER`: `None` when off, `Some(seconds)` when on.
+pub(crate) fn linger(fd: RawFd) -> io::Result<Option<u32>> {
+    let mut l = libc::linger {
+        l_onoff: 0,
+        l_linger: 0,
+    };
+    let mut len = mem::size_of::<libc::linger>() as socklen_t;
+    // SAFETY: `l` is writable for `len` bytes and `len` is a valid out pointer; the kernel
+    // writes at most `len` bytes and updates `len`.
+    cvt(unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            &mut l as *mut libc::linger as *mut c_void,
+            &mut len,
+        )
+    })?;
+    Ok((l.l_onoff != 0).then(|| u32::try_from(l.l_linger).unwrap_or(0)))
 }
 
 /// One `recvmsg(MSG_DONTWAIT)` into `buf`; returns the byte count (0 = EOF) and the record type

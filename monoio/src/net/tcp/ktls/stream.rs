@@ -36,14 +36,18 @@
 
 use std::{
     fmt, io,
-    mem::MaybeUninit,
+    mem::{ManuallyDrop, MaybeUninit},
     os::fd::{AsRawFd, RawFd},
     task::{Context, Poll},
 };
 
 use rustls::{kernel::KernelConnection, server::ServerConnectionData};
 
-use super::{handshake::HandshakeInfo, sys, KtlsCipher, KtlsVersion, RecordType};
+use super::{
+    drain::{self, DrainWait, TxLedger},
+    handshake::HandshakeInfo,
+    sys, KtlsCipher, KtlsVersion, RecordType,
+};
 use crate::{io::Interest, net::TcpStream};
 
 /// Alert levels and descriptions used here.
@@ -75,7 +79,8 @@ const LIMIT_MARGIN: u64 = 1 << 16;
 /// (`poll_read`, `poll_write`, `poll_write_vectored`, `poll_shutdown`); the `tokio` shim gives it
 /// `AsyncRead`/`AsyncWrite`. Must be polled inside a runtime.
 pub struct KtlsStream {
-    io: TcpStream,
+    /// Taken in `Drop` (`drain::close_when_drained`), never used after.
+    io: ManuallyDrop<TcpStream>,
     /// Plaintext decrypted during the handshake, served before the socket.
     prefix: Vec<u8>,
     prefix_pos: usize,
@@ -107,6 +112,11 @@ pub struct KtlsStream {
     limit_closed: bool,
     rx_key_updates: u64,
     tx_key_updates: u64,
+    /// What the kernel was given to send: `SHUT_WR` and the close wait until TCP has all of it
+    /// (`drain.rs`, issue #1390). `None`: TCP's counters can't be read; nothing waits.
+    tx_ledger: Option<TxLedger>,
+    /// `poll_shutdown` waiting for TCP to take the kernel's last records.
+    drain_wait: Option<DrainWait>,
 }
 
 impl fmt::Debug for KtlsStream {
@@ -143,8 +153,10 @@ impl KtlsStream {
         tx_seq: u64,
     ) -> Self {
         let tx_limit = default_tx_limit(kconn.negotiated_cipher_suite());
+        // The transmit key went in just before (`handshake.rs`) and nothing was sent with it.
+        let tx_ledger = TxLedger::new(io.as_raw_fd(), info.version, info.cipher, tx_seq);
         Self {
-            io,
+            io: ManuallyDrop::new(io),
             prefix,
             prefix_pos: 0,
             control: Vec::new(),
@@ -163,6 +175,8 @@ impl KtlsStream {
             limit_closed: false,
             rx_key_updates: 0,
             tx_key_updates: 0,
+            tx_ledger,
+            drain_wait: None,
         }
     }
 
@@ -493,7 +507,18 @@ impl KtlsStream {
     fn update_tx_key(&mut self) -> io::Result<()> {
         let (seq, secrets) = self.kconn.update_tx_secret().map_err(tls_err)?;
         let info = sys::CryptoInfo::new(self.info.version, &secrets, seq)?;
-        sys::set_crypto(self.io.as_raw_fd(), super::Direction::Tx, &info)?;
+        let fd = self.io.as_raw_fd();
+        // The records of the old key, for the ledger; unreadable: stop accounting (nothing waits).
+        let old_records = self.tx_ledger.as_ref().map(|l| l.before_rekey(fd));
+        sys::set_crypto(fd, super::Direction::Tx, &info)?;
+        match old_records {
+            Some(Ok(records)) => {
+                if let Some(ledger) = &mut self.tx_ledger {
+                    ledger.key_installed(records, seq);
+                }
+            }
+            _ => self.tx_ledger = None,
+        }
         self.tx_records = 0;
         self.tx_key_updates += 1;
         Ok(())
@@ -563,9 +588,17 @@ impl KtlsStream {
     /// Account the records a data send of `n` bytes made.
     fn count_data(&mut self, res: &io::Result<usize>) {
         if let Ok(n) = *res {
+            self.note_sent(n);
             self.tx_records = self
                 .tx_records
                 .saturating_add(n.div_ceil(MAX_RECORD_PAYLOAD) as u64);
+        }
+    }
+
+    /// The kernel took `n` bytes of plaintext (a data or control record).
+    fn note_sent(&mut self, n: usize) {
+        if let Some(ledger) = &mut self.tx_ledger {
+            ledger.sent(n);
         }
     }
 
@@ -576,11 +609,13 @@ impl KtlsStream {
         if !self.write_closed && self.write_error.is_none() {
             let alert = [level, desc];
             self.tx_records = self.tx_records.saturating_add(1);
-            let _ = sys::send_record(
+            if let Ok(n) = sys::send_record(
                 self.io.as_raw_fd(),
                 RecordType::ALERT,
                 &[io::IoSlice::new(&alert)],
-            );
+            ) {
+                self.note_sent(n);
+            }
         }
         self.write_closed = true;
     }
@@ -616,6 +651,7 @@ impl KtlsStream {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                 res => {
                     if let Ok(n) = res {
+                        self.note_sent(n);
                         // The kernel splits payloads over 16 KiB into several records.
                         let records = n.div_ceil(MAX_RECORD_PAYLOAD).max(1) as u64;
                         self.tx_records = self.tx_records.saturating_add(records);
@@ -683,8 +719,10 @@ impl KtlsStream {
         self.poll_tx_ready(cx)
     }
 
-    /// Send close_notify, then shut the write side (`SHUT_WR`). Further writes fail with
-    /// `BrokenPipe`; reads go on until the peer's close_notify.
+    /// Send close_notify, then shut the write side (`SHUT_WR`) once TCP holds every record (the
+    /// kernel keeps records outside TCP while the send buffer is full; this waits for the peer
+    /// to make room). Further writes fail with `BrokenPipe`; reads go on until the peer's
+    /// close_notify.
     pub fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if self.write_error.is_some() {
             // A failed rekey: a close_notify under the old key would not decrypt.
@@ -700,6 +738,9 @@ impl KtlsStream {
             }
         }
         if !self.shutdown_done {
+            // The kernel may still hold records (ours, the close_notify) outside TCP, waiting
+            // for room: `SHUT_WR` now would put the FIN ahead of them (drain.rs).
+            std::task::ready!(self.poll_tx_drained(cx));
             // SAFETY: `shutdown(2)` on the socket fd this stream owns; no memory is passed.
             let rc = unsafe { libc::shutdown(self.io.as_raw_fd(), libc::SHUT_WR) };
             if rc != 0 {
@@ -711,6 +752,35 @@ impl KtlsStream {
             self.shutdown_done = true;
         }
         Poll::Ready(Ok(()))
+    }
+
+    /// `Ready` once TCP has taken every record the kernel built (or can't deliver any more, or
+    /// there is no timer to wait with), see `drain.rs`.
+    fn poll_tx_drained(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        let fd = self.io.as_raw_fd();
+        if self.drain_wait.is_none() {
+            let Some(target) = self.tx_ledger.as_ref().and_then(|l| l.target(fd)) else {
+                return Poll::Ready(());
+            };
+            if target.reached(fd) {
+                return Poll::Ready(());
+            }
+            self.drain_wait = Some(DrainWait::new(target, None));
+        }
+        let wait = self.drain_wait.as_mut().expect("set above");
+        std::task::ready!(wait.poll(fd, cx));
+        self.drain_wait = None;
+        Poll::Ready(())
+    }
+
+    /// TCP bytes since the transmit key went in and the bytes of the records the kernel built
+    /// (unit tests: equal once TCP has everything).
+    #[cfg(test)]
+    pub(super) fn tx_balance(&self) -> (u64, u64) {
+        self.tx_ledger
+            .as_ref()
+            .expect("ledger")
+            .balance(self.io.as_raw_fd())
     }
 
     /// Async form of [`poll_read`](Self::poll_read) for initialized buffers.
@@ -763,6 +833,22 @@ impl KtlsStream {
     /// Async form of [`poll_shutdown`](Self::poll_shutdown).
     pub async fn shutdown(&mut self) -> io::Result<()> {
         std::future::poll_fn(|cx| self.poll_shutdown(cx)).await
+    }
+}
+
+/// Closes the socket, but not while the kernel still holds records of it outside TCP: then a
+/// task keeps it open until TCP has them, for at most `SO_LINGER` seconds or 30 s (`drain.rs`).
+/// Without a runtime or its timer, or with `SO_LINGER` 0, the socket is closed at once.
+impl Drop for KtlsStream {
+    fn drop(&mut self) {
+        // SAFETY: `io` is taken exactly once, here in `drop`, and no other code touches it
+        // after this point (the remaining fields drop without using it).
+        let io = unsafe { ManuallyDrop::take(&mut self.io) };
+        if self.shutdown_done {
+            // `poll_shutdown` waited for TCP to take everything; nothing was sent after it.
+            return;
+        }
+        drain::close_when_drained(io, self.tx_ledger.as_ref());
     }
 }
 
