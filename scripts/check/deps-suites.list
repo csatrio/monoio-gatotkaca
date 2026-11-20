@@ -105,3 +105,8 @@ skip|h2|proto::streams::recv::tests::clear_recv_buffer_caps_capacity_before_over
 # tokio-util: the panic of `timeout` outside a runtime must point at the caller; needs #[track_caller] through the
 # engine's timeout/sleep construction (run 5 commit 67d6f14 on pm/SH-VALIDATE-DEPS-run5-wip), time code owned by SH-RT.
 skip|tokio-util|future_ext_to_panic_caller|SH-VALIDATE part 2: #[track_caller] on the engine's timeout (time code, SH-RT)
+# tokio-rustls tests/badssl.rs connects to *.badssl.com on the internet (a run saw ConnectionReset after 177 s).
+skip|tokio-rustls|test_tls12|network access to the internet (badssl.com)
+skip|tokio-rustls|test_tls12_vectored|network access to the internet (badssl.com)
+skip|tokio-rustls|test_modern|network access to the internet (badssl.com)
+skip|tokio-rustls|test_modern_vectored|network access to the internet (badssl.com)
