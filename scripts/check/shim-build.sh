@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Checks for the `tokio` shim (tokio-shim/, tokio-shim-macros/). Builds only, no tests: the shim's tests
-# run in scripts/check/test.sh (`cargo test -p tokio -p tokio-macros --features full,test-util,gk-ktls` after the
+# run in scripts/check/test.sh (`cargo test -p tokio -p tokio-macros --features full,test-util,gk-ktls,gk-udp-zc` after the
 # workspace tests, under the test lock; it fails if tests/vendored_smoke.rs runs fewer than 8 tests).
 #   1. every feature builds alone (`cargo hack --each-feature`), plus the combinations that share code;
 #   2. cargo fmt / clippy -D warnings for the two packages, all targets, every feature;
@@ -37,8 +37,8 @@ if cargo check -q -p tokio-macros 2>/dev/null; then gk_ok "tokio-macros builds";
 # 2. fmt and clippy
 if cargo fmt -p tokio -p tokio-macros -- --check >/dev/null 2>&1; then gk_ok "fmt (tokio, tokio-macros)"; else fail "fmt (tokio, tokio-macros): run cargo fmt -p tokio -p tokio-macros"; fi
 # The exit status of cargo decides (a grep in a pipeline under pipefail let a failing clippy pass).
-# gk-ktls: `tokio::gk::ktls` and tests/gk_ktls.rs are cfg'd out of `full`.
-if out="$(cargo clippy -q -p tokio -p tokio-macros --all-targets --features full,gk-ktls -- -D warnings 2>&1)"; then
+# gk-ktls, gk-udp-zc: `tokio::gk::{ktls, udp_zc}` and their tests are cfg'd out of `full`.
+if out="$(cargo clippy -q -p tokio -p tokio-macros --all-targets --features full,gk-ktls,gk-udp-zc -- -D warnings 2>&1)"; then
   gk_ok "clippy -D warnings (tokio, tokio-macros)"
 else printf '%s\n' "$out" | head -n 40 >&2; fail "clippy -D warnings"; fi
 for f in "" sync io-util; do
@@ -47,7 +47,7 @@ for f in "" sync io-util; do
 done
 
 # 3. docs
-if out="$(cargo doc -q -p tokio -p tokio-macros --no-deps --features full,gk-ktls 2>&1)"; then
+if out="$(cargo doc -q -p tokio -p tokio-macros --no-deps --features full,gk-ktls,gk-udp-zc 2>&1)"; then
   n="$(printf '%s\n' "$out" | grep -c '^warning')"
   [ "$n" -gt 0 ] && gk_warn "cargo doc: $n warnings (links to modules that are not implemented yet)"
   gk_ok "cargo doc"

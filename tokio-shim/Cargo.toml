@@ -67,7 +67,7 @@ taskdump = []
 # re-exports under `tokio::gk`.
 gk = ["fs", "bytes", "monoio/bytes"]
 # Public UDP `send_msg_zc` (Z2).
-gk-udp-zc = ["gk"]
+gk-udp-zc = ["gk", "net", "rt", "monoio/udp-zc"]
 # kTLS under `tokio::gk::ktls`: `into_ktls` and AsyncRead/AsyncWrite for `KtlsStream`.
 gk-ktls = ["gk", "net", "monoio/ktls"]
 
@@ -186,6 +186,11 @@ required-features = ["fs", "gk", "macros", "io-util", "time"]
 [[test]]
 name = "gk_ktls"
 required-features = ["net", "macros", "io-util", "rt", "gk-ktls"]
+
+# `tokio::gk::udp_zc`: zero-copy UDP sends.
+[[test]]
+name = "gk_udp_zc"
+required-features = ["net", "macros", "rt", "rt-multi-thread", "sync", "gk-udp-zc"]
 
 [dev-dependencies]
 # tokio-util 0.7.20 (`LocalPoolHandle` uses `LocalRuntime`); resolves `tokio` to this shim.
