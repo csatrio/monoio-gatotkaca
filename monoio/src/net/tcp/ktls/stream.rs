@@ -265,7 +265,8 @@ impl KtlsStream {
     ///
     /// `Ok((n, ty))`: the first `n` bytes of `buf` are initialized and belong to a record of type
     /// `ty`. A record larger than `buf` comes in several pieces, each with its type. `(0, _)`:
-    /// the TCP stream ended. Errors are the kernel's: `EBADMSG` (bad record MAC), `EKEYEXPIRED`
+    /// the TCP stream ended, whether or not a close_notify came (a close_notify read here is not
+    /// seen by [`poll_read`](Self::poll_read), which then reports `UnexpectedEof`). Errors are the kernel's: `EBADMSG` (bad record MAC), `EKEYEXPIRED`
     /// (TLS 1.3: a KeyUpdate paused the receive side until the new key is set), `EMSGSIZE`, ...
     ///
     /// Don't mix with the plain read path while a control record is half read.
@@ -313,6 +314,8 @@ impl KtlsStream {
         if self.prefix_len() > 0 {
             return Poll::Ready(Ok(self.take_prefix(buf)));
         }
+        // A `recvmsg` that returned 0 once already in this call (see the EOF case below).
+        let mut empty_before = false;
         loop {
             if let Some((kind, msg)) = &self.read_error {
                 return Poll::Ready(Err(io::Error::new(*kind, msg.clone())));
@@ -334,6 +337,13 @@ impl KtlsStream {
             };
             if ty == RecordType::APPLICATION_DATA {
                 if n == 0 {
+                    // The kernel also returns 0 (no cmsg) for an empty application-data record
+                    // followed by a record of another type, which it leaves queued: ask once
+                    // more. A real end of stream returns 0 again at once.
+                    if !empty_before {
+                        empty_before = true;
+                        continue;
+                    }
                     // `buf` is non-empty and close_notify was not seen (`read_closed`): the TCP
                     // stream ended without it, possibly mid-record. Like rustls/tokio-rustls, a
                     // possible truncation attack, not a clean end of stream.
