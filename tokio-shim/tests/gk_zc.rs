@@ -865,8 +865,8 @@ fn failed_zc_send_reports_the_plain_error() {
 /// 13b. As 13, but the stream's write readiness is not known yet (a fresh `from_std` stream), so
 ///      the fallback `writev` after the failed zc send is `Pending`. The retry that follows must
 ///      stay on the plain path ("a send that fails sent nothing, so the retry goes through
-///      `writev`"): one submission in total. Currently the entry is still lent and the retry
-///      submits `SEND_ZC` again (sends +2), see the report of 2026-11-20.
+///      `writev`"): one submission in total. The failed range leaves the registry before the
+///      fallback `writev`, so the retry does not submit `SEND_ZC` again (bae2655).
 #[test]
 fn failed_zc_send_then_plain_pending_is_not_resubmitted() {
     run(async {
@@ -887,4 +887,139 @@ fn failed_zc_send_then_plain_pending_is_not_resubmitted() {
             "the failed send was resubmitted"
         );
     });
+}
+
+/// A fresh current-thread runtime (no timeout around `block_on`, unlike [`run`]).
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// 14. (M1) The runtime that ran a lent zc send is dropped before the send's first CQE: the
+///     engine reports a synthetic error without an OS code ("the runtime was dropped ..."), and
+///     the kernel may already have queued some of the bytes. The stream lives on another
+///     runtime; its retry of the same bytes must get that error and must not resend them through
+///     `writev` (that would duplicate them on the wire): the peer receives only a prefix of the
+///     payload, never a byte twice, and nothing is submitted again.
+#[test]
+fn unknown_send_result_is_not_resent() {
+    let home = runtime();
+    let (client, peer) = std_pair(Some(64 * KIB), true);
+    let mut s = home.block_on(async { TcpStream::from_std(client).unwrap() });
+    let a = Bytes::from(pattern(MIB, 46));
+    assert!(s.zc_lender().lend(&a));
+    let bufs = [IoSlice::new(&a)];
+
+    // The send goes out on runtime `other` and waits there for socket buffer space (the peer
+    // does not read yet); then `other` is dropped with the send in flight.
+    let other = runtime();
+    other.block_on(async {
+        let base = stats();
+        let p = poll_once(|cx| Pin::new(&mut s).poll_write_vectored(cx, &bufs)).await;
+        assert!(p.is_pending(), "first poll of a zc send: {p:?}");
+        assert_eq!(stats().sends, base.sends + 1);
+    });
+    // The peer reads from 300 ms on, so the drop's drain gets the notification.
+    let rx = read_to_eof_on_thread(peer, Duration::from_millis(300));
+    let start = Instant::now();
+    drop(other);
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "drop took {:?}",
+        start.elapsed()
+    );
+
+    home.block_on(async {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let base = stats();
+            let r = tokio::time::timeout(
+                Duration::from_secs(5),
+                poll_fn(|cx| Pin::new(&mut s).poll_write_vectored(cx, &bufs)),
+            )
+            .await
+            .expect("the retry did not complete");
+            let e = r.expect_err("the retry after an unknown send result must fail");
+            assert!(
+                e.raw_os_error().is_none(),
+                "expected the engine's synthetic error: {e:?}"
+            );
+            assert_eq!(stats().sends, base.sends, "the send was resubmitted");
+            drop(s);
+            let (got, eof) = recv(&rx, Duration::from_secs(15)).await;
+            assert!(eof, "no EOF ({} bytes read)", got.len());
+            assert!(
+                got.len() <= a.len(),
+                "more bytes than the payload: {}",
+                got.len()
+            );
+            assert!(
+                got[..] == a[..got.len()],
+                "the peer did not get a prefix of the payload"
+            );
+            eprintln!(
+                "unknown_send_result_is_not_resent: {e}; the peer got {} bytes",
+                got.len()
+            );
+        })
+        .await
+        .expect("test timed out")
+    });
+}
+
+/// 15. (M5) A lent write polled on a thread other than the one whose runtime made the stream's
+///     duplicate engine fd (at its first zc send): the send goes out with `SEND_ZC` on the
+///     second thread's ring (exactly one submission there), and the peer gets both payloads in
+///     order. The first runtime stays alive meanwhile (the stream's readiness is registered on
+///     its ring).
+#[test]
+fn lent_write_on_another_thread() {
+    let (tx, rx_stream) = mpsc::channel::<(TcpStream, mpsc::Receiver<(Vec<u8>, bool)>)>();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let a = Bytes::from(pattern(64 * KIB, 47));
+    let b = Bytes::from(pattern(64 * KIB, 48));
+    let a1 = a.clone();
+    let first = std::thread::spawn(move || {
+        let rt = runtime();
+        rt.block_on(async {
+            let (mut s, peer) = pair();
+            let rx = read_to_eof_on_thread(peer, Duration::ZERO);
+            assert!(s.zc_lender().lend(&a1));
+            let base = stats();
+            let counts = write_all_vectored(&mut s, &[&a1]).await.unwrap();
+            assert!(stats().sends > base.sends, "no zc send on the first thread");
+            eprintln!("lent_write_on_another_thread: first thread wrote {counts:?}");
+            tx.send((s, rx)).unwrap();
+        });
+        // Keep the first runtime until the second thread is done.
+        done_rx.recv_timeout(Duration::from_secs(60)).unwrap();
+        drop(rt);
+    });
+    let (mut s, rx) = rx_stream.recv_timeout(Duration::from_secs(30)).unwrap();
+    let b2 = b.clone();
+    let second = std::thread::spawn(move || {
+        run(async move {
+            assert!(s.zc_lender().lend(&b2));
+            let base = stats();
+            let bufs = [IoSlice::new(&b2)];
+            let p = poll_once(|cx| Pin::new(&mut s).poll_write_vectored(cx, &bufs)).await;
+            assert!(p.is_pending(), "first poll of a zc send: {p:?}");
+            assert_eq!(
+                stats().sends,
+                base.sends + 1,
+                "not a SEND_ZC on this thread's ring"
+            );
+            write_all_vectored(&mut s, &[&b2]).await.unwrap();
+            assert_eq!(stats().sends, base.sends + 1, "the send was resubmitted");
+            finish(s, rx).await
+        })
+    });
+    let got = second.join().unwrap();
+    done_tx.send(()).unwrap();
+    first.join().unwrap();
+    let mut want = a.to_vec();
+    want.extend_from_slice(&b);
+    assert_eq!(got.len(), want.len());
+    assert!(got == want, "the peer did not get a || b");
 }
