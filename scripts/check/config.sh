@@ -29,4 +29,4 @@ GK_SHIM_TEST_FEATURES="${GK_SHIM_TEST_FEATURES:-full,test-util,gk,gk-ktls}"
 # tokio test subset (scripts/check/tokio-subset.sh): upstream files listed in tokio-shim-tests/SKIPPED.md and
 # `#[ignore]`d tests in the ported files. Both may only shrink: lower them when you port or un-ignore.
 GK_TOKIO_SKIPPED_MAX="${GK_TOKIO_SKIPPED_MAX:-57}"
-GK_TOKIO_IGNORED_MAX="${GK_TOKIO_IGNORED_MAX:-76}"
+GK_TOKIO_IGNORED_MAX="${GK_TOKIO_IGNORED_MAX:-74}"
