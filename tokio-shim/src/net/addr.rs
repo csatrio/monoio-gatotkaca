@@ -166,8 +166,8 @@ cfg_net! {
         type Future = sealed::MaybeReady;
 
         fn to_socket_addrs(&self, _: sealed::Internal) -> Self::Future {
-            // gk: SH-RT replaces with spawn_blocking (here: a short-lived std thread, net/sys/resolve.rs).
-            use crate::net::sys::resolve::spawn_blocking;
+            // gk: the engine's compat `spawn_blocking` (the runtime's blocking pool, as in tokio).
+            use crate::task::spawn_blocking;
             use sealed::MaybeReady;
 
             // First check if the input parses as a socket address
@@ -195,8 +195,8 @@ cfg_net! {
         type Future = sealed::MaybeReady;
 
         fn to_socket_addrs(&self, _: sealed::Internal) -> Self::Future {
-            // gk: SH-RT replaces with spawn_blocking (here: a short-lived std thread, net/sys/resolve.rs).
-            use crate::net::sys::resolve::spawn_blocking;
+            // gk: the engine's compat `spawn_blocking` (the runtime's blocking pool, as in tokio).
+            use crate::task::spawn_blocking;
             use sealed::MaybeReady;
 
             let (host, port) = *self;
@@ -272,8 +272,8 @@ pub(crate) mod sealed {
     pub struct Internal;
 
     cfg_net! {
-        // gk: SH-RT replaces with spawn_blocking's JoinHandle (output `io::Result<T>` here).
-        use crate::net::sys::resolve::JoinHandle;
+        // gk: the engine's `JoinHandle`; its `JoinError` becomes an `io::Error` through `?` below.
+        use crate::task::JoinHandle;
 
         use std::option;
         use std::pin::Pin;

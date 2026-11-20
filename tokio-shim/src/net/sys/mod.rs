@@ -28,7 +28,6 @@
 use std::io;
 
 pub(crate) mod pipe;
-pub(crate) mod resolve;
 mod tcp;
 mod udp;
 mod uds;
@@ -278,12 +277,11 @@ mod tests {
     }
 
     #[test]
-    fn resolution_runs_off_thread() {
-        let handle = super::resolve::spawn_blocking(|| 7);
-        assert_eq!(futures::executor::block_on(handle).unwrap(), 7);
-
-        // A host name goes through the thread (`localhost` is in /etc/hosts, no network).
-        let addrs: Vec<_> = futures::executor::block_on(crate::net::lookup_host("localhost:4242"))
+    fn resolution_runs_on_blocking_pool() {
+        // A host name goes through the blocking pool (`localhost` is in /etc/hosts, no network).
+        let rt = crate::runtime::Builder::new_current_thread().build().unwrap();
+        let addrs: Vec<_> = rt
+            .block_on(crate::net::lookup_host("localhost:4242"))
             .unwrap()
             .collect();
         assert!(!addrs.is_empty());
@@ -311,6 +309,9 @@ mod tests {
         send_sync::<crate::net::unix::OwnedWriteHalf>();
         send_sync::<crate::net::tcp::ReadHalf<'static>>();
         send_sync::<crate::net::tcp::WriteHalf<'static>>();
-        send_sync::<super::resolve::JoinHandle<std::vec::IntoIter<SocketAddr>>>();
+        fn send<T: Send>(_: T) {}
+        send(crate::net::lookup_host("localhost:1"));
+        send(crate::net::lookup_host(("localhost", 1)));
+        send(crate::net::lookup_host(String::new()));
     }
 }
