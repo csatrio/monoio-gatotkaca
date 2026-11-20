@@ -759,3 +759,8 @@ where
         unsafe { self.shared_writer() }.shutdown().await
     }
 }
+
+/// Run under miri (`scripts/check/loom-miri.sh`): both halves of split client and server streams
+/// active at once over an in-memory IO, with a pure-Rust test crypto provider.
+#[cfg(test)]
+mod split_tests;

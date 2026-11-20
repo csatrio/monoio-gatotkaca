@@ -13,7 +13,9 @@
 # 2. miri: the lib unit tests of the parts without io_uring FFI (nightly + the miri component,
 #    CARGO_TARGET_DIR=target/miri). `-Zmiri-disable-isolation`: tests open /dev/null and read the
 #    clock. Leaks are reported, except in the modules of MIRI_LEAKY (they leak on purpose), which
-#    run with `-Zmiri-ignore-leaks`.
+#    run with `-Zmiri-ignore-leaks`. The modules of MIRI_TLS_MODULES (split rustls streams over an
+#    in-memory transport with a pure-Rust test crypto provider) build with `tls-rustls` on top
+#    (MIRI_TLS_PKG). Every module, of any list, must run at least one test.
 #
 #   scripts/check/loom-miri.sh [loom|miri]      # both by default
 set -uo pipefail
@@ -48,6 +50,9 @@ MIRI_MODULES=(
 # Modules that leak on purpose (a handle in driver::shared_fd, `Box::leak` for 'static buffers in
 # buf::io_buf): run with -Zmiri-ignore-leaks.
 MIRI_LEAKY=(driver::shared_fd buf::io_buf)
+# Modules that need the rustls TLS layer (no crypto provider feature: the tests bring their own).
+MIRI_TLS_PKG=(-p adaptif-gatotkaca-monoio --features sync,tls-rustls --lib)
+MIRI_TLS_MODULES=(tls::rustls::stream::split_tests)
 
 # The "N passed" of the last libtest summary in a log.
 passed() { awk '/^test result:/ { for (i=1;i<=NF;i++) if ($i ~ /^passed;?$/) n=$(i-1) } END { print n+0 }' "$1"; }
@@ -77,15 +82,17 @@ run_miri() {
     gk_fail "miri missing: rustup toolchain install nightly && rustup +nightly component add miri"
     return 1
   fi
-  local rc=0 m log n flags
-  for m in "${MIRI_MODULES[@]}" "${MIRI_LEAKY[@]}"; do
+  local rc=0 m log n flags pkg
+  for m in "${MIRI_MODULES[@]}" "${MIRI_LEAKY[@]}" "${MIRI_TLS_MODULES[@]}"; do
     log="$(mktemp)"
     flags="-Zmiri-disable-isolation"
     case " ${MIRI_LEAKY[*]} " in *" $m "*) flags+=" -Zmiri-ignore-leaks" ;; esac
-    gk_info "miri: $m ($flags)"
+    pkg=("${PKG[@]}")
+    case " ${MIRI_TLS_MODULES[*]} " in *" $m "*) pkg=("${MIRI_TLS_PKG[@]}") ;; esac
+    gk_info "miri: $m ($flags; ${pkg[*]})"
     MIRIFLAGS="${MIRIFLAGS:-$flags}" \
       CARGO_TARGET_DIR="$GK_ROOT/target/miri" \
-      cargo +nightly miri test "${PKG[@]}" -- "$m" 2>&1 | tee "$log"
+      cargo +nightly miri test "${pkg[@]}" -- "$m" 2>&1 | tee "$log"
     if [ "${PIPESTATUS[0]}" != 0 ]; then
       gk_fail "miri: $m"; rc=1
     else
