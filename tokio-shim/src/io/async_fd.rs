@@ -15,10 +15,11 @@
 //! - A fresh `AsyncFd` reports `READABLE | WRITABLE` to `poll_read_ready`/`poll_write_ready`
 //!   and `try_io` (the first syscall is tried at once); `ready`/`readable`/`writable` wait for
 //!   the kernel, as tokio.
-//! - There is no background reactor: events are folded into the cache when a task waits.
-//!   `try_io` reads the cache only, so after an event that no waiter has picked up yet it can
-//!   return `WouldBlock` without calling the closure (tokio's reactor would have set the bit);
-//!   wait (`readable()`, `async_io`) instead of retrying `try_io`.
+//! - There is no background reactor: events are folded into the cache when a task waits, or
+//!   by `try_io` when it finds nothing ready. A `try_io` that finds nothing ready or gets
+//!   `WouldBlock` also arms the direction's poll, so a later `try_io` sees the kernel's next
+//!   event without any task waiting (as tokio's reactor would, #1317). An event the ring has
+//!   not delivered yet (no runtime turn since) is not seen until it is.
 //! - A waiter woken after another task already cleared the readiness waits for the next event
 //!   instead of returning an empty guard.
 //!
