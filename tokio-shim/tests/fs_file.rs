@@ -178,6 +178,33 @@ fn coop() {
     });
 }
 
+/// Issue #1318: a loop of seeks alone (no reads) yields to the scheduler. In
+/// tokio every seek goes through `spawn_blocking`'s `JoinHandle`, which spends a coop budget
+/// unit; the shim's `lseek` completes synchronously and must spend one too. The loop is bounded
+/// (`SEEKS`) so a seek that never yields makes the task complete instead of hanging the test.
+#[test]
+fn coop_seek_only() {
+    run(async {
+        const SEEKS: usize = 10_000;
+        let mut tempfile = tempfile();
+        tempfile.write_all(HELLO).unwrap();
+        // Opened outside the task: an `open` that goes Pending would let the test pass by itself.
+        let mut file = File::from_std(std::fs::File::open(tempfile.path()).unwrap());
+
+        let mut task = task::spawn(async move {
+            for _ in 0..SEEKS {
+                file.seek(std::io::SeekFrom::Start(0)).await.unwrap();
+            }
+        });
+
+        // One poll runs the whole loop unless a seek spends the budget and returns Pending.
+        assert!(
+            task.poll().is_pending(),
+            "did not yield: {SEEKS} seeks completed in one poll without a Pending (#1318)"
+        );
+    });
+}
+
 #[test]
 #[cfg_attr(
     target_os = "emscripten",

@@ -6,7 +6,9 @@
 //! - a `TcpStream` connected (and polled) on one thread's runtime keeps working after it moved to
 //!   another thread with its own runtime;
 //! - a stream dropped (poll armed) as `block_on` returns is closed at once (peer EOF);
-//! - one vectored write of `[100 B header, 64 KiB body]` takes more than the first slice (`writev`).
+//! - one vectored write of `[100 B header, 64 KiB body]` takes more than the first slice (`writev`);
+//! - a datagram `try_send` that hit `WouldBlock` succeeds again once the peer drained, with no task
+//!   awaiting `writable()` (#1317).
 //!
 //! The tests run on monoio io_uring runtimes (no tokio runtime yet, SH-RT) and one at a time (`SERIAL`),
 //! so the fd count of the leak test is not disturbed by the others.
@@ -190,5 +192,80 @@ fn stream_dropped_as_block_on_returns_closes_it() {
     let mut buf = [0u8; 16];
     let n = std::io::Read::read(&mut peer, &mut buf).expect("EOF expected, not a read timeout");
     assert_eq!(n, 0);
+    drop(rt);
+}
+
+/// Issue #1317: after a datagram `try_send` returned `WouldBlock`, a later `try_send` succeeds
+/// once the socket is writable again, although no task ever awaits `writable()` / `ready()`.
+/// tokio's reactor delivers the new writable edge by itself; the shim's `try_io` used to clear
+/// WRITABLE and arm no poll, so every later `try_send` returned `WouldBlock` without a syscall,
+/// forever. A unix datagram pair is used because loopback UDP never reports `EAGAIN`; a unix
+/// datagram socket does once the peer's receive queue is full.
+#[test]
+fn try_send_after_would_block_rearms_writable() {
+    use tokio::net::UnixDatagram;
+
+    let _serial = serial();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (tx, rx) = UnixDatagram::pair().unwrap();
+        let msg = [7u8; 256];
+
+        // Fill the peer's receive queue until `try_send` says `WouldBlock`.
+        let mut sent = 0usize;
+        loop {
+            match tx.try_send(&msg) {
+                Ok(n) => {
+                    assert_eq!(n, msg.len());
+                    sent += 1;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("try_send: {e}"),
+            }
+            assert!(sent < 1_000_000, "try_send never returned WouldBlock");
+        }
+        assert!(sent > 0);
+
+        // Drain the peer completely.
+        let mut buf = [0u8; 512];
+        for i in 0..sent {
+            let n = tokio::time::timeout(Duration::from_secs(5), rx.recv(&mut buf))
+                .await
+                .unwrap_or_else(|_| panic!("recv {i} of {sent} timed out"))
+                .unwrap();
+            assert_eq!(n, msg.len());
+        }
+        assert_eq!(
+            rx.try_recv(&mut buf).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        // No task awaits `writable()`: `try_send` alone must see the socket writable again.
+        let start = std::time::Instant::now();
+        let deadline = start + Duration::from_secs(3);
+        let mut tries = 0u64;
+        loop {
+            tries += 1;
+            match tx.try_send(&msg) {
+                Ok(n) => {
+                    assert_eq!(n, msg.len());
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "try_send still WouldBlock {:?} after the peer drained ({tries} tries, #1317)",
+                        start.elapsed()
+                    );
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                Err(e) => panic!("try_send: {e}"),
+            }
+        }
+        assert_eq!(rx.recv(&mut buf).await.unwrap(), msg.len());
+    });
     drop(rt);
 }
