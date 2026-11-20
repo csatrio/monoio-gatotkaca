@@ -167,7 +167,8 @@ cfg_net! {
 
         fn to_socket_addrs(&self, _: sealed::Internal) -> Self::Future {
             // gk: the engine's compat `spawn_blocking` (the runtime's blocking pool, as in tokio).
-            use crate::task::spawn_blocking;
+            // (directly from the engine: `crate::task` needs `rt`, `net` does not)
+            use monoio::task::compat::spawn_blocking;
             use sealed::MaybeReady;
 
             // First check if the input parses as a socket address
@@ -196,7 +197,8 @@ cfg_net! {
 
         fn to_socket_addrs(&self, _: sealed::Internal) -> Self::Future {
             // gk: the engine's compat `spawn_blocking` (the runtime's blocking pool, as in tokio).
-            use crate::task::spawn_blocking;
+            // (directly from the engine: `crate::task` needs `rt`, `net` does not)
+            use monoio::task::compat::spawn_blocking;
             use sealed::MaybeReady;
 
             let (host, port) = *self;
@@ -273,7 +275,7 @@ pub(crate) mod sealed {
 
     cfg_net! {
         // gk: the engine's `JoinHandle`; its `JoinError` becomes an `io::Error` through `?` below.
-        use crate::task::JoinHandle;
+        use monoio::task::compat::JoinHandle;
 
         use std::option;
         use std::pin::Pin;
