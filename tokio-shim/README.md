@@ -85,6 +85,14 @@ tokio 1.54.1's own tests run against the shim (`tokio-shim/tests/`, files not po
   ready"). Call `ready()` before every `send_request`, as hyper requires. Test:
   `tokio-shim-tests/tests/hyper_client_keepalive.rs` (the no-`ready()` variant is ignored as a
   known difference; #1329, #1330).
+- `block_on`'s future is polled as an ordinary task: it is queued FIFO among the spawned tasks and
+  polled after each wake. tokio's current-thread scheduler polls it only at the top of its loop
+  (after the run queue drains, or every 61 tasks). Same scheduler area as #1337 (self-woken tasks
+  re-polled in the same round). A server connection run as the `block_on` future therefore flushes
+  after each wake from a spawned task, as it would on tokio inside `tokio::spawn`. Example: hyper's
+  `h2_connect_zero_window_then_release` writes 3 times instead of once, the h2 client closes with
+  the last frame unread, and the server can see `ConnectionReset`. That test is skipped in
+  `scripts/check/deps-suites.list` (#1320, #1350).
 
 Every feature any crate in the tree requests exists (`full`, `fs`, `io-util`, `io-std`, `macros`, `net`,
 `process`, `rt`, `rt-multi-thread`, `signal`, `sync`, `test-util`, `time`, `parking_lot`, `tracing`,
