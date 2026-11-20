@@ -151,6 +151,15 @@ pub(super) struct DrainTarget {
 }
 
 impl DrainTarget {
+    /// A target TCP never reaches while the connection is open (tests of the bounds).
+    #[cfg(test)]
+    pub(super) fn never() -> Self {
+        Self {
+            tcp_base: 0,
+            wire: u64::MAX,
+        }
+    }
+
     /// TCP has every record, or can't deliver anything anymore, or can't be asked.
     pub(super) fn reached(&self, fd: RawFd) -> bool {
         match sys::tcp_tx(fd) {
@@ -209,22 +218,30 @@ impl DrainWait {
 /// runtime or without a timer.
 pub(super) fn close_when_drained(io: TcpStream, ledger: Option<&TxLedger>) {
     use std::os::fd::AsRawFd;
+    if let Some(target) = ledger.and_then(|l| l.target(io.as_raw_fd())) {
+        linger_close(io, target);
+    }
+}
+
+/// [`close_when_drained`] once the target is known. Returns whether a task keeps the socket
+/// open (`false`: `io` was closed here).
+pub(super) fn linger_close(io: TcpStream, target: DrainTarget) -> bool {
+    use std::os::fd::AsRawFd;
     let fd = io.as_raw_fd();
-    let Some(target) = ledger.and_then(|l| l.target(fd)) else {
-        return;
-    };
     if target.reached(fd) || !can_wait() {
-        return;
+        return false;
     }
     let linger = match sys::linger(fd) {
-        Ok(Some(0)) => return,
+        Ok(Some(0)) => return false,
         Ok(Some(secs)) => Duration::from_secs(secs.into()),
         _ => DROP_LINGER,
     };
     let mut wait = DrainWait::new(target, Some(Instant::now() + linger));
-    // Detached. A runtime that shuts down drops the task, and with it closes the socket.
+    // Detached, and owning nothing but the socket: a runtime that shuts down drops the task
+    // with its other tasks (`Context::shutdown_tasks`), and with it closes the socket.
     drop(crate::spawn(async move {
         std::future::poll_fn(|cx| wait.poll(fd, cx)).await;
         drop(io);
     }));
+    true
 }

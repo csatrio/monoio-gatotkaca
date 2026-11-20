@@ -527,3 +527,177 @@ fn tx_ledger_balances_exactly() {
         );
     }
 }
+
+// ---- the drop linger (`drain::linger_close`): its bounds and runtime shutdown ----
+
+/// What the peer of a lingering socket sees.
+#[derive(Debug, PartialEq)]
+enum PeerSees {
+    Open,
+    Fin,
+    Reset,
+}
+
+fn peer_sees(peer: &mut std::net::TcpStream) -> PeerSees {
+    use std::io::Read;
+    let mut b = [0u8; 1];
+    match peer.read(&mut b) {
+        Ok(0) => PeerSees::Fin,
+        Ok(n) => panic!("unexpected {n} bytes"),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => PeerSees::Open,
+        Err(e) if e.kind() == io::ErrorKind::ConnectionReset => PeerSees::Reset,
+        Err(e) => panic!("peer read: {e}"),
+    }
+}
+
+/// A plain TCP pair: the engine end and a non-blocking std peer.
+async fn tcp_pair() -> (crate::net::TcpStream, std::net::TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    peer.set_nonblocking(true).unwrap();
+    let (io, _) = listener.accept().await.unwrap();
+    (io, peer)
+}
+
+/// Lets the runtime run (and submit the close) until the peer sees something other than
+/// `Open`, for at most 3 s of real time; returns what it saw last. Never parks the runtime, so
+/// a paused clock does not auto-advance.
+async fn settle(peer: &mut std::net::TcpStream) -> PeerSees {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        crate::task::yield_now().await;
+        let seen = peer_sees(peer);
+        if seen != PeerSees::Open || Instant::now() > deadline {
+            return seen;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The peer stays `Open` through a few rounds of the runtime.
+async fn still_open(peer: &mut std::net::TcpStream) {
+    for _ in 0..20 {
+        crate::task::yield_now().await;
+        thread::sleep(Duration::from_millis(1));
+        assert_eq!(peer_sees(peer), PeerSees::Open);
+    }
+}
+
+fn set_linger(fd: i32, secs: Option<i32>) {
+    let l = libc::linger {
+        l_onoff: secs.is_some() as i32,
+        l_linger: secs.unwrap_or(0),
+    };
+    // SAFETY: `l` is a live `linger` on the stack and the length is its size; read-only.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            &l as *const libc::linger as *const libc::c_void,
+            std::mem::size_of::<libc::linger>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+}
+
+#[cfg(feature = "test-util")]
+fn paused_runtime() -> crate::Runtime<crate::time::TimeDriver<IoUringDriver>> {
+    RuntimeBuilder::<IoUringDriver>::new()
+        .enable_timer()
+        .start_paused(true)
+        .build()
+        .unwrap()
+}
+
+/// `SO_LINGER` off: a dropped stream whose records never reach TCP keeps its socket for
+/// `DROP_LINGER` (30 s, virtual clock) and not longer.
+#[cfg(feature = "test-util")]
+#[test]
+fn drop_linger_is_bounded_by_30s() {
+    use super::drain::{linger_close, DrainTarget, DROP_LINGER};
+    assert_eq!(DROP_LINGER, Duration::from_secs(30));
+    paused_runtime().block_on(async {
+        let (io, mut peer) = tcp_pair().await;
+        assert!(linger_close(io, DrainTarget::never()), "must linger");
+        still_open(&mut peer).await;
+        crate::time::advance(DROP_LINGER - Duration::from_secs(1)).await;
+        still_open(&mut peer).await;
+        crate::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(settle(&mut peer).await, PeerSees::Fin);
+    });
+}
+
+/// `SO_LINGER` on with N seconds bounds the wait by N seconds instead.
+#[cfg(feature = "test-util")]
+#[test]
+fn drop_linger_follows_so_linger_seconds() {
+    use super::drain::{linger_close, DrainTarget};
+    paused_runtime().block_on(async {
+        let (io, mut peer) = tcp_pair().await;
+        set_linger(io.as_raw_fd(), Some(3));
+        assert!(linger_close(io, DrainTarget::never()), "must linger");
+        crate::time::advance(Duration::from_secs(2)).await;
+        still_open(&mut peer).await;
+        crate::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(settle(&mut peer).await, PeerSees::Fin);
+    });
+}
+
+/// `SO_LINGER` 0 asks for an abortive close: no linger, the socket is reset at once.
+#[test]
+fn drop_with_so_linger_zero_closes_at_once() {
+    use super::drain::{linger_close, DrainTarget};
+    let mut rt = RuntimeBuilder::<IoUringDriver>::new()
+        .enable_timer()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (io, mut peer) = tcp_pair().await;
+        set_linger(io.as_raw_fd(), Some(0));
+        assert!(!linger_close(io, DrainTarget::never()), "must not linger");
+        assert_eq!(settle(&mut peer).await, PeerSees::Reset);
+    });
+}
+
+/// A lingering socket does not hold up runtime shutdown: dropping the runtime drops the drain
+/// task with the other tasks, which closes the socket (E-DROP / ZC-CLOSE-DELAY).
+#[test]
+fn runtime_drop_closes_a_lingering_socket() {
+    use super::drain::{linger_close, DrainTarget};
+    let mut rt = RuntimeBuilder::<IoUringDriver>::new()
+        .enable_timer()
+        .build()
+        .unwrap();
+    let mut peer = rt.block_on(async {
+        let (io, mut peer) = tcp_pair().await;
+        assert!(linger_close(io, DrainTarget::never()), "must linger");
+        still_open(&mut peer).await;
+        peer
+    });
+    // The drain task is still pending (30 s bound, real clock).
+    assert_eq!(peer_sees(&mut peer), PeerSees::Open);
+    let start = Instant::now();
+    drop(rt);
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "runtime drop took {:?}",
+        start.elapsed()
+    );
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match peer_sees(&mut peer) {
+            PeerSees::Open => {
+                assert!(
+                    Instant::now() < deadline,
+                    "socket not closed by runtime drop"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            seen => {
+                assert_eq!(seen, PeerSees::Fin);
+                break;
+            }
+        }
+    }
+}
