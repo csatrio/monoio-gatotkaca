@@ -5,6 +5,7 @@
 //!   hangs), 1000 times, without leaking fds;
 //! - a `TcpStream` connected (and polled) on one thread's runtime keeps working after it moved to
 //!   another thread with its own runtime;
+//! - a stream dropped (poll armed) as `block_on` returns is closed at once (peer EOF);
 //! - one vectored write of `[100 B header, 64 KiB body]` takes more than the first slice (`writev`).
 //!
 //! The tests run on monoio io_uring runtimes (no tokio runtime yet, SH-RT) and one at a time (`SERIAL`),
@@ -159,4 +160,35 @@ fn write_vectored_takes_more_than_the_first_slice() {
         assert!(got[..100].iter().all(|&b| b == b'h'));
         assert!(got[100..].iter().all(|&b| b == b'b'));
     })
+}
+
+/// A stream dropped in the last round of a `block_on`, with its readiness poll armed, is closed
+/// when `block_on` returns (the peer sees EOF at once), although nothing drives the ring
+/// afterwards. The cancel of the armed poll must run before the return: on a `DEFER_TASKRUN`
+/// ring its completion is task work, and until it runs the kernel keeps the file open (no FIN).
+/// hyper's `aborted_body_isnt_completed` waits for this EOF on a std thread.
+#[test]
+fn stream_dropped_as_block_on_returns_closes_it() {
+    let _serial = serial();
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = std_listener.local_addr().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0u8; 16];
+        // Arm the read poll: nothing was sent, so the read stays pending.
+        let read = stream.read(&mut buf);
+        tokio::pin!(read);
+        assert!(futures::poll!(read.as_mut()).is_pending());
+        // `stream` (borrowed by `read`) is dropped as this future returns.
+    });
+    let (mut peer, _) = std_listener.accept().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut buf = [0u8; 16];
+    let n = std::io::Read::read(&mut peer, &mut buf).expect("EOF expected, not a read timeout");
+    assert_eq!(n, 0);
+    drop(rt);
 }
