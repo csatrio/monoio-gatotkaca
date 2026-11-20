@@ -10,13 +10,18 @@
 #    Only `--lib` (the lib's test build): loom is a dev-dependency, so the plain lib build (and with
 #    it the integration tests) does not compile under `--cfg loom`. Unfiltered, some non-model
 #    tests fail under loom (std threads outside a model, op sizes with loom's larger `Arc`).
+#    SHIM_LOOM_GROUPS are the tokio shim's vendored models (tokio 1.54.1 `sync::tests::loom_*` and
+#    `sync::watch::tests`), built the same way with SHIM_LOOM_PKG; the engine is then a `--cfg loom`
+#    dependency (its `loom` is a `cfg(loom)` normal dependency for that). LOOM_MAX_BRANCHES: loom's
+#    default (1000) for the engine, 10000 for the shim as in tokio's own loom runs.
 # 2. miri: the lib unit tests of the parts without io_uring FFI (nightly + the miri component,
 #    CARGO_TARGET_DIR=target/miri). `-Zmiri-disable-isolation`: tests open /dev/null and read the
 #    clock. Leaks are reported, except in the modules of MIRI_LEAKY (they leak on purpose), which
 #    run with `-Zmiri-ignore-leaks`. The modules of MIRI_TLS_MODULES (split rustls streams over an
 #    in-memory transport with a pure-Rust test crypto provider) build with `tls-rustls` on top
 #    (MIRI_TLS_PKG). The modules of MIRI_SHIM_MODULES are unit tests of the tokio shim (the zero-copy
-#    lend registry, `gk::zc`; MIRI_SHIM_PKG). Every module, of any list, must run at least one test.
+#    lend registry `gk::zc` and the vendored tokio unit tests without FFI; MIRI_SHIM_PKG). Every
+#    module, of any list, must run at least one test.
 #
 #   scripts/check/loom-miri.sh [loom|miri]      # both by default
 set -uo pipefail
@@ -34,6 +39,13 @@ LOOM_GROUPS=(
   "time::driver::loom_tests 3 11"
   "driver::readiness::loom_tests 3 11"
   "driver::shared_fd::loom_tests 3 4"
+)
+
+SHIM_LOOM_PKG=(-p tokio --features full --lib)
+# Same format. Minimums = the number of `#[test]`s in the vendored files.
+SHIM_LOOM_GROUPS=(
+  "sync::tests::loom_ 2 56"
+  "sync::watch::tests 2 2"
 )
 
 # Lib test modules miri runs (a filter each; every one must run at least one test).
@@ -55,21 +67,36 @@ MIRI_LEAKY=(driver::shared_fd buf::io_buf)
 # Modules that need the rustls TLS layer (no crypto provider feature: the tests bring their own).
 MIRI_TLS_PKG=(-p adaptif-gatotkaca-monoio --features sync,tls-rustls --lib)
 MIRI_TLS_MODULES=(tls::rustls::stream::split_tests)
-# Unit tests of the tokio shim without io_uring FFI (the lend registry of `gk::zc`, Z1).
-MIRI_SHIM_PKG=(-p tokio --no-default-features --features gk,net --lib)
-MIRI_SHIM_MODULES=(gk::zc::tests)
+# Unit tests of the tokio shim without io_uring FFI: the lend registry of `gk::zc` (Z1) and the vendored
+# tokio unit tests (sync, io::util, util, future, signal's ReusableBoxFuture, the engine Ready/Interest
+# mapping). Left out: tests that build a runtime (io_uring_setup: `sync::tests::notify::watch_test`,
+# `util::idle_notified_set`), sockets and signal handlers (`net::sys`, `signal::unix`,
+# `signal::registry`); `io::stdio_common` is `cfg_attr(miri, ignore)` upstream.
+MIRI_SHIM_PKG=(-p tokio --no-default-features --features full,gk --lib)
+MIRI_SHIM_MODULES=(
+  gk::zc::tests
+  future::maybe_done io::engine io::util:: signal::reusable_box
+  sync::broadcast sync::mpsc:: sync::mutex sync::rwlock sync::semaphore::
+  sync::tests::atomic_waker sync::tests::notify::notify_ sync::tests::semaphore_batch
+  util::linked_list util::memchr util::rand
+)
 
 # The "N passed" of the last libtest summary in a log.
 passed() { awk '/^test result:/ { for (i=1;i<=NF;i++) if ($i ~ /^passed;?$/) n=$(i-1) } END { print n+0 }' "$1"; }
 
-run_loom() {
-  local rc=0 g filter pre min log n
-  for g in "${LOOM_GROUPS[@]}"; do
+# <LOOM_MAX_BRANCHES> <package args...> -- <groups...>
+run_loom_groups() {
+  local rc=0 g filter pre min log n pkg=() branches="$1"
+  shift
+  while [ "$1" != -- ]; do pkg+=("$1"); shift; done
+  shift
+  for g in "$@"; do
     read -r filter pre min <<<"$g"
     log="$(mktemp)"
-    gk_info "loom: $filter (LOOM_MAX_PREEMPTIONS=$pre)"
-    RUSTFLAGS="--cfg loom -C debug-assertions -C overflow-checks" LOOM_MAX_PREEMPTIONS="$pre" CARGO_TARGET_DIR="$GK_ROOT/target/loom" \
-      cargo test "${PKG[@]}" --release -- "$filter" 2>&1 | tee "$log"
+    gk_info "loom: $filter (LOOM_MAX_PREEMPTIONS=$pre; ${pkg[*]})"
+    RUSTFLAGS="--cfg loom -C debug-assertions -C overflow-checks" LOOM_MAX_PREEMPTIONS="$pre" LOOM_MAX_BRANCHES="$branches" \
+      CARGO_TARGET_DIR="$GK_ROOT/target/loom" \
+      cargo test "${pkg[@]}" --release -- "$filter" 2>&1 | tee "$log"
     if [ "${PIPESTATUS[0]}" != 0 ]; then
       gk_fail "loom: $filter"; rc=1
     else
@@ -79,6 +106,13 @@ run_loom() {
     fi
     rm -f "$log"
   done
+  return $rc
+}
+
+run_loom() {
+  local rc=0
+  run_loom_groups 1000 "${PKG[@]}" -- "${LOOM_GROUPS[@]}" || rc=1
+  run_loom_groups 10000 "${SHIM_LOOM_PKG[@]}" -- "${SHIM_LOOM_GROUPS[@]}" || rc=1
   return $rc
 }
 

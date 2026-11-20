@@ -144,5 +144,8 @@ manifest, shim tree guard). The `test` step of `scripts/check.sh` (scripts/check
 lock, runs the workspace tests and then `cargo test -p tokio -p tokio-macros --features full,test-util`
 (`GK_SHIM_TEST_FEATURES`): the unit tests (vendored `sync`, `util`, `io`) and `tests/vendored_smoke.rs`,
 which must run at least 8 tests or the step fails. The tokio test subset and
-the dependency suites arrive with SH-VALIDATE. The vendored `loom` test modules need a `cfg(loom)` `loom` dev-dependency,
-which T11 (loom/miri) adds; until then they are not built.
+the dependency suites arrive with SH-VALIDATE. The vendored `loom` models (tokio's `sync::tests::loom_*` and
+`sync::watch::tests`) build with the `cfg(loom)` `loom` dev-dependency (as upstream tokio) and run in the
+`loom-miri` step of `scripts/check.sh` (`scripts/check/loom-miri.sh`, `SHIM_LOOM_GROUPS`, `--cfg loom`, release,
+with a minimum test count per group); the same step runs the shim's lib unit tests without FFI under miri
+(`MIRI_SHIM_MODULES`).
