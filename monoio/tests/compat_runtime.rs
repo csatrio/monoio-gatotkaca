@@ -343,6 +343,12 @@ fn thread_hooks_and_names() {
             .unwrap()
     });
     assert_eq!(name.as_deref(), Some("compat-w"));
+    // The task may finish on the first worker before the others ran their hook (#1336):
+    // wait, bounded, until all three have started.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while started.load(Ordering::SeqCst) < 3 && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
     assert!(started.load(Ordering::SeqCst) >= 3);
 }
 
