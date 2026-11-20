@@ -15,7 +15,8 @@
 #    clock. Leaks are reported, except in the modules of MIRI_LEAKY (they leak on purpose), which
 #    run with `-Zmiri-ignore-leaks`. The modules of MIRI_TLS_MODULES (split rustls streams over an
 #    in-memory transport with a pure-Rust test crypto provider) build with `tls-rustls` on top
-#    (MIRI_TLS_PKG). Every module, of any list, must run at least one test.
+#    (MIRI_TLS_PKG). The modules of MIRI_SHIM_MODULES are unit tests of the tokio shim (the zero-copy
+#    lend registry, `gk::zc`; MIRI_SHIM_PKG). Every module, of any list, must run at least one test.
 #
 #   scripts/check/loom-miri.sh [loom|miri]      # both by default
 set -uo pipefail
@@ -54,6 +55,9 @@ MIRI_LEAKY=(driver::shared_fd buf::io_buf)
 # Modules that need the rustls TLS layer (no crypto provider feature: the tests bring their own).
 MIRI_TLS_PKG=(-p adaptif-gatotkaca-monoio --features sync,tls-rustls --lib)
 MIRI_TLS_MODULES=(tls::rustls::stream::split_tests)
+# Unit tests of the tokio shim without io_uring FFI (the lend registry of `gk::zc`, Z1).
+MIRI_SHIM_PKG=(-p tokio --no-default-features --features gk,net --lib)
+MIRI_SHIM_MODULES=(gk::zc::tests)
 
 # The "N passed" of the last libtest summary in a log.
 passed() { awk '/^test result:/ { for (i=1;i<=NF;i++) if ($i ~ /^passed;?$/) n=$(i-1) } END { print n+0 }' "$1"; }
@@ -84,12 +88,13 @@ run_miri() {
     return 1
   fi
   local rc=0 m log n flags pkg
-  for m in "${MIRI_MODULES[@]}" "${MIRI_LEAKY[@]}" "${MIRI_TLS_MODULES[@]}"; do
+  for m in "${MIRI_MODULES[@]}" "${MIRI_LEAKY[@]}" "${MIRI_TLS_MODULES[@]}" "${MIRI_SHIM_MODULES[@]}"; do
     log="$(mktemp)"
     flags="-Zmiri-disable-isolation"
     case " ${MIRI_LEAKY[*]} " in *" $m "*) flags+=" -Zmiri-ignore-leaks" ;; esac
     pkg=("${PKG[@]}")
     case " ${MIRI_TLS_MODULES[*]} " in *" $m "*) pkg=("${MIRI_TLS_PKG[@]}") ;; esac
+    case " ${MIRI_SHIM_MODULES[*]} " in *" $m "*) pkg=("${MIRI_SHIM_PKG[@]}") ;; esac
     gk_info "miri: $m ($flags; ${pkg[*]})"
     MIRIFLAGS="${MIRIFLAGS:-$flags}" \
       CARGO_TARGET_DIR="$GK_ROOT/target/miri" \
