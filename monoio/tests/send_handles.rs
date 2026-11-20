@@ -474,3 +474,197 @@ fn timer_and_stream_in_spawned_send_future() {
     a.join().unwrap();
     b.join().unwrap();
 }
+
+/// Issue #54: two runtimes wait on `readable()` of ONE socket at the same time, round after
+/// round, the datagram's consumer alternating between them. The read poll must not ping-pong
+/// between the two rings (each move costs a `POLL_ADD` on the new ring and an `AsyncCancel`
+/// on the old one): over all the rounds the totals stay bounded by a constant.
+#[cfg(feature = "metrics")]
+#[test]
+fn two_runtimes_wait_same_direction_bounded_poll_adds() {
+    use std::sync::Arc;
+
+    use monoio::{io::Interest, io_uring::opcode, net::udp::UdpSocket};
+
+    const ROUNDS: usize = 50;
+
+    enum Up {
+        Parked,
+        Woke,
+        Cleared,
+        Stats { poll_add: u64, cancel: u64 },
+        Dropped,
+    }
+    enum Ctl {
+        Consume,
+        Next,
+        Exit,
+    }
+
+    fn recv_now(s: &UdpSocket, buf: &mut [u8]) -> std::io::Result<usize> {
+        // SAFETY: `buf` is valid for writes of `buf.len()` bytes for the whole call; `s`
+        // keeps the fd open.
+        let n = unsafe {
+            libc::recv(
+                s.as_raw_fd(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        if n < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(n as usize)
+        }
+    }
+
+    fn would_block<T>(r: &std::io::Result<T>) -> bool {
+        matches!(r, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+    }
+
+    let (sock_tx, sock_rx) = mpsc::channel::<Arc<UdpSocket>>();
+    let (addr_tx, addr_rx) = mpsc::channel::<SocketAddr>();
+    let mut handles = Vec::new();
+    let mut ctls = Vec::new();
+    let mut ups = Vec::new();
+    let mut sock_rx = Some(sock_rx);
+    for id in 0..2usize {
+        let (ctl_tx, ctl_rx) = mpsc::channel::<Ctl>();
+        let (up_tx, up_rx) = mpsc::channel::<Up>();
+        ctls.push(ctl_tx);
+        ups.push(up_rx);
+        let sock_tx = sock_tx.clone();
+        let addr_tx = addr_tx.clone();
+        let sock_rx = if id == 1 { sock_rx.take() } else { None };
+        handles.push(thread::spawn(move || {
+            build().block_on(async move {
+                // Runtime 0 creates the socket and shares it with runtime 1.
+                let s = if id == 0 {
+                    let s = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+                    addr_tx.send(s.local_addr().unwrap()).unwrap();
+                    sock_tx.send(s.clone()).unwrap();
+                    s
+                } else {
+                    sock_rx.unwrap().recv_timeout(T5).unwrap()
+                };
+                monoio::reset_driver_stats();
+                let mut buf = [0u8; 64];
+                for round in 0..ROUNDS {
+                    // Park: `readable()` must go to the kernel (Pending) before the datagram is
+                    // sent. A stale event folded late may show as a spurious READABLE: it is
+                    // cleared by the `WouldBlock` (nothing was sent yet) and the wait retried.
+                    let mut tries = 0;
+                    let fut = loop {
+                        let mut fut = Box::pin(s.readable());
+                        let first = poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await;
+                        match first {
+                            Poll::Pending => break fut,
+                            Poll::Ready(r) => {
+                                r.unwrap();
+                                assert!(
+                                    would_block(
+                                        &s.try_io(Interest::READABLE, || recv_now(&s, &mut buf))
+                                    ),
+                                    "rt {id} round {round}: no datagram was sent yet"
+                                );
+                                tries += 1;
+                                assert!(tries < 100, "rt {id} round {round}: never pending");
+                            }
+                        }
+                    };
+                    up_tx.send(Up::Parked).unwrap();
+                    timeout(T5, fut)
+                        .await
+                        .unwrap_or_else(|_| panic!("rt {id} round {round}: not woken"))
+                        .unwrap();
+                    up_tx.send(Up::Woke).unwrap();
+                    // Both woke; the consumer reads the datagram and clears on WouldBlock.
+                    if round % 2 == id {
+                        assert!(matches!(ctl_rx.recv_timeout(T5).unwrap(), Ctl::Consume));
+                        let n = s
+                            .try_io(Interest::READABLE, || recv_now(&s, &mut buf))
+                            .unwrap();
+                        assert_eq!(&buf[..n], &[round as u8]);
+                        assert!(would_block(
+                            &s.try_io(Interest::READABLE, || recv_now(&s, &mut buf))
+                        ));
+                        up_tx.send(Up::Cleared).unwrap();
+                    }
+                    assert!(matches!(ctl_rx.recv_timeout(T5).unwrap(), Ctl::Next));
+                }
+                // Let releases posted by the other runtime run on this ring before counting.
+                sleep(Duration::from_millis(100)).await;
+                let st = monoio::driver_stats();
+                up_tx
+                    .send(Up::Stats {
+                        poll_add: st.ops_by_opcode[opcode::PollAdd::CODE as usize],
+                        // The driver's own cancels (a released poll) are pushed straight to
+                        // the SQ and counted in `cancels_pushed`, not per opcode.
+                        cancel: st.ops_by_opcode[opcode::AsyncCancel::CODE as usize]
+                            + st.cancels_pushed,
+                    })
+                    .unwrap();
+                drop(s);
+                up_tx.send(Up::Dropped).unwrap();
+                // Stay alive to run a release the other runtime's last drop posts here.
+                loop {
+                    match ctl_rx.try_recv() {
+                        Ok(Ctl::Exit) | Err(mpsc::TryRecvError::Disconnected) => break,
+                        _ => sleep(Duration::from_millis(5)).await,
+                    }
+                }
+            });
+        }));
+    }
+    drop((sock_tx, addr_tx));
+
+    let addr = addr_rx.recv_timeout(T5).unwrap();
+    let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let up = |id: usize| ups[id].recv_timeout(T5).unwrap();
+    for round in 0..ROUNDS {
+        for id in 0..2 {
+            assert!(matches!(up(id), Up::Parked), "round {round}");
+        }
+        assert_eq!(sender.send_to(&[round as u8], addr).unwrap(), 1);
+        for id in 0..2 {
+            assert!(matches!(up(id), Up::Woke), "round {round}");
+        }
+        let consumer = round % 2;
+        ctls[consumer].send(Ctl::Consume).unwrap();
+        assert!(matches!(up(consumer), Up::Cleared), "round {round}");
+        for ctl in &ctls {
+            ctl.send(Ctl::Next).unwrap();
+        }
+    }
+    let mut stats = Vec::new();
+    for id in 0..2 {
+        match up(id) {
+            Up::Stats { poll_add, cancel } => stats.push((poll_add, cancel)),
+            _ => panic!("rt {id}: expected stats"),
+        }
+    }
+    for id in 0..2 {
+        assert!(matches!(up(id), Up::Dropped));
+    }
+    thread::sleep(Duration::from_millis(50));
+    for ctl in &ctls {
+        ctl.send(Ctl::Exit).unwrap();
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let poll_adds: u64 = stats.iter().map(|s| s.0).sum();
+    let cancels: u64 = stats.iter().map(|s| s.1).sum();
+    eprintln!("per runtime (POLL_ADD, AsyncCancel): {stats:?}");
+    assert!(
+        poll_adds <= 4,
+        "{poll_adds} POLL_ADDs over {ROUNDS} rounds: the poll ping-pongs between the rings \
+         {stats:?}"
+    );
+    assert!(
+        cancels <= 2,
+        "{cancels} AsyncCancels over {ROUNDS} rounds: the poll ping-pongs between the rings \
+         {stats:?}"
+    );
+}

@@ -872,6 +872,68 @@ async fn udp_ready_basic() {
         .unwrap();
 }
 
+// ---- cached bits must not hide queued events (issue #73) ----
+
+/// `ready(READABLE)` while `READABLE` stays cached (the data is never read, so no `WouldBlock`
+/// ever clears it), after the peer closed: the loop must see `READ_CLOSED` and end. The
+/// kernel's HUP event sits queued in the armed poll's slot; a `ready()` that answers from the
+/// cached bits without folding the queued events spins on `READABLE` forever.
+async fn cached_readable_sees_close<R, F, W>(ready: R, mut peer: W)
+where
+    R: Fn() -> F,
+    F: Future<Output = io::Result<Ready>>,
+    W: AsyncWriteRent,
+{
+    // A fresh socket: `ready()` ignores the assumed bit and arms the poll, which waits for
+    // the kernel (armed before the peer writes or closes).
+    let mut wait = Box::pin(ready());
+    assert!(poll_once(&mut wait).is_pending(), "fresh socket must wait");
+    sleep(Duration::from_millis(10)).await;
+    let (res, _) = peer.write_all(b"data").await;
+    res.unwrap();
+    let r = timeout(Duration::from_secs(5), wait)
+        .await
+        .expect("data must wake ready()")
+        .unwrap();
+    assert!(r.is_readable() && !r.is_read_closed(), "{r:?}");
+    // The close: its event is queued behind the cached READABLE.
+    drop(peer);
+
+    let start = std::time::Instant::now();
+    let mut rounds = 0u64;
+    let spin = async {
+        loop {
+            let r = ready().await.unwrap();
+            assert!(r.is_readable(), "the unread data keeps READABLE: {r:?}");
+            if r.is_read_closed() {
+                return;
+            }
+            rounds += 1;
+            // Also bounded by wall time, should the timer not fire under the spin.
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "READ_CLOSED never seen after {rounds} cached READABLE rounds"
+            );
+            monoio::task::yield_now().await;
+        }
+    };
+    if timeout(Duration::from_secs(5), spin).await.is_err() {
+        panic!("READ_CLOSED never seen: ready() spun on the cached READABLE");
+    }
+}
+
+#[monoio::test(timer_enabled = true)]
+async fn cached_readable_spin_sees_close_tcp() {
+    let (a, b) = tcp_pair().await;
+    cached_readable_sees_close(|| a.ready(Interest::READABLE), b).await;
+}
+
+#[monoio::test(timer_enabled = true)]
+async fn cached_readable_spin_sees_close_unix() {
+    let (a, b) = UnixStream::pair().unwrap();
+    cached_readable_sees_close(|| a.ready(Interest::READABLE), b).await;
+}
+
 // ---- dropped outside of `block_on` (issues #118, #119) ----
 
 /// Drop a stream outside of `block_on` while its runtime is alive on this thread, with the read
