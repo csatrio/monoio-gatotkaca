@@ -81,11 +81,19 @@ fn read_prefix<P: io::Read, T: IoBufMut>(
     if finished.get() {
         return None;
     }
-    // SAFETY: `buf` owns `bytes_total` bytes at `write_ptr`, valid for writes, and we hold the
-    // only reference to it (`&mut T`) for as long as the slice lives. Known gap kept from
-    // upstream (issue #1307): the bytes past `bytes_init` may be uninitialized.
-    let slice =
-        unsafe { &mut *std::ptr::slice_from_raw_parts_mut(buf.write_ptr(), buf.bytes_total()) };
+    let len = buf.bytes_total();
+    let ptr = buf.write_ptr();
+    // `io::Read::read` takes `&mut [u8]`, which must not cover uninitialized memory, and
+    // `IoBufMut` does not say how many of the `len` bytes are initialized: zero all of them. This
+    // runs only until the prefix is drained (it is not a data copy). It overwrites nothing a
+    // caller may rely on: `P::read` may already write anywhere in the slice it gets.
+    // SAFETY: `buf` owns `len` bytes at `ptr`, valid for writes (the `IoBufMut` contract), and we
+    // hold the only reference to it (`&mut T`).
+    unsafe { std::ptr::write_bytes(ptr, 0, len) };
+    // SAFETY: the `len` bytes at `ptr` are owned by `buf`, valid for reads and writes and now
+    // initialized (zeroed above); the slice is the only reference to them while it lives (we
+    // hold `&mut T` and use `buf` again only after `P::read` returned).
+    let slice = unsafe { &mut *std::ptr::slice_from_raw_parts_mut(ptr, len) };
     match prefix.read(slice) {
         Ok(0) => {
             // prefix finished
@@ -93,8 +101,14 @@ fn read_prefix<P: io::Read, T: IoBufMut>(
             None
         }
         Ok(n) => {
-            // SAFETY: `P::read` wrote the first `n` bytes of the slice; `n <= bytes_total` is
-            // `io::Read`'s contract (not checked, issue #1307).
+            // `n <= len` is `io::Read`'s contract, but `P::read` is safe code: a broken
+            // implementation must not make us mark memory past the buffer as initialized.
+            assert!(
+                n <= len,
+                "io::Read::read of the prefix returned {n}, more than the {len}-byte buffer"
+            );
+            // SAFETY: `n <= len` (checked above), and all `len` bytes at `write_ptr` are
+            // initialized (zeroed, then partly overwritten by `P::read`).
             unsafe { buf.set_init(n) };
             Some(Ok(n))
         }
@@ -120,6 +134,7 @@ impl<I: AsyncReadRent, P: std::io::Read> AsyncReadRent for PrefixedReadIo<I, P> 
         let (result, slice) = self.read(slice).await;
         buf = slice.into_inner();
         if let Ok(n) = result {
+            // SAFETY: the read initialized `n` bytes of the first iovec, which the wrapper covers.
             unsafe { buf.set_init(n) };
         }
         (result, buf)
@@ -154,6 +169,7 @@ impl<I: CancelableAsyncReadRent, P: std::io::Read> CancelableAsyncReadRent
         let (result, slice) = self.cancelable_read(slice, c).await;
         buf = slice.into_inner();
         if let Ok(n) = result {
+            // SAFETY: the read initialized `n` bytes of the first iovec, which the wrapper covers.
             unsafe { buf.set_init(n) };
         }
         (result, buf)
@@ -347,5 +363,133 @@ unsafe impl<I: CancelableSplit, P: io::Read> CancelableSplit for PrefixedReadIo<
     ) -> impl Future<Output = std::io::Result<()>> {
         // SAFETY: as in `cancelable_write_shared`.
         unsafe { self.io.cancelable_shutdown_shared(c) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        future::Future,
+        io,
+        task::{Context, Poll, Waker},
+    };
+
+    use super::PrefixedReadIo;
+    use crate::{
+        buf::{IoBufMut, IoVecBufMut},
+        io::{AsyncReadRent, CancelHandle, CancelableAsyncReadRent, Canceller},
+        BufResult,
+    };
+
+    /// The inner io: a byte slice, also readable through the cancelable API.
+    struct Body(&'static [u8]);
+
+    impl AsyncReadRent for Body {
+        fn read<T: IoBufMut>(&mut self, buf: T) -> impl Future<Output = BufResult<usize, T>> {
+            self.0.read(buf)
+        }
+
+        fn readv<T: IoVecBufMut>(&mut self, buf: T) -> impl Future<Output = BufResult<usize, T>> {
+            self.0.readv(buf)
+        }
+    }
+
+    impl CancelableAsyncReadRent for Body {
+        fn cancelable_read<T: IoBufMut>(
+            &mut self,
+            buf: T,
+            _: CancelHandle,
+        ) -> impl Future<Output = BufResult<usize, T>> {
+            self.0.read(buf)
+        }
+
+        fn cancelable_readv<T: IoVecBufMut>(
+            &mut self,
+            buf: T,
+            _: CancelHandle,
+        ) -> impl Future<Output = BufResult<usize, T>> {
+            self.0.readv(buf)
+        }
+    }
+
+    /// A prefix that checks the slice it gets is initialized (it reads every byte; miri flags a
+    /// read of uninitialized memory) and then reports `extra` bytes more than the slice holds
+    /// (`extra == 0`: a well-behaved reader that fills the slice from `data`).
+    struct Prefix {
+        data: &'static [u8],
+        extra: usize,
+        lens: Vec<usize>,
+    }
+
+    impl io::Read for Prefix {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            assert!(buf.iter().all(|&b| b == 0), "prefix slice not zeroed");
+            self.lens.push(buf.len());
+            if self.extra > 0 {
+                return Ok(buf.len() + self.extra);
+            }
+            let n = self.data.len().min(buf.len());
+            buf[..n].copy_from_slice(&self.data[..n]);
+            self.data = &self.data[n..];
+            Ok(n)
+        }
+    }
+
+    fn ready<F: Future>(f: F) -> F::Output {
+        let mut cx = Context::from_waker(Waker::noop());
+        match std::pin::pin!(f).poll(&mut cx) {
+            Poll::Ready(out) => out,
+            Poll::Pending => panic!("read pending"),
+        }
+    }
+
+    fn prefix(data: &'static [u8], extra: usize) -> Prefix {
+        Prefix {
+            data,
+            extra,
+            lens: Vec::new(),
+        }
+    }
+
+    /// The prefix path with a `Vec::with_capacity` buffer (all of it uninitialized): `P::read`
+    /// gets the whole capacity, zeroed, and the prefix comes out before the inner io.
+    #[test]
+    fn prefix_read_uninit_capacity() {
+        let mut io = PrefixedReadIo::new(Body(b"body"), prefix(b"prefix", 0));
+        let (res, buf) = ready(io.read(Vec::with_capacity(4)));
+        assert_eq!(res.unwrap(), 4);
+        assert_eq!(buf, b"pref");
+        // A buffer that was used before: its stale bytes are zeroed too.
+        let mut used = Vec::with_capacity(8);
+        used.extend_from_slice(b"stale");
+        used.clear();
+        let (res, buf) = ready(io.read(used));
+        assert_eq!(res.unwrap(), 2);
+        assert_eq!(buf, b"ix");
+        let canceller = Canceller::new();
+        let (res, buf) = ready(io.cancelable_read(Vec::with_capacity(8), canceller.handle()));
+        assert_eq!(res.unwrap(), 4);
+        assert_eq!(buf, b"body");
+        assert!(io.prefix_finished());
+        // Two reads of the prefix plus the one that saw its EOF, each over the whole capacity.
+        assert_eq!(io.prefix.get_mut().lens, [4, 8, 8]);
+    }
+
+    /// A `Read` that reports more bytes than the buffer holds panics instead of marking memory
+    /// past the buffer as initialized.
+    #[test]
+    #[should_panic(expected = "more than the 8-byte buffer")]
+    fn prefix_read_overlong_n_panics() {
+        let mut io = PrefixedReadIo::new(Body(b""), prefix(b"", 1));
+        let _ = ready(io.read(Vec::with_capacity(8)));
+    }
+
+    /// The same through the cancelable read.
+    #[test]
+    #[should_panic(expected = "more than the 8-byte buffer")]
+    fn prefix_cancelable_read_overlong_n_panics() {
+        let mut io = PrefixedReadIo::new(Body(b""), prefix(b"", 1));
+        let canceller = Canceller::new();
+        let _ = ready(io.cancelable_read(Vec::with_capacity(8), canceller.handle()));
     }
 }
