@@ -24,9 +24,22 @@
 //!
 //! Anything that can't be read or doesn't add up counts as "nothing held": the stream closes as
 //! it did before, it never waits on a guess.
+//!
+//! The drop linger (issues #1392, #1393):
+//! - Each lingering socket keeps an fd, which counts against `RLIMIT_NOFILE` (the kernel's own
+//!   orphans are capped by `tcp_max_orphans`, these are not). A runtime keeps at most
+//!   [`DROP_LINGER_MAX`] sockets lingering at once; a stream dropped beyond that closes at once,
+//!   as before the linger existed (its held records can be lost).
+//! - `close` with unread receive data sends RST instead of FIN and drops TCP's send queue. A
+//!   peer's close_notify or pipelined request during the linger would do that, so the linger
+//!   reads and discards what arrives (readiness, then a non-blocking `recvmsg` into a scratch
+//!   buffer of its own), and once more right before the close.
 
 use std::{
+    cell::Cell,
     future::Future,
+    io,
+    mem::MaybeUninit,
     os::fd::RawFd,
     pin::Pin,
     task::{Context, Poll},
@@ -35,6 +48,7 @@ use std::{
 
 use super::{sys, KtlsCipher, KtlsVersion};
 use crate::{
+    io::Interest,
     net::TcpStream,
     time::{Instant, Sleep},
 };
@@ -47,6 +61,60 @@ const MAX_STEP: Duration = Duration::from_millis(50);
 /// when `SO_LINGER` is off. A peer that reads nothing for this long loses the rest, as with a
 /// peer that never reads.
 pub(super) const DROP_LINGER: Duration = Duration::from_secs(30);
+/// Most sockets one runtime (one thread, so one worker of the multi-thread runtime) keeps
+/// lingering at once; a dropped stream beyond that closes at once (#1392).
+pub(super) const DROP_LINGER_MAX: usize = 256;
+/// Scratch buffer of a lingering socket for the data it discards: one full record, so that each
+/// `recvmsg` takes a whole record (data or control) at once.
+const DISCARD_BUF: usize = 16 * 1024 + 256;
+/// `recvmsg` calls of the last discard pass before the close (1 MiB at most): a peer that keeps
+/// sending can't hold the close up.
+const LAST_DISCARD_CALLS: usize = 64;
+
+thread_local! {
+    /// Sockets lingering on this thread's runtime (each holds a [`LingerSlot`]).
+    static LINGERING: Cell<usize> = const { Cell::new(0) };
+    /// The cap on [`LINGERING`]: [`DROP_LINGER_MAX`], lowered by tests.
+    static LINGER_MAX: Cell<usize> = const { Cell::new(DROP_LINGER_MAX) };
+}
+
+/// One of this thread's [`DROP_LINGER_MAX`] lingering sockets, released when dropped (the linger
+/// task ends, or the runtime drops the task). Tasks of a runtime are dropped on its thread, so
+/// the release counts against the same thread's count.
+struct LingerSlot(());
+
+impl LingerSlot {
+    /// `None` when this thread's runtime already has its cap of lingering sockets.
+    fn take() -> Option<Self> {
+        let max = LINGER_MAX.with(Cell::get);
+        LINGERING.with(|n| {
+            (n.get() < max).then(|| {
+                n.set(n.get() + 1);
+                Self(())
+            })
+        })
+    }
+}
+
+impl Drop for LingerSlot {
+    fn drop(&mut self) {
+        // `try_with`: a task dropped while the thread's locals are torn down has nothing to
+        // count against any more.
+        let _ = LINGERING.try_with(|n| n.set(n.get().saturating_sub(1)));
+    }
+}
+
+/// Sockets lingering on this thread's runtime (tests).
+#[cfg(test)]
+pub(super) fn lingering() -> usize {
+    LINGERING.with(Cell::get)
+}
+
+/// Sets this thread's cap of lingering sockets (tests; [`DROP_LINGER_MAX`] by default).
+#[cfg(test)]
+pub(super) fn set_linger_max(max: usize) {
+    LINGER_MAX.with(|m| m.set(max));
+}
 
 /// Bytes a record adds to its plaintext on the wire (`prot->overhead_size`): the 5-byte header
 /// and the 16-byte tag; TLS 1.2 AES-GCM adds an 8-byte explicit nonce, TLS 1.3 the 1-byte inner
@@ -219,10 +287,99 @@ impl DrainWait {
     }
 }
 
+/// Reads and discards what arrives on a lingering socket, so that its close sends FIN and not
+/// RST (#1393). Owns its scratch buffer: plain non-blocking `recvmsg`, no ring op.
+struct Discard {
+    buf: Box<[MaybeUninit<u8>]>,
+    /// Still reading: not at end of stream, and no error yet.
+    reading: bool,
+}
+
+impl Discard {
+    fn new() -> Self {
+        Self {
+            buf: Box::new_uninit_slice(DISCARD_BUF),
+            reading: true,
+        }
+    }
+
+    /// One `recvmsg`; `None` when it returned no data. Any record type is taken (the control
+    /// message buffer is there, so a control record does not fail with `EIO`).
+    fn recv(&mut self, fd: RawFd, io: &TcpStream, readiness: bool) -> Result<bool, Broken> {
+        let res = if readiness {
+            io.try_io(Interest::READABLE, || sys::recv_record(fd, &mut self.buf))
+        } else {
+            sys::recv_record(fd, &mut self.buf)
+        };
+        match res {
+            Ok((0, _)) => {
+                // End of stream: nothing more can arrive (and the read readiness stays set).
+                self.reading = false;
+                Ok(false)
+            }
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
+            // TLS 1.3 KeyUpdate from the peer: the kernel stops decrypting until the next
+            // receive key is set, which only the dropped stream could derive. The transmit side
+            // is unaffected; what arrives from now on stays unread.
+            Err(e) if e.raw_os_error() == Some(libc::EKEYEXPIRED) => {
+                self.reading = false;
+                Ok(false)
+            }
+            // A socket error (the receive returned and so cleared `sk_err`, which the drain
+            // check looks for), a bad record (kTLS set `sk_err`) or a reset: TCP can't deliver
+            // what the kernel holds any more.
+            Err(_) => {
+                self.reading = false;
+                Err(Broken)
+            }
+        }
+    }
+
+    /// Discards what is readable now and waits for more (the read readiness). `Err`: the
+    /// connection is broken, stop lingering.
+    fn poll(&mut self, io: &TcpStream, cx: &mut Context<'_>) -> Result<(), Broken> {
+        use std::os::fd::AsRawFd;
+        let fd = io.as_raw_fd();
+        // The coop budget bounds this loop: `poll_read_ready` returns `Pending` (and wakes the
+        // task) once it is spent, so a peer that keeps sending can't hold the thread.
+        while self.reading {
+            match io.poll_read_ready(cx) {
+                Poll::Pending => break,
+                // The poll could not be armed: no more discarding, the last pass still runs.
+                Poll::Ready(Err(_)) => {
+                    self.reading = false;
+                    break;
+                }
+                Poll::Ready(Ok(_)) => {
+                    self.recv(fd, io, true)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The last pass, right before the close: discards what is there now, without waiting.
+    fn last(&mut self, io: &TcpStream) {
+        use std::os::fd::AsRawFd;
+        let fd = io.as_raw_fd();
+        for _ in 0..LAST_DISCARD_CALLS {
+            if !self.reading || !matches!(self.recv(fd, io, false), Ok(true)) {
+                return;
+            }
+        }
+    }
+}
+
+/// The connection can't deliver anything any more ([`Discard::recv`]).
+#[derive(Debug)]
+struct Broken;
+
 /// Dropping a stream: when the kernel still holds records of `io`, keep the socket open in a
 /// task until TCP has them (at most `SO_LINGER` seconds, else [`DROP_LINGER`]), then close it.
 /// Closes at once when nothing is held, with `SO_LINGER` set to 0 (an abortive close), outside a
-/// runtime, without a timer, or while the runtime shuts its tasks down.
+/// runtime, without a timer, while the runtime shuts its tasks down, or with
+/// [`DROP_LINGER_MAX`] sockets of this runtime lingering already.
 pub(super) fn close_when_drained(io: TcpStream, ledger: Option<&TxLedger>) {
     use std::os::fd::AsRawFd;
     if let Some(target) = ledger.and_then(|l| l.target(io.as_raw_fd())) {
@@ -231,7 +388,8 @@ pub(super) fn close_when_drained(io: TcpStream, ledger: Option<&TxLedger>) {
 }
 
 /// [`close_when_drained`] once the target is known. Returns whether a task keeps the socket
-/// open (`false`: `io` was closed here).
+/// open (`false`: `io` was closed here). Either way `io` is closed exactly once: dropped here,
+/// or moved into the task and dropped when it ends or is dropped.
 pub(super) fn linger_close(io: TcpStream, target: DrainTarget) -> bool {
     use std::os::fd::AsRawFd;
     let fd = io.as_raw_fd();
@@ -243,23 +401,45 @@ pub(super) fn linger_close(io: TcpStream, target: DrainTarget) -> bool {
         Ok(Some(secs)) => Duration::from_secs(secs.into()),
         _ => DROP_LINGER,
     };
+    let Some(slot) = LingerSlot::take() else {
+        #[cfg(feature = "debug")]
+        tracing::debug!(
+            fd,
+            max = LINGER_MAX.with(Cell::get),
+            "kTLS: too many sockets lingering on this runtime; closing at once, records the \
+             kernel still holds can be lost"
+        );
+        return false;
+    };
     let mut wait = DrainWait::new(target, Some(Instant::now() + linger));
-    // Detached, and owning nothing but the socket. Where it ends:
-    // - the target is reached or the deadline passes: the socket is closed here;
+    let mut discard = Discard::new();
+    // Detached, and owning nothing but the socket, its scratch buffer and its slot. Where it
+    // ends:
+    // - the target is reached, the deadline passes or the connection breaks: the socket is
+    //   closed here;
     // - the runtime is dropped: `Context::shutdown_tasks` drops the task with the others, which
     //   closes the socket. A stream dropped during that shutdown does not get here (`can_wait`).
     //   A multi-thread worker (`multi_thread::compat`) aborts its tasks while its ring still
     //   runs, so a stream dropped by that abort lingers in a local task until the worker's
     //   runtime is dropped, right after every worker finished;
     // - the stream was moved here from another thread's runtime (`TcpStream` is `Send`): the
-    //   task runs on this thread's runtime and uses only the fd number (`getsockopt`, `ioctl`;
-    //   `io` keeps the fd open) and this runtime's timer. Dropping `io` here is the same
-    //   cross-thread drop as without the linger (`SharedFd`: the readiness polls and fixed slot
-    //   on the socket's own ring are released there at its next round, or go with that ring;
-    //   until then they keep the file, so the FIN waits for that ring).
+    //   task runs on this thread's runtime and uses the fd number (`getsockopt`, `ioctl`,
+    //   `recvmsg`; `io` keeps the fd open), this runtime's timer and its read readiness, whose
+    //   poll moves to this ring (`driver/readiness.rs`, "Threads"). Dropping `io` here is the
+    //   same cross-thread drop as without the linger (`SharedFd`: the readiness polls and fixed
+    //   slot on the socket's own ring are released there at its next round, or go with that
+    //   ring; until then they keep the file, so the FIN waits for that ring).
     drop(crate::spawn(async move {
-        std::future::poll_fn(|cx| wait.poll(fd, cx)).await;
+        std::future::poll_fn(|cx| {
+            if discard.poll(&io, cx).is_err() {
+                return Poll::Ready(());
+            }
+            wait.poll(fd, cx)
+        })
+        .await;
+        discard.last(&io);
         drop(io);
+        drop(slot);
     }));
     true
 }

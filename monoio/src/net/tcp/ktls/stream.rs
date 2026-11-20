@@ -82,9 +82,11 @@ const LIMIT_MARGIN: u64 = 1 << 16;
 /// Closing: while TCP's send buffer is full the kernel holds already-written records outside
 /// TCP, and a close or `SHUT_WR` would lose them. So [`poll_shutdown`](Self::poll_shutdown)
 /// waits until TCP has every record, and dropping the stream keeps the socket open in a task
-/// until then (at most `SO_LINGER` seconds, or 30 s; `SO_LINGER` 0 closes at once). Both
-/// re-check on the runtime's timer: in a runtime built without `enable_timer`, or when dropped
-/// outside a runtime, the socket is closed at once and those records can be lost.
+/// until then (at most `SO_LINGER` seconds, or 30 s; `SO_LINGER` 0 closes at once), reading and
+/// discarding what the peer sends meanwhile so that the close sends FIN, not RST. Both re-check
+/// on the runtime's timer: in a runtime built without `enable_timer`, or when dropped outside a
+/// runtime, the socket is closed at once and those records can be lost; the same with 256
+/// sockets of this runtime lingering already.
 pub struct KtlsStream {
     /// Taken in `Drop` (`drain::close_when_drained`), never used after.
     io: ManuallyDrop<TcpStream>,
@@ -845,7 +847,8 @@ impl KtlsStream {
 
 /// Closes the socket, but not while the kernel still holds records of it outside TCP: then a
 /// task keeps it open until TCP has them, for at most `SO_LINGER` seconds or 30 s (`drain.rs`).
-/// Without a runtime or its timer, or with `SO_LINGER` 0, the socket is closed at once.
+/// Without a runtime or its timer, with `SO_LINGER` 0, or with `drain::DROP_LINGER_MAX` sockets
+/// of this runtime lingering already, the socket is closed at once.
 impl Drop for KtlsStream {
     fn drop(&mut self) {
         // SAFETY: `io` is taken exactly once, here in `drop`, and no other code touches it
