@@ -443,6 +443,12 @@ impl ZcState {
     }
 }
 
+// Like `PollEvented` (and tokio's `TcpStream`): a panic while the state is in use leaves nothing
+// half-updated that a caught unwind could observe. The registry tolerates a poisoned lock, and
+// `inflight` is replaced as a whole.
+impl std::panic::UnwindSafe for ZcState {}
+impl std::panic::RefUnwindSafe for ZcState {}
+
 impl fmt::Debug for ZcState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ZcState")
