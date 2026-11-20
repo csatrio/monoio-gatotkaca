@@ -73,8 +73,7 @@ tokio 1.54.1's own tests run against the shim (`tokio-shim/tests/`, files not po
 - After a runtime shut down, its timers do not panic on the next poll, and a `spawn_blocking` task the
   pool has not started is cancelled.
 - No work stealing, `block_in_place` runs the closure in place, concurrent `block_on`s of a
-  current-thread runtime each report `worker_index() == Some(0)`, and the paused clock (E5) and coop
-  budget (E8) are missing: see the headers of `tests/rt_handle.rs`, `tests/task_blocking.rs`.
+  current-thread runtime each report `worker_index() == Some(0)`: see the headers of `tests/rt_handle.rs`, `tests/task_blocking.rs`.
 
 Every feature any crate in the tree requests exists (`full`, `fs`, `io-util`, `io-std`, `macros`, `net`,
 `process`, `rt`, `rt-multi-thread`, `signal`, `sync`, `test-util`, `time`, `parking_lot`, `tracing`,
