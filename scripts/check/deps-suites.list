@@ -10,9 +10,9 @@
 #   not pass quietly). Raise it when a skip is dropped or the pin moves; never lower it to make a run pass.
 # skip|<name>|<libtest test name (substring)>|<reason>
 #   Passed as `-- --exact --skip <test name>` (`doc:<substring>` for doctests, see below). Every skip needs a reason. Allowed reasons without a decision:
-#   paused clock (time::pause/advance/start_paused, panics in the shim until engine E5), network access
-#   to the internet, runtime-independent upstream failures (the test uses no runtime), and SH-VALIDATE part 2
-#   (runtime/time work owned by SH-RT; each such skip names it). Everything else stays failing.
+#   network access to the internet, runtime-independent upstream failures (the test uses no runtime), and known
+#   shim differences decided in SH-RT (each such skip names it). The paused clock is supported by the shim, so
+#   time::pause/advance/start_paused tests run. Everything else stays failing.
 #
 # Pinned versions = what crates.io resolves for salvo today. Public repos over https, our forks over ssh.
 # Never pushed to; the runner only clones/fetches.
@@ -39,75 +39,20 @@ suite|h3|git@github.com:csatrio/h3-zc.git|6f8f5dd03c4020f9f862b8fba5fb000738333b
 # ---- recorded pass counts (check.sh --deps, SH-VALIDATE-DEPS, 2026-11-20, main 6919093 + this branch) ----
 # hyper: 325 recorded with h2_connect_zero_window_then_release; it is now a known-difference skip, #1320/#1350; PM-approved, question #50/#51
 min|hyper|324
-min|hyper-util|153
+min|hyper-util|155
 min|h2|706
-min|tokio-util|371
-min|tokio-stream|165
+min|tokio-util|418
+min|tokio-stream|184
 min|tokio-rustls|22
 min|tokio-tungstenite|8
 min|quinn|29
 min|h3|252
 
 # ---- skips (one per line; the reason is mandatory) ----
-# hyper-util 0.1.21: unit tests with #[tokio::test(start_paused = true)]; the shim panics with "`start_paused(true)` needs the engine's virtual clock (E5 ...)".
-skip|hyper-util|client::legacy::pool::tests::test_pool_timer_removes_expired_faketime|paused clock (start_paused), shim panics until engine E5
-skip|hyper-util|client::legacy::connect::proxy::socks::test::optimistic_sending_works_in_single_read|paused clock (start_paused), shim panics until engine E5
 
 # Skip names are matched EXACTLY (libtest --exact): integration-test names carry no file prefix, so a name skips
 # that test in every test binary of the suite. A name starting with `doc:` is a space-free SUBSTRING of a doctest
-# name (cargo passes doctest args to rustdoc split at whitespace). `doc:task::task_tracker::TaskTracker` therefore
-# also skips the passing TaskTracker::<method> doctests of that file; the paused-clock one is the struct example.
-skip|tokio-util|abort_by_predicate|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|abort_by_key|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|abort_all|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|test_with_sleep|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|test_join_queue_abort_all|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|compact_expire_empty|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|compact_change_deadline|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|compact_remove_empty|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|compact_remove_remapped_keys|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|expires_before_last_insert|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|insert_before_first_after_poll|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|expire_first_key_when_reset_to_expire_earlier|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|insert_in_past_after_poll_fires_immediately|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|item_expiry_greater_than_wheel|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|insert_after_ready_poll|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|expire_second_key_when_reset_to_expire_earlier|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|insert_in_past_fires_immediately|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|peek|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|peek_entries_sharing_a_wheel_slot|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|remove_after_compact_poll|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|remove_after_compact|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|multi_immediate_delays|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|multi_delay_at_start|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|repeatedly_reset_entry_inserted_as_expired|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|remove_entry|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|multi_reset|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|remove_at_timer_wheel_threshold|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|remove_expired_item|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|reset_earlier_after_slot_starts|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|reset_first_expiring_item_to_expire_later|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|reset_entry|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|reset_to_past_wakes_pending_queue|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|reset_later_after_slot_starts|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|reset_inserted_expired|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|wake_after_clear|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|reset_much_later|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|wake_after_remove_last|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|single_immediate_delay|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|reset_twice|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|single_short_delay|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|doc:task::task_tracker::TaskTracker|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-stream|usage|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-stream|full_chunk_with_timeout|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-stream|stream_chunks_remainder|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-stream|basic_usage|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-stream|return_elapsed_errors_only_once|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-stream|doc:stream_ext::StreamExt::chunks_timeout|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-stream|doc:stream_ext::StreamExt::peekable|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-stream|doc:stream_ext::StreamExt::merge|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-stream|doc:stream_ext::StreamExt::timeout|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-stream|doc:stream_ext::StreamExt::timeout_repeating|paused clock (time::pause/advance or start_paused), shim panics until engine E5
+# name (cargo passes doctest args to rustdoc split at whitespace).
 
 # Known difference (decided in SH-RT, tokio-shim/src/task/mod.rs): the shim's `spawn_local` works on any thread that
 # drives a runtime (a worker, any block_on), not only inside a LocalSet/LocalRuntime, so these should_panic tests
@@ -128,9 +73,6 @@ skip|hyper|h2_connect_zero_window_then_release|known difference: block_on main f
 # h2 v0.4.20: a synchronous unit test (no runtime, no IO) whose Store drop assertion (feature `unstable`,
 # enabled by h2-tests) fails at this rev; the test builds no runtime and does no IO, so the shim is not involved.
 skip|h2|proto::streams::recv::tests::clear_recv_buffer_caps_capacity_before_overflow|runtime-independent upstream failure: sync unit test, Store drop debug_assert under `unstable`
-# tokio-util: the panic of `timeout` outside a runtime must point at the caller; needs #[track_caller] through the
-# engine's timeout/sleep construction (run 5 commit 67d6f14 on pm/SH-VALIDATE-DEPS-run5-wip), time code owned by SH-RT.
-skip|tokio-util|future_ext_to_panic_caller|SH-VALIDATE part 2: #[track_caller] on the engine's timeout (time code, SH-RT)
 # tokio-rustls tests/badssl.rs connects to *.badssl.com on the internet (a run saw ConnectionReset after 177 s).
 skip|tokio-rustls|test_tls12|network access to the internet (badssl.com)
 skip|tokio-rustls|test_tls12_vectored|network access to the internet (badssl.com)
