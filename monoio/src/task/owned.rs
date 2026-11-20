@@ -208,4 +208,44 @@ mod tests {
         drop(h1);
         drop(h2);
     }
+
+    /// Releases from a thread-local list, as `LocalScheduler` releases from its runtime's.
+    struct Releasing;
+    thread_local! {
+        static LIST: OwnedTasks<Releasing> = OwnedTasks::default();
+    }
+    impl Schedule for Releasing {
+        fn schedule(&self, task: Task<Self>) {
+            drop(task);
+        }
+        fn release(&self, task: &Task<Self>) -> Option<Task<Self>> {
+            LIST.with(|l| l.remove(task))
+        }
+    }
+
+    /// Normal completion of a bound task: `Harness::poll` releases the list's reference (through
+    /// `get_new_task_ref`) while the run's notification keeps the task alive; the JoinHandle
+    /// gets the output; everything is freed once.
+    #[test]
+    fn completion_releases() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let probe = Probe(log.clone(), 5);
+        let (t, mut h) = new_task(
+            16,
+            async move {
+                let probe = probe;
+                probe.1
+            },
+            Releasing,
+        );
+        LIST.with(|l| assert!(l.bind(&t)));
+        t.run();
+        LIST.with(|l| assert_eq!(l.len(), 0));
+        assert_eq!(*log.borrow(), [5]);
+        match Pin::new(&mut h).poll(&mut Context::from_waker(std::task::Waker::noop())) {
+            Poll::Ready(Ok(5)) => {}
+            _ => panic!("no output"),
+        }
+        drop(h);
+    }
 }

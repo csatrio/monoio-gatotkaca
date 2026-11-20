@@ -591,13 +591,107 @@ fn shutdown_races_remote_abort() {
             state.transition_to_complete();
         }
         remote.join().unwrap();
-        // The remote queue's wake reaches nothing that runs (the runtime is gone), but even a
-        // poll of it does nothing.
+        // A wake the abort forwarded, handled after the shutdown, finds the task complete and
+        // queues nothing (`transition_to_notified`: DoNothing).
         take_forwarded(&fwd, &state, &owner, usize::MAX);
 
         let snap = state.load();
         assert!(snap.is_complete() && snap.is_cancelled(), "{snap:?}");
         assert!(owner.cancelled.load(SeqCst));
         assert_eq!(owner.polls.load(SeqCst), 0);
+    });
+}
+
+/// A wake from another thread (a waker of the task held there) races the owner's shutdown of
+/// an idle task: whether the wake was forwarded before the shutdown or found the task shut
+/// down, the task ends cancelled once and is never polled.
+#[test]
+fn shutdown_races_remote_wake() {
+    loom::model(|| {
+        let state = Arc::new(idle_task());
+        let owner = Arc::new(Owner::default());
+        let fwd = Arc::new(AtomicBool::new(false));
+
+        let remote = {
+            let (state, fwd) = (state.clone(), fwd.clone());
+            thread::spawn(move || {
+                // `wake_by_ref` on a foreign thread: forward unless already notified/complete.
+                if !state.transition_to_notified_without_submit() {
+                    fwd.store(true, SeqCst);
+                }
+            })
+        };
+
+        // `Harness::shutdown`.
+        if state.transition_to_shutdown() {
+            owner.cancelled.store(true, SeqCst);
+            state.transition_to_complete();
+        }
+        remote.join().unwrap();
+        // A forwarded wake reaches the owner after the shutdown.
+        take_forwarded(&fwd, &state, &owner, usize::MAX);
+        // A notification set before the shutdown (NOTIFIED left on the complete task): a poll
+        // of it fails and runs nothing.
+        if state.load().is_notified() {
+            assert_eq!(state.transition_to_running(), TransitionToRunning::Failed);
+        }
+
+        let snap = state.load();
+        assert!(snap.is_complete() && snap.is_cancelled(), "{snap:?}");
+        assert!(owner.cancelled.load(SeqCst));
+        assert_eq!(owner.polls.load(SeqCst), 0);
+    });
+}
+
+/// A task bound to its runtime's list completes normally (`Harness::poll`: complete, then
+/// `release` drops the list's reference, then the run's notification reference goes) while its
+/// JoinHandle is polled on another thread: the same guarantees as `join_races_completion`, with
+/// the extra reference.
+#[test]
+fn join_races_bound_completion() {
+    loom::model(|| {
+        let cell = Cell::new();
+        cell.bind();
+        let task = {
+            let cell = cell.clone();
+            thread::spawn(move || {
+                assert_eq!(
+                    cell.state.transition_to_running(),
+                    TransitionToRunning::Success
+                );
+                cell.store_and_complete();
+                // `Schedule::release`: the list's reference.
+                cell.drop_reference();
+                // `Task::run`'s notification.
+                cell.drop_reference();
+            })
+        };
+        let out = loom::future::block_on(std::future::poll_fn(|cx| cell.poll_join(cx)));
+        drop(out);
+        cell.drop_join_handle();
+        task.join().unwrap();
+        cell.assert_released();
+    });
+}
+
+/// As above, with the JoinHandle dropped on the other thread instead.
+#[test]
+fn join_drop_races_bound_completion() {
+    loom::model(|| {
+        let cell = Cell::new();
+        cell.bind();
+        let join = {
+            let cell = cell.clone();
+            thread::spawn(move || cell.drop_join_handle())
+        };
+        assert_eq!(
+            cell.state.transition_to_running(),
+            TransitionToRunning::Success
+        );
+        cell.store_and_complete();
+        cell.drop_reference();
+        cell.drop_reference();
+        join.join().unwrap();
+        cell.assert_released();
     });
 }

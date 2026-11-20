@@ -27,7 +27,7 @@ PKG=(-p adaptif-gatotkaca-monoio --features sync --lib)
 
 # <test-name filter> <LOOM_MAX_PREEMPTIONS> <minimum number of tests>
 LOOM_GROUPS=(
-  "task::loom_tests 3 12"
+  "task::loom_tests 3 15"
   "blocking::loom_tests 2 4"
   "utils::spin_lock::loom_tests 2 2"
   "time::driver::loom_tests 3 8"
