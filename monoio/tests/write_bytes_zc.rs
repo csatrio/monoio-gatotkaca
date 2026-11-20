@@ -37,31 +37,59 @@ fn payload(n: usize) -> Vec<u8> {
     (0..n).map(|i| (i % 251) as u8).collect()
 }
 
-/// The owner of a `Bytes`'s memory: sets `dropped` when the memory is freed.
+/// The owner of a `Bytes`'s memory: the bytes lie at a chosen offset into a page of `buf`.
+/// When dropped it records the process-wide notification count in `notifs_at_drop`, then sets
+/// `dropped`.
+///
+/// The page offset decides how TCP cuts the payload into skbs, and so how fast a peer with a
+/// tiny receive buffer drains it once it reads (see test 6a): a test must not depend on where
+/// the allocator happens to put a 1 MiB block (glibc mmaps it at offset 0x10 until a larger
+/// free raises its mmap threshold, then takes it from the heap at any offset, #1383).
 struct Owner {
-    data: Vec<u8>,
+    buf: Vec<u8>,
+    start: usize,
+    len: usize,
     dropped: Arc<AtomicBool>,
+    notifs_at_drop: Arc<AtomicU64>,
 }
 
 impl AsRef<[u8]> for Owner {
     fn as_ref(&self) -> &[u8] {
-        &self.data
+        &self.buf[self.start..self.start + self.len]
     }
 }
 
 impl Drop for Owner {
     fn drop(&mut self) {
+        self.notifs_at_drop
+            .store(monoio::zero_copy_usage().notifications, Ordering::SeqCst);
         self.dropped.store(true, Ordering::SeqCst);
     }
 }
 
-/// A `Bytes` of `data` and the flag its owner sets when dropped.
-fn tracked(data: Vec<u8>) -> (Bytes, Arc<AtomicBool>) {
+/// A `Bytes` of `data` starting at `page_offset` into a page; its owner's `dropped` flag and
+/// the notification count at its drop.
+fn tracked_at(data: &[u8], page_offset: usize) -> (Bytes, Arc<AtomicBool>, Arc<AtomicU64>) {
+    let mut buf = vec![0; data.len() + 4096];
+    let start = (page_offset + 4096 - buf.as_ptr() as usize % 4096) % 4096;
+    buf[start..start + data.len()].copy_from_slice(data);
     let dropped = Arc::new(AtomicBool::new(false));
+    let notifs_at_drop = Arc::new(AtomicU64::new(0));
     let bytes = Bytes::from_owner(Owner {
-        data,
+        buf,
+        start,
+        len: data.len(),
         dropped: dropped.clone(),
+        notifs_at_drop: notifs_at_drop.clone(),
     });
+    assert_eq!(bytes.as_ptr() as usize % 4096, page_offset);
+    (bytes, dropped, notifs_at_drop)
+}
+
+/// A `Bytes` of `data` and the flag its owner sets when dropped; at page offset 0x10, where
+/// glibc puts an mmapped block (the layout these tests were written for).
+fn tracked(data: Vec<u8>) -> (Bytes, Arc<AtomicBool>) {
+    let (bytes, dropped, _) = tracked_at(&data, 0x10);
     (bytes, dropped)
 }
 
@@ -77,47 +105,6 @@ fn set_int_opt(fd: i32, level: i32, opt: i32, val: i32) {
         )
     };
     assert_eq!(rc, 0, "setsockopt: {}", std::io::Error::last_os_error());
-}
-
-/// The owner of a `Bytes` of `MIB` bytes that start at a chosen offset into a page (the
-/// payload's page layout decides how TCP segments it into skbs, see test 6a). When dropped it
-/// sets `dropped` and records the process-wide notification count in `notifs_at_drop`.
-struct PlacedOwner {
-    buf: Vec<u8>,
-    start: usize,
-    dropped: Arc<AtomicBool>,
-    notifs_at_drop: Arc<AtomicU64>,
-}
-
-impl AsRef<[u8]> for PlacedOwner {
-    fn as_ref(&self) -> &[u8] {
-        &self.buf[self.start..self.start + MIB]
-    }
-}
-
-impl Drop for PlacedOwner {
-    fn drop(&mut self) {
-        self.notifs_at_drop
-            .store(monoio::zero_copy_usage().notifications, Ordering::SeqCst);
-        self.dropped.store(true, Ordering::SeqCst);
-    }
-}
-
-/// `payload(MIB)` in a `Bytes` that starts at `page_offset` into a page; its owner's flags.
-fn tracked_at(page_offset: usize) -> (Bytes, Arc<AtomicBool>, Arc<AtomicU64>) {
-    let mut buf = vec![0; MIB + 4096];
-    let start = (page_offset + 4096 - buf.as_ptr() as usize % 4096) % 4096;
-    buf[start..start + MIB].copy_from_slice(&payload(MIB));
-    let dropped = Arc::new(AtomicBool::new(false));
-    let notifs_at_drop = Arc::new(AtomicU64::new(0));
-    let bytes = Bytes::from_owner(PlacedOwner {
-        buf,
-        start,
-        dropped: dropped.clone(),
-        notifs_at_drop: notifs_at_drop.clone(),
-    });
-    assert_eq!(bytes.as_ptr() as usize % 4096, page_offset);
-    (bytes, dropped, notifs_at_drop)
 }
 
 /// A connected loopback pair: the sender (a blocking std socket, to be handed to a runtime
@@ -505,7 +492,7 @@ fn drop_drains_send(page_offset: usize) {
     bounded(Duration::from_secs(30), move || {
         let (client, peer) = pair(64 * 1024, 32 * 1024);
         let data = payload(MIB);
-        let (bytes, dropped, notifs_at_drop) = tracked_at(page_offset);
+        let (bytes, dropped, notifs_at_drop) = tracked_at(&data, page_offset);
         let mut rt = timer_runtime();
         let (pending, n) = send_then_leave(&mut rt, client, bytes, &dropped);
         assert!(!dropped.load(Ordering::SeqCst));
