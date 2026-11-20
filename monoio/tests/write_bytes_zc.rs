@@ -1,0 +1,500 @@
+//! `TcpStream::write_bytes_zc` (E23): a `SEND_ZC` of an owned `Bytes` with a `Send` future.
+//!
+//! The invariant under test: the `Bytes` (and the memory it owns) lives until the kernel's
+//! notification CQE (`IORING_CQE_F_NOTIF`), whatever happens to the future or the stream, and
+//! is dropped then. To keep the notification back, the peer gets a tiny receive buffer and does
+//! not read: the bytes the send queued stay in the sender's write queue (zero window), and those
+//! skbs pin the pages until the peer read them and they were acked.
+//!
+//! Every wait is bounded: a test fails rather than hangs.
+#![cfg(all(target_os = "linux", feature = "bytes", feature = "metrics"))]
+
+use std::{
+    future::Future,
+    io::Read,
+    net::{SocketAddr, TcpStream as StdTcpStream},
+    os::fd::AsRawFd,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
+    time::{Duration, Instant},
+};
+
+use bytes::Bytes;
+use futures::FutureExt;
+use monoio::{
+    buf::IoBufMut,
+    io::AsyncReadRentExt,
+    net::{tcp::WriteBytesZc, TcpListener, TcpStream},
+    IoUringDriver, RuntimeBuilder,
+};
+use socket2::{Domain, Socket, Type};
+
+const MIB: usize = 1024 * 1024;
+
+fn payload(n: usize) -> Vec<u8> {
+    (0..n).map(|i| (i % 251) as u8).collect()
+}
+
+/// The owner of a `Bytes`'s memory: sets `dropped` when the memory is freed.
+struct Owner {
+    data: Vec<u8>,
+    dropped: Arc<AtomicBool>,
+}
+
+impl AsRef<[u8]> for Owner {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A `Bytes` of `data` and the flag its owner sets when dropped.
+fn tracked(data: Vec<u8>) -> (Bytes, Arc<AtomicBool>) {
+    let dropped = Arc::new(AtomicBool::new(false));
+    let bytes = Bytes::from_owner(Owner {
+        data,
+        dropped: dropped.clone(),
+    });
+    (bytes, dropped)
+}
+
+fn set_int_opt(fd: i32, level: i32, opt: i32, val: i32) {
+    // SAFETY: `fd` is an open socket and `val` a valid `c_int` for the call.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            opt,
+            &val as *const i32 as *const libc::c_void,
+            std::mem::size_of::<i32>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(rc, 0, "setsockopt: {}", std::io::Error::last_os_error());
+}
+
+/// A connected loopback pair: the sender (a blocking std socket, to be handed to a runtime
+/// with `TcpStream::from_std`) with `SO_SNDBUF = sndbuf`, and the peer (blocking std socket)
+/// accepted from a listener with a tiny `SO_RCVBUF` (set before `listen`, so the window scale
+/// and the window are small from the handshake on).
+fn slow_pair(sndbuf: i32) -> (StdTcpStream, StdTcpStream) {
+    let listener = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+    listener.set_recv_buffer_size(4096).unwrap();
+    listener
+        .bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into())
+        .unwrap();
+    listener.listen(1).unwrap();
+    let addr = listener.local_addr().unwrap().as_socket().unwrap();
+    let listener: std::net::TcpListener = listener.into();
+
+    let client = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+    set_int_opt(
+        client.as_raw_fd(),
+        libc::SOL_SOCKET,
+        libc::SO_SNDBUF,
+        sndbuf,
+    );
+    client.connect(&addr.into()).unwrap();
+    let client: StdTcpStream = client.into();
+    let (peer, _) = listener.accept().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    (client, peer)
+}
+
+async fn tcp_pair() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (client, accepted) = monoio::join!(TcpStream::connect(addr), listener.accept());
+    (client.unwrap(), accepted.unwrap().0)
+}
+
+async fn read_n(conn: &mut TcpStream, n: usize) -> Vec<u8> {
+    let (res, buf) = conn.read_exact(Vec::with_capacity(n).slice_mut(0..n)).await;
+    res.unwrap();
+    buf.into_inner()
+}
+
+/// Read exactly `n` bytes from a blocking peer on a thread; the result comes on the channel.
+fn read_exact_on_thread(mut peer: StdTcpStream, n: usize) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = vec![0; n];
+        peer.read_exact(&mut buf).unwrap();
+        let _ = tx.send(buf);
+        // `peer` is dropped here, after the read: nothing unread is left to make it reset.
+    });
+    rx
+}
+
+/// Read a blocking peer to EOF on a thread, after `delay`; the bytes, and whether EOF was seen
+/// (rather than the 10 s read timeout or an error), come on the channel.
+fn read_to_eof_on_thread(
+    mut peer: StdTcpStream,
+    delay: Duration,
+) -> mpsc::Receiver<(Vec<u8>, bool)> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        std::thread::sleep(delay);
+        let mut out = Vec::new();
+        let mut buf = vec![0; 256 * 1024];
+        let eof = loop {
+            match peer.read(&mut buf) {
+                Ok(0) => break true,
+                Ok(k) => out.extend_from_slice(&buf[..k]),
+                Err(_) => break false,
+            }
+        };
+        let _ = tx.send((out, eof));
+    });
+    rx
+}
+
+/// Tick the runtime (10 ms sleeps) until `cond` holds or `limit` passed; whether it held.
+async fn wait_until(limit: Duration, mut cond: impl FnMut() -> bool) -> bool {
+    let start = Instant::now();
+    loop {
+        if cond() {
+            return true;
+        }
+        if start.elapsed() >= limit {
+            return false;
+        }
+        monoio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Tick the runtime for `d` while checking `ok` at every tick; the first failure is returned.
+async fn hold_for(d: Duration, mut ok: impl FnMut() -> Result<(), String>) -> Result<(), String> {
+    let start = Instant::now();
+    while start.elapsed() < d {
+        ok()?;
+        monoio::time::sleep(Duration::from_millis(10)).await;
+    }
+    ok()
+}
+
+/// Run `f` on its own thread and wait at most `limit` for it: a hang fails the test instead of
+/// blocking it (the stuck thread is left behind). A panic in `f` is passed on.
+fn bounded<T: Send + 'static>(limit: Duration, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    match rx.recv_timeout(limit) {
+        Ok(v) => {
+            let _ = handle.join();
+            v
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            std::panic::resume_unwind(handle.join().unwrap_err())
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => panic!("test body did not finish in {limit:?}"),
+    }
+}
+
+/// 1. One `write_bytes_zc` is one `SEND_ZC` (zc_sends + 1) and, once the peer read the bytes,
+///    one notification (zc_notifs + 1); the peer receives the bytes sent.
+#[monoio::test(timer_enabled = true)]
+async fn uses_send_zc_and_gets_notification() {
+    let (client, mut server) = tcp_pair().await;
+    let data = payload(64 * 1024);
+    let (bytes, dropped) = tracked(data.clone());
+    monoio::reset_driver_stats();
+
+    let n = client.write_bytes_zc(bytes).await.unwrap();
+    assert_eq!(n, data.len(), "64 KiB fits the loopback send buffer");
+    let s = monoio::driver_stats();
+    assert_eq!(s.zc_sends, 1, "{s:?}");
+
+    assert_eq!(read_n(&mut server, n).await, data);
+    let ok = wait_until(Duration::from_secs(5), || {
+        monoio::driver_stats().zc_notifs == 1 && dropped.load(Ordering::SeqCst)
+    })
+    .await;
+    let s = monoio::driver_stats();
+    assert!(
+        ok,
+        "no notification / buffer not released: dropped={} {s:?}",
+        dropped.load(Ordering::SeqCst)
+    );
+    assert_eq!(s.zc_sends, 1, "{s:?}");
+    assert_eq!(s.zc_notifs, 1, "{s:?}");
+}
+
+/// 2. The buffer is dropped at the notification CQE, not at the send result: while the peer
+///    does not read, the queued bytes pin the pages, no notification comes and the owner lives
+///    (also after the caller dropped its own `Bytes`); once the peer read the `n` bytes, the
+///    notification comes and the owner is dropped.
+#[monoio::test(timer_enabled = true)]
+async fn buffer_released_only_after_notification() {
+    let (client, peer) = slow_pair(8 * MIB as i32);
+    let client = TcpStream::from_std(client).unwrap();
+    let data = payload(MIB);
+    let (bytes, dropped) = tracked(data.clone());
+    monoio::reset_driver_stats();
+
+    let n = client.write_bytes_zc(bytes.clone()).await.unwrap();
+    assert!(n > 0 && n <= data.len(), "n = {n}");
+    assert_eq!(monoio::driver_stats().zc_sends, 1);
+
+    let check = || {
+        let s = monoio::driver_stats();
+        if dropped.load(Ordering::SeqCst) {
+            return Err(format!("owner dropped before the notification: {s:?}"));
+        }
+        if s.zc_notifs != 0 {
+            return Err(format!(
+                "notification while the peer does not read (n = {n}): {s:?}"
+            ));
+        }
+        Ok(())
+    };
+    hold_for(Duration::from_millis(100), check).await.unwrap();
+    // The caller's `Bytes` goes: only the runtime holds the owner now.
+    drop(bytes);
+    hold_for(Duration::from_millis(50), check).await.unwrap();
+
+    let rx = read_exact_on_thread(peer, n);
+    let ok = wait_until(Duration::from_secs(5), || {
+        dropped.load(Ordering::SeqCst) && monoio::driver_stats().zc_notifs == 1
+    })
+    .await;
+    let s = monoio::driver_stats();
+    assert!(
+        ok,
+        "after the peer read: dropped={} {s:?}",
+        dropped.load(Ordering::SeqCst)
+    );
+    assert_eq!(s.zc_sends, 1, "{s:?}");
+    let received = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(received, data[..n]);
+    eprintln!(
+        "buffer_released_only_after_notification: n = {n} of {}",
+        data.len()
+    );
+}
+
+/// 3. Dropping the `WriteBytesZc` right away and then the `TcpStream` frees neither the buffer
+///    nor the socket early: the owner lives while the peer does not read, the socket stays open
+///    (the peer sees EOF only after the notification), and the peer receives a prefix of the
+///    payload; once it read everything, the owner is dropped.
+#[monoio::test(timer_enabled = true)]
+async fn dropped_future_and_stream_keep_buffer() {
+    let (client, peer) = slow_pair(8 * MIB as i32);
+    let client = TcpStream::from_std(client).unwrap();
+    let data = payload(MIB);
+    let (bytes, dropped) = tracked(data.clone());
+    monoio::reset_driver_stats();
+
+    let fut = client.write_bytes_zc(bytes);
+    drop(fut);
+    drop(client);
+
+    hold_for(Duration::from_millis(100), || {
+        let s = monoio::driver_stats();
+        if dropped.load(Ordering::SeqCst) || s.zc_notifs != 0 {
+            return Err(format!(
+                "released while the peer does not read: dropped={} {s:?}",
+                dropped.load(Ordering::SeqCst)
+            ));
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(monoio::driver_stats().zc_sends, 1);
+
+    let rx = read_to_eof_on_thread(peer, Duration::ZERO);
+    let ok = wait_until(Duration::from_secs(5), || {
+        dropped.load(Ordering::SeqCst) && monoio::driver_stats().zc_notifs == 1
+    })
+    .await;
+    assert!(ok, "after the peer read: {:?}", monoio::driver_stats());
+    // The runtime keeps ticking while the peer reads to EOF: the socket's close (when the op
+    // data let go of the last fd reference) may go through the ring.
+    let mut got = None;
+    let done = wait_until(Duration::from_secs(10), || {
+        got = got.take().or_else(|| rx.try_recv().ok());
+        got.is_some()
+    })
+    .await;
+    assert!(
+        done,
+        "the peer saw no EOF within 10 s: the socket was not closed"
+    );
+    let (received, eof) = got.unwrap();
+    assert!(eof, "the socket was not closed after the notification");
+    assert!(!received.is_empty());
+    assert_eq!(
+        received,
+        data[..received.len()],
+        "not a prefix of the payload"
+    );
+}
+
+/// 4. Short sends: `write_bytes_zc(buf.slice(off..))` until the whole 4 MiB went, with a small
+///    send buffer so it takes several calls, while a peer task reads. Each call is one
+///    `SEND_ZC` and gets its notification; the peer receives the payload.
+#[monoio::test(timer_enabled = true)]
+async fn partial_sends_loop() {
+    const LEN: usize = 4 * MIB;
+    let (client, mut server) = tcp_pair().await;
+    set_int_opt(
+        client.as_raw_fd(),
+        libc::SOL_SOCKET,
+        libc::SO_SNDBUF,
+        64 * 1024,
+    );
+    let data = payload(LEN);
+    let (bytes, dropped) = tracked(data.clone());
+    monoio::reset_driver_stats();
+
+    let reader = monoio::spawn(async move { read_n(&mut server, LEN).await });
+    let send = async {
+        let (mut off, mut calls) = (0, 0u64);
+        while off < LEN {
+            let n = client.write_bytes_zc(bytes.slice(off..)).await.unwrap();
+            assert!(n > 0, "zero-length send at {off}");
+            calls += 1;
+            off += n;
+            assert_eq!(monoio::driver_stats().zc_sends, calls);
+        }
+        assert_eq!(off, LEN);
+        calls
+    };
+    let calls = monoio::time::timeout(Duration::from_secs(20), send)
+        .await
+        .expect("sending 4 MiB timed out");
+    assert!(calls > 1, "4 MiB went in one call: no short send exercised");
+    let received = monoio::time::timeout(Duration::from_secs(20), reader)
+        .await
+        .expect("reading 4 MiB timed out")
+        .expect("reader task failed");
+    assert!(received == data, "received bytes differ from the payload");
+
+    drop(bytes);
+    let ok = wait_until(Duration::from_secs(5), || {
+        dropped.load(Ordering::SeqCst) && monoio::driver_stats().zc_notifs == calls
+    })
+    .await;
+    let s = monoio::driver_stats();
+    assert!(
+        ok,
+        "calls={calls} dropped={} {s:?}",
+        dropped.load(Ordering::SeqCst)
+    );
+    assert_eq!(s.zc_sends, calls, "{s:?}");
+}
+
+/// 5. The future is `Send + Sync + Unpin + 'static`.
+#[test]
+fn write_bytes_zc_future_traits() {
+    fn assert_traits<T: Send + Sync + Unpin + 'static>() {}
+    fn assert_future<T: Future<Output = std::io::Result<usize>>>() {}
+    assert_traits::<WriteBytesZc>();
+    assert_future::<WriteBytesZc>();
+}
+
+/// Runtime-drop setup shared by the two tests below: on a fresh runtime, send 1 MiB to a peer
+/// that does not read (the sender has a 64 KiB send buffer, so the socket is full and a second
+/// send cannot make progress), then start a second send and leave `block_on` with its future
+/// unresolved. Returns that future and the bytes count of the first send.
+fn send_then_leave(
+    rt: &mut monoio::Runtime<monoio::time::TimeDriver<IoUringDriver>>,
+    client: StdTcpStream,
+    bytes: Bytes,
+    dropped: &Arc<AtomicBool>,
+) -> (WriteBytesZc, usize) {
+    rt.block_on(async {
+        let client = TcpStream::from_std(client).unwrap();
+        let n = client.write_bytes_zc(bytes.clone()).await.unwrap();
+        assert!(n > 0 && n < bytes.len(), "n = {n}");
+        monoio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!dropped.load(Ordering::SeqCst));
+        assert_eq!(monoio::driver_stats().zc_notifs, 0);
+        let pending = client.write_bytes_zc(bytes);
+        // `client` is dropped here, with both sends in flight.
+        (pending, n)
+    })
+}
+
+fn timer_runtime() -> monoio::Runtime<monoio::time::TimeDriver<IoUringDriver>> {
+    RuntimeBuilder::<IoUringDriver>::new()
+        .enable_timer()
+        .build()
+        .unwrap()
+}
+
+/// 6a. The runtime is dropped while the sends are in flight; the peer starts reading 300 ms
+///     into the drop. The shutdown drain waits for the notifications (within its deadline),
+///     then drops the owner; the drop does not hang; the future left unresolved returns `Err`
+///     afterwards; the peer receives a prefix-correct stream and EOF.
+#[test]
+fn runtime_drop_drains_send() {
+    bounded(Duration::from_secs(30), || {
+        let (client, peer) = slow_pair(64 * 1024);
+        let data = payload(MIB);
+        let (bytes, dropped) = tracked(data.clone());
+        let mut rt = timer_runtime();
+        let (pending, n) = send_then_leave(&mut rt, client, bytes, &dropped);
+        assert!(!dropped.load(Ordering::SeqCst));
+
+        let rx = read_to_eof_on_thread(peer, Duration::from_millis(300));
+        let start = Instant::now();
+        drop(rt);
+        let took = start.elapsed();
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "owner not dropped by the runtime drop (took {took:?})"
+        );
+        assert!(took < Duration::from_secs(5), "runtime drop took {took:?}");
+
+        let res = pending
+            .now_or_never()
+            .expect("future pending after runtime drop");
+        assert!(res.is_err(), "expected Err after the runtime drop: {res:?}");
+
+        let (received, eof) = rx.recv_timeout(Duration::from_secs(15)).unwrap();
+        assert!(eof, "no EOF: the socket was not closed");
+        assert!(received.len() >= n, "{} < {n}", received.len());
+        assert_eq!(received[..n], data[..n]);
+        // Whatever the second (cancelled or partial) send put on the wire is a prefix of it.
+        assert_eq!(received[n..], data[..received.len() - n]);
+        eprintln!("runtime drop with a late reader took {took:?}, n = {n}, pending: {res:?}");
+    });
+}
+
+/// 6b. As 6a, but the peer never reads: the notification cannot come, so the drain gives up at
+///     its deadline (bounded, no crash) and leaks the op data instead of freeing memory the
+///     kernel may still read: the owner is not dropped. The unresolved future returns `Err`.
+#[test]
+fn runtime_drop_without_reader_is_bounded() {
+    bounded(Duration::from_secs(30), || {
+        let (client, peer) = slow_pair(64 * 1024);
+        let (bytes, dropped) = tracked(payload(MIB));
+        let mut rt = timer_runtime();
+        let (pending, _n) = send_then_leave(&mut rt, client, bytes, &dropped);
+
+        let start = Instant::now();
+        drop(rt);
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(10), "runtime drop took {took:?}");
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "owner dropped although the kernel still holds its pages"
+        );
+        let res = pending
+            .now_or_never()
+            .expect("future pending after runtime drop");
+        assert!(res.is_err(), "expected Err after the runtime drop: {res:?}");
+        eprintln!("runtime drop without a reader took {took:?}, pending: {res:?}");
+        drop(peer);
+    });
+}
