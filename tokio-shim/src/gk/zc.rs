@@ -29,9 +29,12 @@
 //!    so a FIN never overtakes the send. A caller that drops its write future leaves the op recorded
 //!    in the stream: the next write completes it first. A caller that offers other bytes after
 //!    `Pending` gets an error (the lent bytes went out; the stream no longer matches its view); an
-//!    empty write meanwhile returns `Ok(0)`. A send that fails sent nothing, so the retry goes
-//!    through `writev` instead (which reports the real error, if any); `EOPNOTSUPP`/`EINVAL` also
-//!    stop lending on that stream (silent fallback).
+//!    empty write meanwhile returns `Ok(0)`. A send that fails with an OS error (from the CQE or
+//!    the submission) sent nothing, so the retry goes through `writev` instead (which reports the
+//!    real error, if any); `EOPNOTSUPP`/`EINVAL` also stop lending on that stream (silent
+//!    fallback). A send whose result is unknown (an error without an OS error code: the runtime
+//!    that ran it was dropped before its first CQE) may have queued some or all of its bytes, so
+//!    the retry gets that error and nothing is resent.
 //! 4. **Bounded registry.** At most [`MAX_LENT`] entries; the oldest is evicted. An entry is removed
 //!    once its last byte was sent zero-copy, or once its tail is too short for zero-copy (it then goes
 //!    out through `writev`), and all of them when the stream is dropped. A lender whose stream is gone
@@ -68,18 +71,21 @@ pub const ZC_MIN_LEN: usize = monoio::net::ZC_MIN_LEN;
 /// Most lent buffers a stream keeps; lending one more evicts the oldest.
 pub const MAX_LENT: usize = 8;
 
-/// Longest single zero-copy send (the SQE length is a `u32`; page-aligned below 2 GiB).
-const MAX_ZC_LEN: usize = (i32::MAX as usize) & !4095;
+/// Longest single zero-copy send, just under 2 GiB (the engine's `MAX_ZC_LEN`: the SQE length is
+/// a `u32`). A longer write sends at most this much and reports the short count.
+pub const MAX_ZC_LEN: usize = monoio::net::MAX_ZC_LEN;
 
 /// Zero-copy sends on a [`TcpStream`].
 pub trait TcpStreamZcExt {
-    /// Sends `buf` with `IORING_OP_SEND_ZC` (any size); resolves to the bytes sent, which may be
-    /// fewer than `buf` holds. `buf` is kept until the kernel released it (the notification CQE),
+    /// Sends `buf` with `IORING_OP_SEND_ZC`; resolves to the bytes sent, which may be fewer than
+    /// `buf` holds (at most [`MAX_ZC_LEN`] per call: send the rest with `buf.slice(n..)`). `buf` is kept until the kernel released it (the notification CQE),
     /// even if this future is dropped. The future is `Send`.
     ///
     /// Await it before writing to the stream any other way: the send is submitted when this is
     /// called, and another write before its result could overtake it. Outside a runtime (or if the
-    /// socket cannot be duplicated for the ring) it resolves to an error.
+    /// socket cannot be duplicated for the ring) it resolves to an error. An error without an OS
+    /// error code (`raw_os_error()` is `None`, e.g. the runtime that ran the send was dropped)
+    /// leaves it unknown how much was sent: do not resend those bytes.
     fn write_bytes_zc(
         &self,
         buf: Bytes,
@@ -450,24 +456,28 @@ impl ZcState {
                     "write retried with other bytes while a zero-copy send of the earlier ones was in flight",
                 )));
             }
-            match res {
+            let e = match res {
                 Ok(n) => return Poll::Ready(Ok(n)),
-                // A send that fails sent nothing (a partial send reports its count instead), so
-                // the same bytes go through the plain path, which gives the real error if the
-                // socket is broken. A socket that cannot do zero-copy stops lending.
-                // The range leaves the registry, so a `Pending` from `writev` is not followed by
-                // a second `SEND_ZC` of it on the retry.
-                Err(e) => {
-                    if let Some(shared) = self.shared.get() {
-                        if matches!(e.raw_os_error(), Some(libc::EOPNOTSUPP | libc::EINVAL)) {
-                            shared.lent.disable();
-                        } else {
-                            shared.lent.remove_containing(f.ptr, f.len);
-                        }
-                    }
-                    return plain(cx, bufs);
+                Err(e) => e,
+            };
+            // Either way the range leaves the registry, so neither a `Pending` from `writev` nor
+            // a caller retrying after the error is followed by a second `SEND_ZC` of it.
+            let failure = Failure::of(&e);
+            if let Some(shared) = self.shared.get() {
+                if failure == Failure::Unsupported {
+                    shared.lent.disable();
+                } else {
+                    shared.lent.remove_containing(f.ptr, f.len);
                 }
             }
+            return match failure {
+                // A send that fails with an OS error sent nothing (a partial send reports its
+                // count instead), so the same bytes go through the plain path, which gives the
+                // real error if the socket is broken.
+                Failure::Unsupported | Failure::NothingSent => plain(cx, bufs),
+                // The result is unknown (bytes may be queued): resending could duplicate them.
+                Failure::Unknown => Poll::Ready(Err(e)),
+            };
         }
 
         let Some(first) = first else {
@@ -515,6 +525,29 @@ impl ZcState {
             state: InFlightState::Running(fut),
         });
         self.poll_write_vectored(fd, cx, bufs, plain)
+    }
+}
+
+/// What a failed zero-copy send means for the bytes it covered (invariant 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Failure {
+    /// `EOPNOTSUPP`/`EINVAL` from the kernel: nothing was sent, and the socket cannot do
+    /// zero-copy (stop lending).
+    Unsupported,
+    /// Another OS error, from the CQE or the submission: nothing was sent.
+    NothingSent,
+    /// No OS error code (the engine's "the runtime was dropped ..."): the kernel may have queued
+    /// some or all of the bytes.
+    Unknown,
+}
+
+impl Failure {
+    fn of(e: &io::Error) -> Self {
+        match e.raw_os_error() {
+            Some(libc::EOPNOTSUPP | libc::EINVAL) => Failure::Unsupported,
+            Some(_) => Failure::NothingSent,
+            None => Failure::Unknown,
+        }
     }
 }
 
@@ -640,6 +673,23 @@ mod tests {
         assert!(!lender.is_alive());
         // the dropped registry released its clone
         assert!(b.is_unique());
+    }
+
+    #[test]
+    fn only_os_errors_fall_back() {
+        let os = |c| io::Error::from_raw_os_error(c);
+        assert_eq!(Failure::of(&os(libc::EOPNOTSUPP)), Failure::Unsupported);
+        assert_eq!(Failure::of(&os(libc::EINVAL)), Failure::Unsupported);
+        assert_eq!(Failure::of(&os(libc::ECONNRESET)), Failure::NothingSent);
+        assert_eq!(Failure::of(&os(libc::ECANCELED)), Failure::NothingSent);
+        // The engine's synthetic errors carry no OS code: the bytes may be on the wire.
+        let dropped =
+            io::Error::other("the runtime was dropped before the zero-copy send completed");
+        assert_eq!(Failure::of(&dropped), Failure::Unknown);
+        assert_eq!(
+            Failure::of(&io::Error::new(io::ErrorKind::BrokenPipe, "x")),
+            Failure::Unknown
+        );
     }
 
     #[test]
