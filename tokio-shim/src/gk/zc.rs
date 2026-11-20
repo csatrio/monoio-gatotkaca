@@ -71,15 +71,17 @@ pub const ZC_MIN_LEN: usize = monoio::net::ZC_MIN_LEN;
 /// Most lent buffers a stream keeps; lending one more evicts the oldest.
 pub const MAX_LENT: usize = 8;
 
-/// Longest single zero-copy send, just under 2 GiB (the engine's `MAX_ZC_LEN`: the SQE length is
-/// a `u32`). A longer write sends at most this much and reports the short count.
+/// Longest single zero-copy send, 4 MiB (the engine's `MAX_ZC_LEN`: the SQE length is a `u32`, and
+/// the kernel charges a send's whole length against `RLIMIT_MEMLOCK`). A longer write sends at
+/// most this much and reports the short count.
 pub const MAX_ZC_LEN: usize = monoio::net::MAX_ZC_LEN;
 
 /// Zero-copy sends on a [`TcpStream`].
 pub trait TcpStreamZcExt {
     /// Sends `buf` with `IORING_OP_SEND_ZC`; resolves to the bytes sent, which may be fewer than
-    /// `buf` holds (at most [`MAX_ZC_LEN`] per call: send the rest with `buf.slice(n..)`). `buf` is kept until the kernel released it (the notification CQE),
-    /// even if this future is dropped. The future is `Send`.
+    /// `buf` holds (at most [`MAX_ZC_LEN`] per call: send the rest with `buf.slice(n..)`). `buf`
+    /// is kept until the kernel released it (the notification CQE), even if this future is
+    /// dropped. The future is `Send`.
     ///
     /// Await it before writing to the stream any other way: the send is submitted when this is
     /// called, and another write before its result could overtake it. Outside a runtime (or if the
@@ -504,8 +506,8 @@ impl ZcState {
             return plain(cx, &bufs[..i]);
         }
 
-        // 3. Submit it and record it as in flight before the first poll. The SQE length is a
-        //    `u32`: longer slices are sent in parts below 2 GiB.
+        // 3. Submit it and record it as in flight before the first poll. Longer slices than
+        //    `MAX_ZC_LEN` are sent in parts of at most that (a short count each).
         let (ptr, mut len) = (bufs[i].as_ptr() as usize, bufs[i].len());
         let (bytes, to_end) = if len > MAX_ZC_LEN {
             len = MAX_ZC_LEN;

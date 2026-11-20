@@ -769,34 +769,24 @@ fn count_to_eof_on_thread(
     rx
 }
 
-/// `RLIMIT_MEMLOCK` (soft) in bytes. io_uring charges a non-fixed `SEND_ZC`'s whole length
-/// (pages) against it at submission (unless the process has `CAP_IPC_LOCK`) and fails the send
-/// with `ENOMEM` when it does not fit.
-fn memlock_limit() -> u64 {
-    // SAFETY: all-zero bytes are a valid `libc::rlimit` (two integers).
-    let mut rl: libc::rlimit = unsafe { std::mem::zeroed() };
-    // SAFETY: `&mut rl` is a valid, exclusive pointer to a `libc::rlimit` for `getrlimit` to
-    // fill; `RLIMIT_MEMLOCK` is a valid resource.
-    let rc = unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut rl) };
-    assert_eq!(rc, 0, "getrlimit: {}", std::io::Error::last_os_error());
-    rl.rlim_cur
-}
-
 /// 9. A `Bytes` of exactly 4 GiB (`1 << 32`, backed by an uncommitted zero mapping) does not
-///    resolve to `Ok(0)` (an SQE length truncated to `u32` is 0: nothing sent, "success"). It
-///    sends a short count `0 < n <= MAX_ZC_LEN`; the peer, reading as it comes, receives exactly
-///    `n` zero bytes and then EOF once the stream is dropped; the owner is dropped only at the
-///    notification, and within 5 s of the peer having read everything. Where `RLIMIT_MEMLOCK`
-///    is below `MAX_ZC_LEN`, io_uring refuses to pin the clamped length and the send fails with
-///    `ENOMEM` instead (nothing sent, the notification still comes): accepted there, and only
-///    there, as the honest outcome.
+///    resolve to `Ok(0)` (an SQE length truncated to `u32` is 0: nothing sent, "success"), nor
+///    to `ENOMEM` (a length beyond `RLIMIT_MEMLOCK`). It sends the short count `MAX_ZC_LEN`
+///    (4 MiB; with a send queue too small for 4 MiB, where `wmem_max` clamps `SO_SNDBUF`, only
+///    `0 < n <= MAX_ZC_LEN`); the peer, reading as it comes, receives exactly that many zero bytes and then EOF
+///    once the stream is dropped; the owner is dropped only at the notification, and within 5 s
+///    of the peer having read everything.
 #[test]
 fn four_gib_bytes_sends_clamped_count() {
     const LEN: usize = 1 << 32;
     bounded(Duration::from_secs(120), || {
         timer_runtime().block_on(async {
-            let memlock = memlock_limit();
             let (client, peer) = plain_pair();
+            // Room for the whole 4 MiB in the send queue, so the count is the cap and not the
+            // queue's space (`net.core.wmem_max` may clamp this; then only `n <= MAX_ZC_LEN`).
+            let sock = socket2::SockRef::from(&client);
+            sock.set_send_buffer_size(16 * MIB).unwrap();
+            let sndbuf = sock.send_buffer_size().unwrap();
             let client = TcpStream::from_std(client).unwrap();
             let dropped = Arc::new(AtomicBool::new(false));
             let bytes = Bytes::from_owner(ZeroMap::new(LEN, dropped.clone()));
@@ -811,20 +801,15 @@ fn four_gib_bytes_sends_clamped_count() {
             let took = start.elapsed();
             let s = monoio::driver_stats();
             let n = match res {
-                Ok(n) => {
-                    assert!(
-                        n > 0 && n <= MAX_ZC_LEN,
-                        "n = {n}, MAX_ZC_LEN = {MAX_ZC_LEN}"
-                    );
-                    n
-                }
-                Err(ref e)
-                    if e.raw_os_error() == Some(libc::ENOMEM) && memlock < MAX_ZC_LEN as u64 =>
-                {
-                    0
-                }
-                Err(e) => panic!("4 GiB send failed (RLIMIT_MEMLOCK = {memlock}): {e:?}"),
+                Ok(n) => n,
+                Err(ref e) => panic!("4 GiB send failed: {e:?}"),
             };
+            if sndbuf >= 2 * MAX_ZC_LEN {
+                assert_eq!(n, MAX_ZC_LEN, "SO_SNDBUF = {sndbuf}");
+            } else {
+                assert!(n > 0 && n <= MAX_ZC_LEN, "n = {n}, SO_SNDBUF = {sndbuf}");
+                eprintln!("SO_SNDBUF = {sndbuf} (wmem_max): only n <= MAX_ZC_LEN checked");
+            }
             assert_eq!(s.zc_sends, 1, "{s:?}");
             assert!(
                 !dropped.load(Ordering::SeqCst) || s.zc_notifs == 1,
@@ -872,8 +857,8 @@ fn four_gib_bytes_sends_clamped_count() {
             );
             assert_eq!((s.zc_sends, s.zc_notifs), (1, 1), "{s:?}");
             eprintln!(
-                "four_gib_bytes_sends_clamped_count: {res:?} (MAX_ZC_LEN = {MAX_ZC_LEN}, \
-                 RLIMIT_MEMLOCK = {memlock}), send took {took:?}, total {:?}",
+                "four_gib_bytes_sends_clamped_count: {res:?} (MAX_ZC_LEN = {MAX_ZC_LEN}), \
+                 send took {took:?}, total {:?}",
                 start.elapsed()
             );
         })

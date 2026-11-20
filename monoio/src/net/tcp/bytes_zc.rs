@@ -173,9 +173,9 @@ impl TcpStream {
     /// Clone the `Bytes` first if you need it afterwards (a cheap reference count).
     ///
     /// Like `write`, it may send fewer bytes than `buf` holds; send the rest with
-    /// `buf.slice(n..)`. One call sends at most [`MAX_ZC_LEN`](super::MAX_ZC_LEN) bytes (just
-    /// under 2 GiB; the SQE length is a `u32`): a longer `buf` resolves to that short count. Zero-copy pays off from about [`ZC_MIN_LEN`](super::ZC_MIN_LEN)
-    /// (16 KiB): use [`zc_worthwhile`](super::zc_worthwhile) to choose.
+    /// `buf.slice(n..)`. One call sends at most [`MAX_ZC_LEN`](super::MAX_ZC_LEN) bytes
+    /// (4 MiB): a longer `buf` resolves to that short count. Zero-copy pays off from about
+    /// [`ZC_MIN_LEN`](super::ZC_MIN_LEN) (16 KiB): use [`zc_worthwhile`](super::zc_worthwhile) to choose.
     ///
     /// The SQE is pushed when this is called, so sends issued one after another keep their
     /// order; wait for the result before sending on the socket another way. Dropping the future
