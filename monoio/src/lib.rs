@@ -59,7 +59,7 @@ pub use io_uring;
 pub use io_uring::IoUring;
 #[cfg(feature = "macros")]
 pub use monoio_macros::{main, test, test_all};
-pub use runtime::{spawn, Runtime};
+pub use runtime::{in_runtime, spawn, Runtime};
 #[cfg(feature = "metrics")]
 mod runtime_stats;
 mod send_assertions;

@@ -1,6 +1,8 @@
 #![allow(unreachable_pub)]
 //! TCP related.
 
+#[cfg(feature = "bytes")]
+mod bytes_zc;
 mod cancel;
 mod deadline;
 mod eager;
@@ -22,6 +24,8 @@ pub use crate::driver::op::{
     send_recv::{PairResult, SendThenRecv, SendThenRecvFixed},
     send_zc::{SendZcFuture, ZcPending},
 };
+#[cfg(feature = "bytes")]
+pub use bytes_zc::WriteBytesZc;
 pub use listener::TcpListener;
 
 pub(crate) use listener::bind_std;

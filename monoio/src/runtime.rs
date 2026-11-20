@@ -581,6 +581,13 @@ fn main_output<T>(t: T) -> T {
     t
 }
 
+/// Whether this thread is inside a monoio runtime (in its `block_on`), so that [`spawn`] and
+/// ring ops can be used here. Cheap: two thread-local reads.
+#[inline]
+pub fn in_runtime() -> bool {
+    CURRENT.is_set() && crate::driver::CURRENT.is_set()
+}
+
 /// Spawns a new asynchronous task, returning a [`JoinHandle`] for it.
 ///
 /// Spawning a task enables the task to execute concurrently to other tasks.

@@ -253,7 +253,7 @@ pub struct DriverStats {
     /// cancelled their operation.
     pub link_timeouts: u64,
     /// Zero-copy sends submitted (`IORING_OP_SEND_ZC`, `IORING_OP_SENDMSG_ZC`) by the
-    /// `write_zc`/`send_zc*`/`send_vectored_zc` methods.
+    /// `write_zc`/`write_bytes_zc`/`send_zc*`/`send_vectored_zc` methods.
     pub zc_sends: u64,
     /// Zero-copy notification CQEs (`IORING_CQE_F_NOTIF`: the kernel released a buffer) of
     /// the driver's own ops.
