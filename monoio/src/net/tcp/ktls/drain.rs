@@ -172,9 +172,13 @@ impl DrainTarget {
     }
 }
 
-/// Whether this thread's runtime has a timer, so that [`DrainWait`] can wait.
+/// Whether this thread's runtime can keep a socket open in a task: it has a timer, so that
+/// [`DrainWait`] can wait, and it is not shutting its tasks down (a task spawned then would be
+/// cancelled at once, see [`crate::runtime::shutting_down`]; the socket is closed here instead).
 pub(super) fn can_wait() -> bool {
-    crate::runtime::in_runtime() && crate::time::driver::Handle::try_current().is_some()
+    crate::runtime::in_runtime()
+        && !crate::runtime::shutting_down()
+        && crate::time::driver::Handle::try_current().is_some()
 }
 
 /// Waits until a [`DrainTarget`] is reached (or a deadline passes), re-checking on a timer.
@@ -218,7 +222,7 @@ impl DrainWait {
 /// Dropping a stream: when the kernel still holds records of `io`, keep the socket open in a
 /// task until TCP has them (at most `SO_LINGER` seconds, else [`DROP_LINGER`]), then close it.
 /// Closes at once when nothing is held, with `SO_LINGER` set to 0 (an abortive close), outside a
-/// runtime or without a timer.
+/// runtime, without a timer, or while the runtime shuts its tasks down.
 pub(super) fn close_when_drained(io: TcpStream, ledger: Option<&TxLedger>) {
     use std::os::fd::AsRawFd;
     if let Some(target) = ledger.and_then(|l| l.target(io.as_raw_fd())) {
@@ -240,8 +244,18 @@ pub(super) fn linger_close(io: TcpStream, target: DrainTarget) -> bool {
         _ => DROP_LINGER,
     };
     let mut wait = DrainWait::new(target, Some(Instant::now() + linger));
-    // Detached, and owning nothing but the socket: a runtime that shuts down drops the task
-    // with its other tasks (`Context::shutdown_tasks`), and with it closes the socket.
+    // Detached, and owning nothing but the socket. Where it ends:
+    // - the target is reached or the deadline passes: the socket is closed here;
+    // - the runtime is dropped: `Context::shutdown_tasks` drops the task with the others, which
+    //   closes the socket. A stream dropped during that shutdown does not get here (`can_wait`).
+    //   A multi-thread worker (`multi_thread::compat`) aborts its tasks while its ring still
+    //   runs, so a stream dropped by that abort lingers in a local task until the worker's
+    //   runtime is dropped, right after every worker finished;
+    // - the stream was moved here from another thread's runtime (`TcpStream` is `Send`): the
+    //   task runs on this thread's runtime and uses only the fd number (`getsockopt`, `ioctl`;
+    //   `io` keeps the fd open) and this runtime's timer. Dropping `io` here is the same
+    //   cross-thread drop as without the linger (`SharedFd`: the readiness polls on the
+    //   socket's own ring are cancelled there, or are gone with that ring).
     drop(crate::spawn(async move {
         std::future::poll_fn(|cx| wait.poll(fd, cx)).await;
         drop(io);

@@ -602,6 +602,12 @@ pub fn in_runtime() -> bool {
     CURRENT.is_set() && crate::driver::CURRENT.is_set()
 }
 
+/// Whether this thread's runtime is shutting its tasks down (its drop, see
+/// [`Context::shutdown_tasks`]): a task [`spawn`]ed now is cancelled at once, never polled.
+pub(crate) fn shutting_down() -> bool {
+    CURRENT.is_set() && CURRENT.with(|ctx| ctx.owned.is_closed())
+}
+
 /// Spawns a new asynchronous task, returning a [`JoinHandle`] for it.
 ///
 /// Spawning a task enables the task to execute concurrently to other tasks.

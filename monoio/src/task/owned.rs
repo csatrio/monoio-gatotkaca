@@ -88,6 +88,11 @@ impl<S: 'static> OwnedTasks<S> {
         self.closed.set(true);
     }
 
+    /// Whether the list is closed (the runtime shuts its tasks down).
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.get()
+    }
+
     /// Take a task out of the list, with the list's reference.
     pub(crate) fn pop(&self) -> Option<Task<S>> {
         // SAFETY: as in `bind`; `pop` drops nothing.
