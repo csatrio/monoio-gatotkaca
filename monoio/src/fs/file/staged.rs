@@ -42,6 +42,7 @@ use std::{
     io::{self, IoSlice, SeekFrom},
     mem::{self, MaybeUninit},
     ops::{Deref, DerefMut},
+    panic::{self, AssertUnwindSafe},
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
     task::{Context, Poll, Waker},
 };
@@ -398,11 +399,36 @@ impl Drop for InnerGuard<'_> {
             .flatten();
         // The thread-local is not borrowed here: a waker may lock a file again.
         if let Some((wakers, unwanted)) = put_off {
-            for w in wakers {
-                w.wake();
-            }
+            wake_all(wakers);
             drop(unwanted);
         }
+    }
+}
+
+/// Wakes every one of `wakers` (the deferred wakes of the outermost [`InnerGuard`]); one waker
+/// panicking must not cost the others their wake.
+///
+/// - Each wake runs under `catch_unwind`; the wakes after a panicking one still run, and the
+///   first panic is resumed once all are done (the payloads of later panics are dropped).
+/// - If the thread is already panicking (the guard is dropped during unwind), a panic out of a
+///   waker would abort the process, so the wakers are **dropped, not woken**: their tasks get no
+///   wake from this flush. The unwind is already leaving the code that waited for them; a task
+///   that must still run has to be woken by whoever recovers from the panic. Dropping a task
+///   waker only releases its task reference (a waker whose drop panics still aborts).
+fn wake_all(wakers: Vec<Waker>) {
+    if std::thread::panicking() {
+        drop(wakers);
+        return;
+    }
+    let mut first_panic = None;
+    for w in wakers {
+        // `Waker::wake` consumes the waker; nothing borrowed is observed after a panic.
+        if let Err(p) = panic::catch_unwind(AssertUnwindSafe(move || w.wake())) {
+            first_panic.get_or_insert(p);
+        }
+    }
+    if let Some(p) = first_panic {
+        panic::resume_unwind(p);
     }
 }
 
@@ -1146,6 +1172,91 @@ mod tests {
         drop(outer);
         assert_eq!(count.0.load(Ordering::SeqCst), 2);
         assert!(c.poll_take(&mut cx).is_ready());
+    }
+
+    /// A waker that panics, or counts its wakes and drops.
+    struct Probe {
+        panics: bool,
+        woken: Arc<AtomicUsize>,
+    }
+
+    impl Wake for Probe {
+        fn wake(self: Arc<Self>) {
+            self.woken.fetch_add(1, Ordering::SeqCst);
+            if self.panics {
+                panic!("waker panicked");
+            }
+        }
+    }
+
+    fn probe(panics: bool, woken: &Arc<AtomicUsize>) -> (Arc<Probe>, Waker) {
+        let p = Arc::new(Probe {
+            panics,
+            woken: woken.clone(),
+        });
+        let w = Waker::from(p.clone());
+        (p, w)
+    }
+
+    /// #1319: a panicking waker in the outermost guard's flush does not cost the other deferred
+    /// wakers their wake (before and after it); the panic reaches the guard's dropper.
+    #[test]
+    fn panicking_deferred_waker_does_not_drop_the_other_wakes() {
+        let file = File::from_std(tempfile::tempfile().unwrap()).unwrap();
+        let woken = Arc::new(AtomicUsize::new(0));
+        let (a, wa) = probe(false, &woken);
+        let (p1, wp1) = probe(true, &woken);
+        let (b, wb) = probe(false, &woken);
+        let (p2, wp2) = probe(true, &woken);
+        let (c, wc) = probe(false, &woken);
+        let res = panic::catch_unwind(AssertUnwindSafe(|| {
+            let guard = file.lock_inner();
+            wake_or_defer(vec![wa, wp1, wb, wp2, wc], None);
+            drop(guard);
+        }));
+        let payload = res.expect_err("the waker's panic is resumed");
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"waker panicked"));
+        // Every waker ran once, including the second panicking one.
+        assert_eq!(woken.load(Ordering::SeqCst), 5);
+        for p in [&a, &p1, &b, &p2, &c] {
+            assert_eq!(Arc::strong_count(p), 1, "every waker was consumed");
+        }
+        assert_eq!(DEFERRED.with(|d| d.borrow().depth), 0);
+        assert!(DEFERRED.with(|d| d.borrow().wakers.is_empty()));
+        // The file lock is free and the deferral works again.
+        let (d, wd) = probe(false, &woken);
+        let guard = file.lock_inner();
+        wake_or_defer(vec![wd], None);
+        assert_eq!(woken.load(Ordering::SeqCst), 5);
+        drop(guard);
+        assert_eq!(woken.load(Ordering::SeqCst), 6);
+        assert_eq!(Arc::strong_count(&d), 1);
+    }
+
+    /// #1319: a guard dropped while the thread unwinds drops its deferred wakers instead of
+    /// waking them, since a panicking waker would abort the process.
+    #[test]
+    fn guard_dropped_during_unwind_drops_deferred_wakers() {
+        let file = File::from_std(tempfile::tempfile().unwrap()).unwrap();
+        let woken = Arc::new(AtomicUsize::new(0));
+        let (p, wp) = probe(true, &woken);
+        let (a, wa) = probe(false, &woken);
+        let res = panic::catch_unwind(AssertUnwindSafe(|| {
+            let _guard = file.lock_inner();
+            wake_or_defer(vec![wp, wa], None);
+            panic!("outer panic");
+        }));
+        let payload = res.expect_err("the outer panic");
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"outer panic"));
+        assert_eq!(
+            woken.load(Ordering::SeqCst),
+            0,
+            "no waker ran during the unwind"
+        );
+        assert_eq!(Arc::strong_count(&p), 1, "the wakers were dropped");
+        assert_eq!(Arc::strong_count(&a), 1, "the wakers were dropped");
+        assert_eq!(DEFERRED.with(|d| d.borrow().depth), 0);
+        assert!(DEFERRED.with(|d| d.borrow().wakers.is_empty()));
     }
 
     /// #66: an orphan's result is dropped when it completes, or at once if it already had.
