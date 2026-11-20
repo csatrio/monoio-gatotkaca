@@ -27,6 +27,14 @@
 //!   direction; [`clear`](ScheduledIo::clear) drops bits after the caller saw `WouldBlock`.
 //!   A CQE that arrives between the fold and the clear stays queued and is folded on the next
 //!   poll, so no event is lost (at worst one spurious wakeup, as in tokio).
+//! - Bits already cached are not handed out blind: the events this ring's poll queued since are
+//!   folded first, so a caller that never sees `WouldBlock` (a loop on `ready()` waiting for
+//!   `is_read_closed()`) sees the peer's close as tokio's reactor would. If this ring has no
+//!   poll of the direction armed (it ended, or the bits came from another ring's poll), a
+//!   cached hit arms one, except for the optimistic initial bits.
+//! - Every wait runs one skeleton, `ScheduledIo::poll_dir_with`: check and fold, register,
+//!   op lock, fold or arm, check again. Its ring side is a `PollOps`; the loom models
+//!   (`readiness::loom_tests`) run the same skeleton with one that has no ring.
 //! - The kernel may end a multishot poll (final CQE without `F_MORE`, e.g. on CQ overflow or
 //!   a cancel); the next poll of that direction with clear bits arms a new one. On a kernel
 //!   without multishot poll (< 5.13) every poll is single-shot and is re-armed this way.
@@ -65,14 +73,22 @@
 //! # Threads
 //!
 //! The state is `Send + Sync` (a socket may move to another runtime thread, and its halves may
-//! be polled from two). The cached set is an atomic; each direction's poll is a
-//! [`DetachedMulti`] (ring id, slot index, data: no driver `Rc`) behind a small lock, so two
+//! be polled from two). The cached set is an atomic; each direction's polls are
+//! [`DetachedMulti`]s (ring id, slot index, data: no driver `Rc`) behind a small lock, so two
 //! threads polling the same direction take turns. A poll is only ever driven on the ring it
-//! was armed on. When a direction is polled on another ring, the old poll is released on its
-//! own ring (posted there if it is another thread's, see `driver::ring`) and a new one is
-//! armed on the polling ring: the kernel reports the current state at once on arming, so no
-//! event is lost. Shutdown releases the polls the same way, from whichever thread drops the
-//! file.
+//! was armed on, and a direction has at most one poll per ring. A task waiting on a direction
+//! waits on a poll of its own ring (armed then if there is none): it never depends on another
+//! runtime being driven. The kernel reports the current state at once on arming, so no event
+//! is lost.
+//!
+//! When a ring arms its poll, the polls of other rings on which no task waits for the
+//! direction any more are released on their own ring (posted there if it is another thread's,
+//! see `driver::ring`): the file moved to this ring. A poll of a ring whose task waits too is
+//! kept, so two runtimes waiting on one socket (an `Arc<UdpSocket>` shared by two cores) cost
+//! one `POLL_ADD` each for the life of the socket, not one `POLL_ADD` and one cancel per wake
+//! (#54). Every poll's CQE wakes all waiters of the direction; a waiter woken by another ring's
+//! CQE folds its own ring's (the kernel posts the event to every poll). Shutdown releases all
+//! polls the same way, from whichever thread drops the file.
 
 use std::{
     future::Future,
@@ -93,7 +109,11 @@ use loom::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU32;
 
 use super::{
-    op::{multishot::DetachedMulti, poll::PollMulti},
+    op::{
+        multishot::DetachedMulti,
+        poll::{multishot_poll_supported, PollMulti},
+    },
+    ring::{self, RingId},
     shared_fd::FdRef,
 };
 use crate::{
@@ -190,8 +210,10 @@ static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Default)]
 struct WaiterList {
-    dedicated: Option<Waker>,
-    list: Vec<(u64, Waker)>,
+    /// The dedicated slot's waker, with the ring of the task that polled.
+    dedicated: Option<(RingId, Waker)>,
+    /// `(token, ring, waker)` of each waiting `Readiness`.
+    list: Vec<(u64, RingId, Waker)>,
 }
 
 /// The wakers of one direction. As a [`Waker`] (it is the op slot's), it wakes them all.
@@ -206,17 +228,19 @@ impl Waiters {
         }
     }
 
-    fn register(&self, waiter: &mut Waiter<'_>, waker: &Waker) {
+    /// Register `waker` for `waiter`, polled on `ring`.
+    fn register(&self, waiter: &mut Waiter<'_>, waker: &Waker, ring: RingId) {
         let mut w = self.inner.lock();
         match waiter {
             Waiter::Nobody => {}
             Waiter::Dedicated => match &mut w.dedicated {
-                Some(old) if old.will_wake(waker) => {}
-                slot => *slot = Some(waker.clone()),
+                Some((r, old)) if *r == ring && old.will_wake(waker) => {}
+                slot => *slot = Some((ring, waker.clone())),
             },
             Waiter::List(token) => {
                 if **token != 0 {
-                    if let Some((_, old)) = w.list.iter_mut().find(|(t, _)| *t == **token) {
+                    if let Some((_, r, old)) = w.list.iter_mut().find(|(t, ..)| *t == **token) {
+                        *r = ring;
                         if !old.will_wake(waker) {
                             *old = waker.clone();
                         }
@@ -225,21 +249,31 @@ impl Waiters {
                 } else {
                     **token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
                 }
-                w.list.push((**token, waker.clone()));
+                w.list.push((**token, ring, waker.clone()));
             }
         }
     }
 
     fn remove(&self, token: u64) {
         let mut w = self.inner.lock();
-        if let Some(i) = w.list.iter().position(|(t, _)| *t == token) {
+        if let Some(i) = w.list.iter().position(|(t, ..)| *t == token) {
             w.list.swap_remove(i);
         }
     }
 
-    fn take_all(&self) -> (Option<Waker>, Vec<(u64, Waker)>) {
+    /// Whether a task polled on `ring` waits on this direction.
+    fn waits_on(&self, ring: RingId) -> bool {
+        let w = self.inner.lock();
+        matches!(w.dedicated, Some((r, _)) if r == ring)
+            || w.list.iter().any(|(_, r, _)| *r == ring)
+    }
+
+    fn take_all(&self) -> (Option<Waker>, Vec<(u64, RingId, Waker)>) {
         let mut w = self.inner.lock();
-        (w.dedicated.take(), std::mem::take(&mut w.list))
+        (
+            w.dedicated.take().map(|(_, w)| w),
+            std::mem::take(&mut w.list),
+        )
     }
 }
 
@@ -255,7 +289,7 @@ impl Wake for Waiters {
         if let Some(w) = dedicated {
             w.wake();
         }
-        for (_, w) in list.drain(..) {
+        for (_, _, w) in list.drain(..) {
             w.wake();
         }
         // Give the (now empty) allocation back, so the next wait does not allocate again.
@@ -268,17 +302,87 @@ impl Wake for Waiters {
     }
 }
 
-/// One direction: its poll (armed lazily) and its waiters (allocated on the first wait).
+/// The polls of one direction: at most one per ring (see the module docs, "Threads"). The first
+/// is inline: one ring is the common case.
+#[derive(Default)]
+struct Polls {
+    first: Option<DetachedMulti<PollMulti>>,
+    more: Vec<DetachedMulti<PollMulti>>,
+}
+
+impl Polls {
+    fn iter(&self) -> impl Iterator<Item = &DetachedMulti<PollMulti>> {
+        self.first.iter().chain(self.more.iter())
+    }
+
+    /// The poll armed on `ring`.
+    fn get_mut(&mut self, ring: RingId) -> Option<&mut DetachedMulti<PollMulti>> {
+        self.first
+            .iter_mut()
+            .chain(self.more.iter_mut())
+            .find(|op| op.ring() == ring)
+    }
+
+    /// Take the poll armed on `ring` out.
+    fn remove(&mut self, ring: RingId) -> Option<DetachedMulti<PollMulti>> {
+        if self.first.as_ref().is_some_and(|op| op.ring() == ring) {
+            let op = self.first.take();
+            self.first = self.more.pop();
+            return op;
+        }
+        let i = self.more.iter().position(|op| op.ring() == ring)?;
+        Some(self.more.swap_remove(i))
+    }
+
+    fn push(&mut self, op: DetachedMulti<PollMulti>) {
+        debug_assert!(self.iter().all(|o| o.ring() != op.ring()));
+        if self.first.is_none() {
+            self.first = Some(op);
+        } else {
+            self.more.push(op);
+        }
+    }
+
+    /// Move the polls `drop_it` picks to `out`.
+    fn take_if(
+        &mut self,
+        mut drop_it: impl FnMut(&DetachedMulti<PollMulti>) -> bool,
+        out: &mut Vec<DetachedMulti<PollMulti>>,
+    ) {
+        let mut i = 0;
+        while i < self.more.len() {
+            if drop_it(&self.more[i]) {
+                out.push(self.more.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        if self.first.as_ref().is_some_and(&mut drop_it) {
+            out.extend(self.first.take());
+            self.first = self.more.pop();
+        }
+    }
+
+    fn take_all(&mut self) -> impl Iterator<Item = DetachedMulti<PollMulti>> {
+        self.first
+            .take()
+            .into_iter()
+            .chain(std::mem::take(&mut self.more))
+    }
+}
+
+/// One direction: its polls (armed lazily, one per ring that waits) and its waiters (allocated
+/// on the first wait).
 struct Dir {
-    op: SpinLock<Option<DetachedMulti<PollMulti>>>,
-    /// The waiters and the waker made of them, handed to the op slot.
+    op: SpinLock<Polls>,
+    /// The waiters and the waker made of them, handed to the op slots.
     waiters: OnceLock<(Arc<Waiters>, Waker)>,
 }
 
 impl Dir {
     fn new() -> Self {
         Self {
-            op: SpinLock::new(None),
+            op: SpinLock::new(Polls::default()),
             waiters: OnceLock::new(),
         }
     }
@@ -290,6 +394,136 @@ impl Dir {
             let waker = Waker::from(w.clone());
             (w, waker)
         })
+    }
+}
+
+/// The ring side of [`ScheduledIo::poll_dir_with`]: what its skeleton does with a direction's
+/// polls, always under the direction's op lock. The real one ([`RingOps`]) drives the polls of
+/// the current ring; the loom model has one without a ring, so both run the same skeleton.
+trait PollOps {
+    /// The ring the caller runs on (its waiters are registered with it).
+    fn ring(&self) -> RingId;
+
+    /// Fold what this ring's poll of `dir` queued, leaving `fan` registered for its next CQE.
+    /// Returns whether this ring has a poll of `dir` armed afterwards. The error the kernel
+    /// ended it with (other than `ECANCELED`) goes to `error`.
+    fn drain(
+        &mut self,
+        io: &ScheduledIo,
+        dir: Direction,
+        polls: &mut Polls,
+        fan: &mut Context<'_>,
+        error: &mut Option<io::Error>,
+    ) -> bool;
+
+    /// Arm a poll of `dir` on this ring (it has none). With `prune`, the polls of other rings
+    /// on which no task waits for `dir` any more (per `waiters`) are let go: the file moved
+    /// here.
+    fn arm(
+        &mut self,
+        dir: Direction,
+        polls: &mut Polls,
+        waiters: &Waiters,
+        prune: bool,
+    ) -> io::Result<()>;
+
+    /// Whether bits handed out from the cache (no wait) should come with a poll armed on this
+    /// ring, so that the events after them are folded too.
+    fn arm_for_cached(&self) -> bool;
+}
+
+/// [`PollOps`] on the current ring. Polls let go of are released when it is dropped, after the
+/// op lock (a release may post to another thread, which is no work for a spin lock).
+struct RingOps {
+    fd: FdRef,
+    ring: RingId,
+    stale: Vec<DetachedMulti<PollMulti>>,
+}
+
+impl RingOps {
+    fn new(fd: FdRef) -> Self {
+        Self {
+            fd,
+            ring: ring::current_ring(),
+            stale: Vec::new(),
+        }
+    }
+}
+
+impl PollOps for RingOps {
+    #[inline]
+    fn ring(&self) -> RingId {
+        self.ring
+    }
+
+    fn drain(
+        &mut self,
+        io: &ScheduledIo,
+        dir: Direction,
+        polls: &mut Polls,
+        fan: &mut Context<'_>,
+        error: &mut Option<io::Error>,
+    ) -> bool {
+        let Some(op) = polls.get_mut(self.ring) else {
+            return false;
+        };
+        // Fold every queued event; ends with `Pending` (the fan-out waker registered) or with
+        // the op finished.
+        let finished = op.with_current(|op| loop {
+            match op.poll_next(fan) {
+                Poll::Ready(Some(cqe)) => {
+                    let res = cqe.res();
+                    if res >= 0 {
+                        io.fold(dir, Ready::from_poll_mask(res as u32));
+                    } else if res != -libc::ECANCELED {
+                        *error = Some(io::Error::from_raw_os_error(-res));
+                    }
+                }
+                Poll::Ready(None) => break true,
+                Poll::Pending => break false,
+            }
+        });
+        match finished {
+            Some(false) => true,
+            // Finished: its slot is free (dropping it does nothing).
+            Some(true) => {
+                polls.remove(self.ring);
+                false
+            }
+            // Its data was lost to a panic in an earlier drain (the slot was released then).
+            None => {
+                self.stale.extend(polls.remove(self.ring));
+                false
+            }
+        }
+    }
+
+    fn arm(
+        &mut self,
+        dir: Direction,
+        polls: &mut Polls,
+        waiters: &Waiters,
+        prune: bool,
+    ) -> io::Result<()> {
+        if prune {
+            let ring = self.ring;
+            polls.take_if(
+                |op| op.ring() != ring && !waiters.waits_on(op.ring()),
+                &mut self.stale,
+            );
+        }
+        let mut op = DetachedMulti::submit(PollMulti::new(self.fd, dir.poll_events()))
+            .map_err(|(e, _)| e)?;
+        op.with_current(|op| op.set_coalesce());
+        polls.push(op);
+        Ok(())
+    }
+
+    #[inline]
+    fn arm_for_cached(&self) -> bool {
+        // A single-shot poll ends at its first event: arming one per cached hit would cost a
+        // POLL_ADD per call. Those kernels re-arm on `WouldBlock` only, as before.
+        multishot_poll_supported()
     }
 }
 
@@ -426,77 +660,118 @@ impl ScheduledIo {
         Poll::Ready(res)
     }
 
-    /// Wait on one direction for any bit of `mask` (a subset of `dir.mask()`).
+    /// Wait on one direction for any bit of `mask` (a subset of `dir.mask()`), on the current
+    /// ring.
     fn poll_dir(
         &self,
         fd: FdRef,
         dir: Direction,
         mask: Ready,
-        mut waiter: Waiter<'_>,
+        waiter: Waiter<'_>,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<Ready>> {
-        // Bits already set: nothing to wait for (the queued events are folded by a later poll).
-        let ready = Self::observed(self.cached(), dir, mask, &waiter);
+        // Declared before the call: what it lets go of is released after the op lock.
+        let mut ops = RingOps::new(fd);
+        self.poll_dir_with(&mut ops, dir, mask, waiter, cx.waker())
+    }
+
+    /// The skeleton of every wait on a direction, shared with the loom model (`ops` is the
+    /// ring side): [`refresh`](Self::refresh), then [`wait_dir`](Self::wait_dir).
+    fn poll_dir_with<O: PollOps>(
+        &self,
+        ops: &mut O,
+        dir: Direction,
+        mask: Ready,
+        waiter: Waiter<'_>,
+        waker: &Waker,
+    ) -> Poll<io::Result<Ready>> {
+        let ready = self.refresh(ops, dir, mask, &waiter);
         if !ready.is_empty() {
             return Poll::Ready(Ok(ready));
         }
+        self.wait_dir(ops, dir, mask, waiter, waker)
+    }
 
+    /// The bits of `mask` set now, without registering anything. When some are set and this
+    /// direction has polls, the events this ring's poll queued since the last fold are folded
+    /// first, so a caller that never sees `WouldBlock` (a loop on `ready()` waiting for
+    /// `is_read_closed`) still sees what came after, such as the peer's `HUP` (tokio's reactor
+    /// folds every event as it comes). If this ring has no poll armed, one is armed for that
+    /// (`PollOps::arm_for_cached`), unless the bits are the optimistic initial ones (the first
+    /// syscall is tried before anything is armed).
+    fn refresh<O: PollOps>(
+        &self,
+        ops: &mut O,
+        dir: Direction,
+        mask: Ready,
+        waiter: &Waiter<'_>,
+    ) -> Ready {
+        let cur = self.cached();
+        let ready = Self::observed(cur, dir, mask, waiter);
+        if ready.is_empty() {
+            return ready;
+        }
+        // No waiters: no poll was ever armed for this direction, so nothing is queued.
+        let Some((waiters, fan_out)) = self.dir(dir).waiters.get() else {
+            return ready;
+        };
+        let mut fan_cx = Context::from_waker(fan_out);
+        let mut polls = self.dir(dir).op.lock();
+        // An error ends the poll; the bits that are set are still handed out (as in
+        // `wait_dir`), and the next wait arms a new one.
+        let mut error = None;
+        if !ops.drain(self, dir, &mut polls, &mut fan_cx, &mut error)
+            && error.is_none()
+            && cur.flags() & dir.assumed_flag() == 0
+            && ops.arm_for_cached()
+            // No pruning: a task of another ring may be in this same path, with no waiter
+            // registered either; letting each other's polls go would ping-pong.
+            && ops.arm(dir, &mut polls, waiters, false).is_ok()
+        {
+            // Registers the fan-out waker for its first CQE (which cannot be there yet).
+            ops.drain(self, dir, &mut polls, &mut fan_cx, &mut error);
+        }
+        drop(polls);
+        // Still set unless a `WouldBlock` on another thread cleared it meanwhile: then wait.
+        Self::observed(self.cached(), dir, mask, waiter)
+    }
+
+    /// Nothing was set: register `waiter`, then under the direction's op lock fold what this
+    /// ring's poll queued (or arm one) and check again. Any event after the registration
+    /// either shows in that check or wakes `waker`.
+    fn wait_dir<O: PollOps>(
+        &self,
+        ops: &mut O,
+        dir: Direction,
+        mask: Ready,
+        mut waiter: Waiter<'_>,
+        waker: &Waker,
+    ) -> Poll<io::Result<Ready>> {
         let d = self.dir(dir);
         let (waiters, fan_out) = d.waiters();
         // Register first: from here on, any event (folded by us below, or by another poller)
         // either shows in the check below or wakes this waker.
-        waiters.register(&mut waiter, cx.waker());
+        waiters.register(&mut waiter, waker, ops.ring());
         let mut fan_cx = Context::from_waker(fan_out);
-
-        // A poll armed on another ring is released after the lock (declared first, dropped
-        // last): its release may post to that ring's thread, which is no work for a spin lock.
-        let mut _stale = None;
-        let mut slot = d.op.lock();
+        let mut polls = d.op.lock();
         let mut error = None;
         loop {
-            if let Some(op) = slot.as_mut() {
-                // Fold every queued event; ends with `Pending` (the fan-out waker registered)
-                // or with the op finished. `None`: the poll is armed on another ring.
-                let finished = op.with_current(|op| loop {
-                    match op.poll_next(&mut fan_cx) {
-                        Poll::Ready(Some(cqe)) => {
-                            let res = cqe.res();
-                            if res >= 0 {
-                                self.fold(dir, Ready::from_poll_mask(res as u32));
-                            } else if res != -libc::ECANCELED {
-                                error = Some(io::Error::from_raw_os_error(-res));
-                            }
-                        }
-                        Poll::Ready(None) => break true,
-                        Poll::Pending => break false,
-                    }
-                });
-                match finished {
-                    Some(false) => {}
-                    // Finished: the slot is free.
-                    Some(true) => *slot = None,
-                    // Armed on another ring: released there once this lock is dropped (never
-                    // re-entering it), and a new one is armed below.
-                    None => _stale = slot.take(),
-                }
-            }
-
+            let armed = ops.drain(self, dir, &mut polls, &mut fan_cx, &mut error);
             let ready = Self::observed(self.cached(), dir, mask, &waiter);
             if !ready.is_empty() {
                 return Poll::Ready(Ok(ready));
             }
-            if let Some(e) = error {
+            if let Some(e) = error.take() {
                 return Poll::Ready(Err(e));
             }
-            if slot.is_some() {
-                // Armed, fan-out waker registered by the `Pending` above.
+            if armed {
+                // Armed on this ring, fan-out waker registered by its drain.
                 return Poll::Pending;
             }
-            // Arm, then poll it once to register the waker (its CQE cannot be there yet).
-            let mut op =
-                DetachedMulti::submit(PollMulti::new(fd, dir.poll_events())).map_err(|(e, _)| e)?;
-            op.with_current(|op| op.set_coalesce());
-            *slot = Some(op);
+            // Arm on this ring, then drain it once to register the fan-out waker (its CQE
+            // cannot be there yet). A poll of another ring is kept while a task of that ring
+            // waits too: each ring that waits keeps its own (no back and forth per wake).
+            ops.arm(dir, &mut polls, waiters, true)?;
         }
     }
 
@@ -616,8 +891,8 @@ impl ScheduledIo {
         });
     }
 
-    /// Drop both polls (each is released on its ring, which pushes an `AsyncCancel` if it is
-    /// still armed) and the wakers. Call before the file is closed or its fd handed out. The
+    /// Drop the polls of both directions (each is released on its ring, which pushes an
+    /// `AsyncCancel` if it is still armed) and the wakers. Call before the file is closed or its fd handed out. The
     /// cached readiness is kept; a later poll re-arms.
     ///
     /// Returns whether a poll was still armed (its final CQE not seen): its SQE may still be
@@ -625,7 +900,7 @@ impl ScheduledIo {
     pub(crate) fn shutdown(&mut self) -> bool {
         let mut armed = false;
         for d in [&mut self.read, &mut self.write] {
-            if let Some(op) = d.op.get_mut().take() {
+            for op in d.op.get_mut().take_all() {
                 armed |= !op.is_finished();
             }
             if let Some((w, _)) = d.waiters.get() {
@@ -676,12 +951,14 @@ impl<S: FdSource + ?Sized> Future for Readiness<'_, S> {
             (Direction::Read, this.interest.read_mask()),
             (Direction::Write, this.interest.write_mask()),
         ];
-        // Already set in any direction: done, without registering or arming anything.
-        let cur = this.io.cached();
+        // Declared before the polls below: what they let go of is released after the op locks.
+        let mut ops = RingOps::new(this.fd.fd_ref());
+        // Already set in any direction (with what this ring's polls queued folded in): done,
+        // without registering anything.
         let mut out = Ready::EMPTY;
         for (dir, mask) in dirs {
             if !mask.is_empty() {
-                let r = ScheduledIo::observed(cur, dir, mask, &Waiter::List(&mut 0));
+                let r = this.io.refresh(&mut ops, dir, mask, &Waiter::List(&mut 0));
                 out = if out.is_empty() { r } else { out | r };
             }
         }
@@ -689,18 +966,17 @@ impl<S: FdSource + ?Sized> Future for Readiness<'_, S> {
             this.unregister();
             return Poll::Ready(Ok(out));
         }
-        let fd = this.fd.fd_ref();
-        for (dir, mask) in [
-            (Direction::Read, this.interest.read_mask()),
-            (Direction::Write, this.interest.write_mask()),
-        ] {
+        for (dir, mask) in dirs {
             if mask.is_empty() {
                 continue;
             }
-            match this
-                .io
-                .poll_dir(fd, dir, mask, Waiter::List(&mut this.token), cx)
-            {
+            match this.io.wait_dir(
+                &mut ops,
+                dir,
+                mask,
+                Waiter::List(&mut this.token),
+                cx.waker(),
+            ) {
                 // The first result's tick: the older one, so a clear may be skipped (a
                 // spurious wakeup) but never erases a newer event.
                 Poll::Ready(Ok(r)) => out = if out.is_empty() { r } else { out | r },

@@ -90,7 +90,7 @@ impl OpAble for PollMulti {
 /// `IORING_POLL_ADD_MULTI` exists (Linux 5.13+). Without it the poll is single-shot and the
 /// readiness state re-arms it after each event.
 #[inline]
-fn multishot_poll_supported() -> bool {
+pub(crate) fn multishot_poll_supported() -> bool {
     #[cfg(feature = "min-kernel-6-1")]
     {
         true
