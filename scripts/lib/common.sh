@@ -102,6 +102,14 @@ gk_lock_release() {
   fi
 }
 
+_gk_pid_ok() { case "$1" in ''|*[!0-9]*) return 1;; *) return 0;; esac; }
+
+# true when the lock file is older than GK_LOCK_GRACE seconds (default 5)
+_gk_lock_old() {
+  local m; m="$(stat -c %Y "$GK_LOCK_FILE" 2>/dev/null)" || return 1
+  [ $(( $(date +%s) - m )) -gt "${GK_LOCK_GRACE:-5}" ]
+}
+
 # Remove a lock whose owner (pid $1, same host) is dead, without a check-then-rm race: the file is
 # first renamed (atomic) to a private name, and only deleted if it still names the dead pid we saw.
 # If we grabbed a fresh lock instead (someone replaced the stale one meanwhile), it is put back with
@@ -111,6 +119,8 @@ _gk_remove_stale() {
   (
     command -v flock >/dev/null 2>&1 && flock 9
     [ "$(_gk_lock_field pid)" = "$seen" ] || exit 0   # already replaced: not stale any more
+    # a pid-less lock (empty or unparsable, e.g. left by a full disk) is only stale once it is a few seconds old
+    if ! _gk_pid_ok "$seen" && ! _gk_lock_old; then exit 0; fi
     mv "$GK_LOCK_FILE" "$tmp" 2>/dev/null || exit 0
     if [ "$(sed -n 's/^pid=//p' "$tmp" | head -n1)" != "$seen" ]; then ln "$tmp" "$GK_LOCK_FILE" 2>/dev/null; fi
     rm -f "$tmp"
@@ -127,21 +137,36 @@ gk_lock_acquire() {
       if [ -n "$pid" ] && [ "$(_gk_lock_field host)" = "$host" ] && _gk_is_ancestor "$pid"; then
         gk_info "test lock already held by our caller (pid $pid)"; return 0
       fi
-      if [ -n "$pid" ] && [ "$(_gk_lock_field host)" = "$host" ] && ! kill -0 "$pid" 2>/dev/null; then
+      if _gk_pid_ok "$pid" && [ "$(_gk_lock_field host)" = "$host" ] && ! kill -0 "$pid" 2>/dev/null; then
         gk_warn "removing stale test lock (pid $pid gone)"; _gk_remove_stale "$pid"
+      elif ! _gk_pid_ok "$pid" && _gk_lock_old; then
+        gk_warn "removing stale test lock (no valid pid in it)"; _gk_remove_stale "$pid"
       else
         gk_info "[test-lock] held by $(_gk_lock_field owner) (pid $pid, since $(_gk_lock_field started)); waiting..."
         sleep 5; continue
       fi
     fi
-    # created under the same flock as the stale removal, so a removal never meets a fresh lock
-    if ( if command -v flock >/dev/null 2>&1; then flock 9; fi
-         set -o noclobber
-         printf 'owner=%s\nhost=%s\npid=%s\nstarted=%s\ncommand=%s\n' \
-           "$owner" "$host" "$$" "$(date -Is)" "$cmd" > "$GK_LOCK_FILE" ) 9>>"$GK_LOCK_FILE.guard" 2>/dev/null; then
-      GK_LOCK_TAKEN=1; trap gk_lock_release EXIT; trap 'gk_lock_release; exit 130' INT TERM
-      return 0
+    # Created under the same flock as the stale removal, so a removal never meets a fresh lock.
+    # Written to a temp file and linked into place (ln fails if the lock exists), so a full disk can
+    # never leave a partial lock. rc 1 = somebody else holds it (retry); rc 2 = cannot write: fail loudly.
+    local rc=0
+    if ! : >> "$GK_LOCK_FILE.guard" 2>/dev/null; then
+      printf "ERROR: cannot write the test lock %s (disk full or not writable?)\n" "$GK_LOCK_FILE" >&2; return 1
     fi
+    ( if command -v flock >/dev/null 2>&1; then flock 9 || exit 2; fi
+      t="$GK_LOCK_FILE.new.$$"
+      if ! { printf 'owner=%s\nhost=%s\npid=%s\nstarted=%s\ncommand=%s\n' \
+               "$owner" "$host" "$$" "$(date -Is)" "$cmd" > "$t" && [ -s "$t" ]; } 2>/dev/null; then
+        rm -f "$t"; exit 2
+      fi
+      if ln "$t" "$GK_LOCK_FILE" 2>/dev/null; then rm -f "$t"; exit 0; fi
+      rm -f "$t"; [ -e "$GK_LOCK_FILE" ] && exit 1; exit 2 ) 9>>"$GK_LOCK_FILE.guard" 2>/dev/null || rc=$?
+    case $rc in
+      0) GK_LOCK_TAKEN=1; trap gk_lock_release EXIT; trap 'gk_lock_release; exit 130' INT TERM; return 0;;
+      1) ;;
+      *) printf "ERROR: cannot write the test lock %s (disk full or not writable?)\n" "$GK_LOCK_FILE" >&2
+         return 1;;
+    esac
   done
 }
 

@@ -77,6 +77,31 @@ printf 'owner=x\nhost=%s\npid=%s\nstarted=0\ncommand=live\n' "$(hostname)" "$$" 
 ( GK_LOCK_FILE="$lk"; _gk_remove_stale "$stale_pid" )
 if [ "$(sed -n 's/^pid=//p' "$lk" 2>/dev/null)" = "$$" ]; then gk_ok "stale lock: a live lock replacing the stale one is kept"
 else gk_fail "stale lock: a live lock was removed"; fails=$((fails + 1)); fi
+# a pid-less lock (empty / unparsable) is stale once older than the grace period; a fresh one is waited on
+for kind in empty garbage; do
+  case $kind in empty) : > "$lk";; garbage) printf 'not a lock\n' > "$lk";; esac
+  touch -d '1 minute ago' "$lk"
+  if GK_LOCK_FILE="$lk" timeout 20 bash -c '. "$1/lib/common.sh"; GK_LOCK_FILE="$2"; gk_lock_acquire selftest "$3" >/dev/null 2>&1 && grep -q "^pid=$$" "$GK_LOCK_FILE" && gk_lock_release' _ "$GK_SCRIPTS_DIR" "$lk" "$kind lock" && [ ! -e "$lk" ]; then
+    gk_ok "$kind lock (no pid, old): removed and taken, no hang"
+  else gk_fail "$kind lock (no pid, old): not recovered"; fails=$((fails + 1)); fi
+done
+: > "$lk"   # fresh pid-less lock: kept (acquire would wait)
+( GK_LOCK_FILE="$lk"; _gk_remove_stale "" )
+if [ -e "$lk" ]; then gk_ok "fresh pid-less lock is not removed within the grace period"
+else gk_fail "fresh pid-less lock was removed"; fails=$((fails + 1)); fi
+rm -f "$lk"
+# live holder: acquire must wait (not steal) while the holder lives
+sleep 30 & hp=$!
+printf 'owner=x\nhost=%s\npid=%s\nstarted=0\ncommand=live\n' "$(hostname)" "$hp" > "$lk"
+rc=0; GK_LOCK_FILE="$lk" timeout 8 bash -c '. "$1/lib/common.sh"; GK_LOCK_FILE="$2"; gk_lock_acquire selftest x >/dev/null 2>&1' _ "$GK_SCRIPTS_DIR" "$lk" || rc=$?
+kill "$hp" 2>/dev/null; wait "$hp" 2>/dev/null
+if [ $rc = 124 ] && [ "$(sed -n 's/^pid=//p' "$lk")" = "$hp" ]; then gk_ok "live holder: acquire waits and the lock is kept"
+else gk_fail "live holder: rc=$rc (want 124, timeout)"; fails=$((fails + 1)); fi
+rm -f "$lk"
+# unwritable lock location: fails loudly instead of waiting (/dev/full as the lock dir stand-in)
+rc=0; out="$(GK_LOCK_FILE="/proc/nonexistent/test.lock" timeout 20 bash -c '. "$1/lib/common.sh"; GK_LOCK_FILE="$2"; gk_lock_acquire selftest x' _ "$GK_SCRIPTS_DIR" "/proc/nonexistent/test.lock" 2>&1)" || rc=$?
+if [ $rc = 1 ] && printf '%s' "$out" | grep -q 'cannot write the test lock'; then gk_ok "unwritable lock: fails loudly (rc=1)"
+else gk_fail "unwritable lock: rc=$rc out=$out"; fails=$((fails + 1)); fi
 rm -f "$lk" "$lk.guard"
 
 # --- zc_serve_and_fetch leaves no process behind even if the server forks a child that ignores the timeout
