@@ -5,6 +5,9 @@
 #   workdir  directory of the cargo workspace inside the clone ("." for the root).
 #   args     everything after `cargo test` (packages, features, ...), whitespace separated, no quoting.
 #            The runner adds --no-fail-fast; cargo's --config tokio patch is added by the runner.
+# min|<name>|<passed>
+#   recorded pass count: the run fails if the suite passes fewer tests (a lost target or feature must
+#   not pass quietly). Raise it when a skip is dropped or the pin moves; never lower it to make a run pass.
 # skip|<name>|<libtest test name (substring)>|<reason>
 #   Passed as `-- --exact --skip <test name>` (`doc:<substring>` for doctests, see below). Every skip needs a reason. Allowed reasons without a decision:
 #   paused clock (time::pause/advance/start_paused, panics in the shim until engine E5), network access
@@ -32,6 +35,17 @@ suite|tokio-tungstenite|git@github.com:csatrio/tokio-tungstenite-zc.git|fef31d91
 suite|quinn|git@github.com:csatrio/quinn-zc.git|93349bc4d2120e5385249b628dad1a36194f7528|.|-p quinn --no-default-features --features runtime-tokio,rustls-ring,log
 # csatrio/h3-zc origin/main; h3's own tests run on h3-quinn + quinn (crates.io 0.11, h3-zc has no [patch] to quinn-zc) + tokio
 suite|h3|git@github.com:csatrio/h3-zc.git|6f8f5dd03c4020f9f862b8fba5fb000738333bf7|.|-p h3 -p h3-quinn
+
+# ---- recorded pass counts (check.sh --deps, SH-VALIDATE-DEPS, 2026-11-20, main 6919093 + this branch) ----
+min|hyper|325
+min|hyper-util|153
+min|h2|706
+min|tokio-util|371
+min|tokio-stream|165
+min|tokio-rustls|22
+min|tokio-tungstenite|8
+min|quinn|29
+min|h3|252
 
 # ---- skips (one per line; the reason is mandatory) ----
 # hyper-util 0.1.21: unit tests with #[tokio::test(start_paused = true)]; the shim panics with "`start_paused(true)` needs the engine's virtual clock (E5 ...)".

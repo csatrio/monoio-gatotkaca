@@ -43,7 +43,7 @@ while [ $# -gt 0 ]; do
 done
 
 declare -a names=()
-declare -A url=() rev=() wdir=() targs=() skips=()
+declare -A url=() rev=() wdir=() targs=() skips=() minpass=()
 while IFS='|' read -r kind a b c d e; do
   case "$kind" in
     ''|'#'*) ;;
@@ -51,6 +51,9 @@ while IFS='|' read -r kind a b c d e; do
     skip)
       if [ -z "$c" ]; then gk_fail "$LIST: skip '$b' of '$a' has no reason"; exit 2; fi
       skips[$a]+="$b"$'\n' ;;
+    min)
+      case "$b" in ''|*[!0-9]*) gk_fail "$LIST: min of '$a' is not a number: '$b'"; exit 2 ;; esac
+      minpass[$a]="$b" ;;
     *) gk_fail "$LIST: unknown line kind '$kind'"; exit 2 ;;
   esac
 done < <(grep -v '^[[:space:]]*#' "$LIST" | grep -v '^[[:space:]]*$')
@@ -212,6 +215,9 @@ run_suite() { # name
     res[$n]="FAIL tests"; gk_fail "$n: ${counts[$n]} (log $tlog)"; return 1
   fi
   if [ "$p" = 0 ]; then res[$n]="FAIL no tests ran"; gk_fail "$n: no tests ran"; return 1; fi
+  if [ "$p" -lt "${minpass[$n]:-0}" ]; then
+    res[$n]="FAIL too few"; gk_fail "$n: $p passed, fewer than the recorded minimum ${minpass[$n]} (min| line in $LIST)"; return 1
+  fi
   res[$n]="pass"; gk_ok "$n: ${counts[$n]}"
 }
 
