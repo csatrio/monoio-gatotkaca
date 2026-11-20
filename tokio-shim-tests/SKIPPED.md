@@ -72,7 +72,6 @@ parked on branch `pm/SH-VALIDATE-DEPS-run5-wip`).
 | `task_trace_wake` | unstable: taskdump |
 | `test_clock` | E5: every test pauses the clock |
 | `time_alt` | unstable: alternative timer |
-| `time_pause` | E5: `time::pause`/`advance`/`start_paused` |
 | `time_wasm` | platform: wasm |
 | `tracing_sync` | unstable: tracing instrumentation (`tokio_unstable` + `tracing`) |
 | `tracing_task` | unstable: tracing instrumentation |
