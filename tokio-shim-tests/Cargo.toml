@@ -22,3 +22,8 @@ bytes = "1"
 [features]
 # `shim_zc_server --tls`: kernel TLS through `tokio::gk::ktls` (rustls with ring from the engine).
 ktls = ["tokio/gk-ktls", "monoio/ktls", "monoio/tls-rustls-ring"]
+
+[dev-dependencies]
+# tests/hyper_client_keepalive.rs: hyper client + server on a multi-worker shim runtime (#1329).
+tokio = { path = "../tokio-shim", features = ["net", "io-util", "macros", "sync", "time", "rt-multi-thread"] }
+hyper = { version = "1", features = ["http1", "server", "client"] }
