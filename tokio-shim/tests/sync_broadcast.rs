@@ -1,7 +1,7 @@
 //! Adapted from tokio 1.54.1 tests/sync_broadcast.rs (MIT, Copyright (c) Tokio Contributors).
 //!
 //! Changes: `rand::random_range` is a std-only local stand-in (`rand` is not a dev-dependency).
-//! Ignored: paused clock (E5) and coop budget (E8) tests, see each `#[ignore]`.
+//! Ignored: none; the coop budget tests run on the engine budget (E8).
 //! Skipped: wasm, wasi, emscripten and miri-only items (they compile out).
 #![allow(clippy::cognitive_complexity)]
 #![warn(rust_2018_idioms)]
@@ -657,7 +657,6 @@ fn send_in_waker_drop() {
 }
 
 #[tokio::test]
-#[ignore = "gk: coop budget (E8)"]
 async fn receiver_recv_is_cooperative() {
     let (tx, mut rx) = broadcast::channel(8);
 

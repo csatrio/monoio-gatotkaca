@@ -14,7 +14,6 @@
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt};
 
 #[tokio::test]
-#[ignore = "gk: coop budget (E8)"]
 async fn empty_read_is_cooperative() {
     tokio::select! {
         biased;
@@ -30,7 +29,6 @@ async fn empty_read_is_cooperative() {
 }
 
 #[tokio::test]
-#[ignore = "gk: coop budget (E8)"]
 async fn empty_buf_reads_are_cooperative() {
     tokio::select! {
         biased;

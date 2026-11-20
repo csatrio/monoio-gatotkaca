@@ -1,7 +1,7 @@
 //! Adapted from tokio 1.54.1 tests/sync_mutex.rs (MIT, Copyright (c) Tokio Contributors).
 //!
 //! Changes: none (upstream cfgs name features the shim has).
-//! Ignored: paused clock (E5) and coop budget (E8) tests, see each `#[ignore]`.
+//! Ignored: none; the coop budget tests run on the engine budget (E8).
 //! Skipped: wasm, wasi, emscripten and miri-only items (they compile out).
 #![warn(rust_2018_idioms)]
 #![cfg(feature = "sync")]
@@ -186,7 +186,6 @@ async fn mutex_debug() {
 
 #[cfg(not(target_family = "wasm"))]
 #[maybe_tokio_test]
-#[ignore = "gk: coop budget (E8)"]
 async fn mutex_fifo_with_coop_budget() {
     let m = Arc::new(Mutex::new(()));
 
@@ -211,7 +210,6 @@ async fn mutex_fifo_with_coop_budget() {
 
 #[cfg(not(target_family = "wasm"))]
 #[maybe_tokio_test]
-#[ignore = "gk: coop budget (E8)"]
 async fn mutex_coop_drop_after_take_permit() {
     let m = Arc::new(Mutex::new(()));
     let m_a = Arc::clone(&m);

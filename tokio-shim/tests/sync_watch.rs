@@ -1,7 +1,7 @@
 //! Adapted from tokio 1.54.1 tests/sync_watch.rs (MIT, Copyright (c) Tokio Contributors).
 //!
 //! Changes: none (upstream cfgs name features the shim has).
-//! Ignored: paused clock (E5) and coop budget (E8) tests, see each `#[ignore]`.
+//! Ignored: none; the coop budget tests run on the engine budget (E8).
 //! Skipped: wasm, wasi, emscripten and miri-only items (they compile out).
 #![allow(clippy::cognitive_complexity)]
 #![warn(rust_2018_idioms)]
@@ -375,7 +375,6 @@ async fn receiver_is_notified_when_last_sender_is_dropped() {
 }
 
 #[tokio::test]
-#[ignore = "gk: coop budget (E8)"]
 async fn receiver_changed_is_cooperative() {
     let (tx, mut rx) = watch::channel(());
 
@@ -393,7 +392,6 @@ async fn receiver_changed_is_cooperative() {
 }
 
 #[tokio::test]
-#[ignore = "gk: coop budget (E8)"]
 async fn receiver_changed_is_cooperative_ok() {
     let (tx, mut rx) = watch::channel(());
 
@@ -410,7 +408,6 @@ async fn receiver_changed_is_cooperative_ok() {
 }
 
 #[tokio::test]
-#[ignore = "gk: coop budget (E8)"]
 async fn receiver_wait_for_is_cooperative() {
     let (tx, mut rx) = watch::channel(0);
 
@@ -428,7 +425,6 @@ async fn receiver_wait_for_is_cooperative() {
 }
 
 #[tokio::test]
-#[ignore = "gk: coop budget (E8)"]
 async fn receiver_wait_for_is_cooperative_ok() {
     let (tx, mut rx) = watch::channel(0);
 
@@ -445,7 +441,6 @@ async fn receiver_wait_for_is_cooperative_ok() {
 }
 
 #[tokio::test]
-#[ignore = "gk: coop budget (E8)"]
 async fn sender_closed_is_cooperative() {
     let (tx, rx) = watch::channel(());
 

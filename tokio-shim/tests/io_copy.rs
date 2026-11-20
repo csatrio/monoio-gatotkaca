@@ -117,7 +117,6 @@ async fn proxy_buf() {
 }
 
 #[tokio::test]
-#[ignore = "gk: coop budget (E8)"]
 async fn copy_is_cooperative() {
     tokio::select! {
         biased;
@@ -133,7 +132,6 @@ async fn copy_is_cooperative() {
 }
 
 #[tokio::test]
-#[ignore = "gk: coop budget (E8)"]
 async fn copy_buf_is_cooperative() {
     tokio::select! {
         biased;

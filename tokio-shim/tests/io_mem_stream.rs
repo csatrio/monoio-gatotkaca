@@ -155,7 +155,6 @@ async fn zero_length_writes_to_closed_stream() {
 }
 
 #[tokio::test]
-#[ignore = "gk: coop budget (E8)"]
 async fn duplex_is_cooperative() {
     let (mut tx, mut rx) = tokio::io::duplex(1024 * 8);
 

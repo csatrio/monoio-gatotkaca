@@ -16,7 +16,6 @@
 use tokio::io::AsyncReadExt;
 
 #[tokio::test]
-#[ignore = "gk: coop budget (E8)"]
 async fn repeat_poll_read_is_cooperative() {
     tokio::select! {
         biased;
