@@ -4,10 +4,7 @@
 //! The paused-clock tests run as upstream wrote them (`time::pause`, `time::advance`). Changes: the
 //! `cfg` is the shim's features.
 //!
-//! Skipped:
-//! - `timeout_is_not_exhausted_by_future`: the shim's `task::coop` is a placeholder that never runs out
-//!   of budget, so the inner `io::empty().read()` loop never returns `Pending` and the timeout is
-//!   never polled again (hangs). Needs the coop budget (SH-RT follow-up).
+//! Skipped: none (`timeout_is_not_exhausted_by_future` runs on the engine's coop budget).
 #![warn(rust_2018_idioms)]
 #![cfg(all(
     feature = "rt-multi-thread",
@@ -152,4 +149,17 @@ async fn deadline_future_elapses() {
 
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
+}
+
+#[tokio::test]
+async fn timeout_is_not_exhausted_by_future() {
+    let fut = timeout(ms(1), async {
+        let mut buffer = [0u8; 1];
+        loop {
+            use tokio::io::AsyncReadExt;
+            let _ = tokio::io::empty().read(&mut buffer).await;
+        }
+    });
+
+    assert!(fut.await.is_err());
 }

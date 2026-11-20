@@ -73,6 +73,10 @@ impl<T> Future for JoinHandle<T> {
     type Output = Result<T, JoinError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // Coop budget, as tokio's `JoinHandle`: a loop joining finished tasks yields once the
+        // budget is spent (the output stays in the task until the next poll). One unit is spent
+        // only when the output is taken.
+        let budget = std::task::ready!(crate::task::coop::poll_budget(cx));
         let mut ret = Poll::Pending;
 
         // Try to read the task output. If the task is not yet complete, the
@@ -87,6 +91,9 @@ impl<T> Future for JoinHandle<T> {
         unsafe {
             self.raw
                 .try_read_output(&mut ret as *mut _ as *mut (), cx.waker());
+        }
+        if ret.is_ready() {
+            crate::task::coop::consume(budget);
         }
         ret
     }

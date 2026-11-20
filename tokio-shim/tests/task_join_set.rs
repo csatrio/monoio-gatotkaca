@@ -2,7 +2,7 @@
 //!
 //! Changes: the `cfg` is the shim's features; `try_join_next_with_id` had a stray `tokio_unstable` cfg upstream
 //! (the API it tests is stable), dropped here. The `start_paused = true` tests run as upstream wrote them.
-//! Ignored (known differences): `join_set_coop` (engine budget opt-in, off in the shim runtime), `spawn_local::panic_in_multi_thread_runtime`
+//! Ignored (known differences): `spawn_local::panic_in_multi_thread_runtime`
 //! (spawn_local is allowed on any runtime-driving thread).
 //! Skipped: none.
 #![warn(rust_2018_idioms)]
@@ -301,7 +301,6 @@ async fn abort_all() {
 // This ensures that `join_next` works correctly when the coop budget is
 // exhausted.
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "known difference: the engine budget is opt-in and off in the shim runtime (E8)"]
 async fn join_set_coop() {
     // Large enough to trigger coop.
     const TASK_NUM: u32 = 1000;

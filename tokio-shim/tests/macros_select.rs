@@ -1,8 +1,7 @@
 //! Adapted from tokio 1.54.1 tests/macros_select.rs (MIT, Copyright (c) Tokio Contributors).
 //!
 //! Changes: none to the test bodies. The wasm-only `wasm_bindgen_test` imports are unchanged (cfg'd off on linux).
-//! Ignored: `select_is_budget_aware` (known difference: the shim has no coop budget, `coop::consume_budget`
-//! never returns pending, see park.rs "no coop budget around the poll"; assertions unchanged).
+//! Ignored: none (`select_is_budget_aware` runs on the engine's coop budget).
 //! Skipped: `mod unstable` (`tokio_unstable` cfg is never set; upstream cfg kept).
 #![cfg(feature = "macros")]
 #![allow(clippy::disallowed_names)]
@@ -742,7 +741,6 @@ async fn temporary_lifetime_extension() {
 }
 
 #[tokio::test]
-#[ignore = "known difference: shim has no coop budget (consume_budget never yields)"]
 async fn select_is_budget_aware() {
     const BUDGET: usize = 128;
 
