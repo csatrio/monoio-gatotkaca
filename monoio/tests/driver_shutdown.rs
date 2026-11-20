@@ -1082,3 +1082,319 @@ fn cross_thread_wake_spam_during_drop() {
         "(fds, io_uring fds) after the runtime drop != baseline"
     );
 }
+
+// ------------------------------------------------------------------------------------------------
+// #64: orphaned fs ops waited on from another thread
+// ------------------------------------------------------------------------------------------------
+
+/// 13. I1, I3 (issue #64): a `File` write in flight on runtime A, its result never taken (a
+///     staged `poll_write` without flush, or a dropped `write_all_at_owned`: an orphan), the
+///     `File` moved to thread B, which waits for that write (`poll_flush` with no runtime, or
+///     `sync_all` + `close` on runtime B). Three timings: B polls while A still runs (B's
+///     dead-ring probe reaches A, finds the ring alive and is disarmed, then A is dropped),
+///     B polls after A's `block_on` returned but before A's drop (the probe sits in A's queue),
+///     and B polls only after A was dropped. B's wait must end in every case (never hang),
+///     the write must land in full (E19 lets it finish during A's drain) and no fd is left.
+///
+///     The write goes into a full pipe, so it stays in flight until the test drains the pipe,
+///     which it does only once A's `block_on` has returned (the CQE then arrives during A's
+///     drop at the earliest).
+#[cfg(all(feature = "sync", feature = "bytes"))]
+mod orphan_waited_on_from_another_thread {
+    use std::{
+        io::Write,
+        os::fd::{AsRawFd, FromRawFd},
+        sync::mpsc,
+        thread,
+    };
+
+    use monoio::fs::File;
+
+    use super::*;
+
+    /// The pipe's size, and the length of the write: once the test empties the pipe, the whole
+    /// write fits, so its one retry (task work run by A's drain, the ring uses
+    /// `DEFER_TASKRUN`) writes it all.
+    const LEN: usize = 64 << 10;
+    const T5: Duration = Duration::from_secs(5);
+
+    #[derive(Clone, Copy, Debug)]
+    enum Orphan {
+        /// Borrowed mode: a staged `poll_write` (the op is the file's `State::Busy`).
+        Staged,
+        /// Owned mode: a `write_all_at_owned` future dropped mid-write (`Inner::orphans`).
+        Owned,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum When {
+        /// B polls (and probes) while A runs; A is dropped after the probe was disarmed.
+        WhileARuns,
+        /// B polls after A's `block_on` returned, before A is dropped (probe still queued).
+        BeforeADrop,
+        /// B polls only after A was dropped.
+        AfterADrop,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Waiter {
+        /// Runtime B: `sync_all` (waits for the write; the fsync of a pipe then fails), `close`.
+        Runtime,
+        /// No runtime on B: `poll_flush` under `futures::executor::block_on`, then drop.
+        Executor,
+    }
+
+    /// A pipe (read end, write end) of `LEN` bytes whose buffer is full, and how many bytes
+    /// filled it.
+    fn full_pipe() -> (std::fs::File, std::fs::File, usize) {
+        let mut fds = [0; 2];
+        // SAFETY: `fds` has room for the two fds.
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        // SAFETY: both fds were just created and are owned by nobody else.
+        let (rx, mut tx) = unsafe {
+            (
+                std::fs::File::from_raw_fd(fds[0]),
+                std::fs::File::from_raw_fd(fds[1]),
+            )
+        };
+        let fd = tx.as_raw_fd();
+        // SAFETY: `fd` is the open write end owned by `tx`; these fcntls take/return ints only.
+        unsafe {
+            assert_eq!(
+                libc::fcntl(fd, libc::F_SETPIPE_SZ, LEN as libc::c_int),
+                LEN as _
+            );
+            assert_eq!(libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK), 0);
+        }
+        let mut filled = 0;
+        loop {
+            match tx.write(&[0xEE; 4096]) {
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("filling the pipe: {e}"),
+            }
+        }
+        // Blocking again, so the ring write waits for room instead of failing with EAGAIN.
+        // SAFETY: as above.
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFL, 0) }, 0);
+        (rx, tx, filled)
+    }
+
+    /// Calls `on_first` right after the first poll of `fut`.
+    async fn after_first_poll<F: Future>(fut: F, on_first: impl FnOnce()) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        let mut on_first = Some(on_first);
+        poll_fn(|cx| {
+            let r = fut.as_mut().poll(cx);
+            if let Some(f) = on_first.take() {
+                f();
+            }
+            r
+        })
+        .await
+    }
+
+    /// What B's wait returned: (the first wait, `close` with runtime B).
+    type Waited = (std::io::Result<()>, Option<std::io::Result<()>>);
+
+    fn case(orphan: Orphan, when: When, waiter: Waiter) {
+        let name = format!("{orphan:?}/{when:?}/{waiter:?}");
+        let base = fd_counts();
+        let (rx, tx, filled) = full_pipe();
+        let data: Vec<u8> = (0..LEN).map(|i| (i * 13 + i / 4093) as u8).collect();
+        let expect = data.clone();
+
+        let (file_tx, file_rx) = mpsc::channel::<File>();
+        let (polled_tx, polled_rx) = mpsc::channel::<()>();
+        let (idle_tx, idle_rx) = mpsc::channel::<()>();
+        let (go_drop_tx, go_drop_rx) = mpsc::channel::<()>();
+        let a = thread::spawn(move || {
+            let mut rt = build();
+            rt.block_on(async move {
+                let mut file = File::from_std(tx).unwrap();
+                match orphan {
+                    Orphan::Staged => {
+                        file.set_max_buf_size(LEN);
+                        let n = poll_fn(|cx| file.poll_write(cx, &data)).await.unwrap();
+                        assert_eq!(n, LEN);
+                    }
+                    Orphan::Owned => {
+                        let mut fut =
+                            Box::pin(file.write_all_at_owned(bytes::Bytes::from(data), 0));
+                        assert!(poll_once(&mut fut).await.is_pending());
+                        // The write's task runs and its SQE goes out; then the orphan.
+                        monoio::task::yield_now().await;
+                        drop(fut);
+                    }
+                }
+                // The write cannot finish: the pipe is full.
+                monoio::time::sleep(Duration::from_millis(5)).await;
+                file_tx.send(file).unwrap();
+                if let When::WhileARuns = when {
+                    // Run until B polled (its probe is posted to this runtime), then long
+                    // enough for the probe to run here and be disarmed.
+                    while polled_rx.try_recv().is_err() {
+                        monoio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    monoio::time::sleep(Duration::from_millis(50)).await;
+                }
+            });
+            // A is alive but no longer runs: nothing on its ring completes before its drop.
+            idle_tx.send(()).unwrap();
+            go_drop_rx.recv().unwrap();
+            timed_drop(rt)
+        });
+
+        let file = file_rx
+            .recv_timeout(T5)
+            .expect("runtime A did not start the write");
+        let (start_tx, start_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<Waited>();
+        let b = thread::spawn(move || {
+            start_rx.recv().unwrap();
+            let signal = move || {
+                let _ = polled_tx.send(());
+            };
+            let res: Waited = match waiter {
+                Waiter::Runtime => build().block_on(async move {
+                    let waited = after_first_poll(file.sync_all(), signal).await;
+                    // The fsync of a pipe fails (EINVAL); what matters is that it got there.
+                    let waited = match waited {
+                        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => Ok(()),
+                        other => other,
+                    };
+                    (waited, Some(file.close().await))
+                }),
+                Waiter::Executor => {
+                    let mut file = file;
+                    let waited = futures::executor::block_on(after_first_poll(
+                        poll_fn(|cx| file.poll_flush(cx)),
+                        signal,
+                    ));
+                    drop(file);
+                    (waited, None)
+                }
+            };
+            let _ = done_tx.send(res);
+        });
+        // Empties the pipe (the write is then free to go, in one piece, at A's next ring
+        // enter: its drop), then reads the rest up to EOF (the last handle of the write end
+        // closed).
+        let reader = |mut rx: std::fs::File| {
+            let (emptied_tx, emptied_rx) = mpsc::channel::<()>();
+            let reader = thread::spawn(move || {
+                let mut got = vec![0; filled];
+                rx.read_exact(&mut got).unwrap();
+                emptied_tx.send(()).unwrap();
+                rx.read_to_end(&mut got).unwrap();
+                got
+            });
+            emptied_rx.recv_timeout(T5).unwrap();
+            reader
+        };
+
+        let (reader, took) = match when {
+            When::WhileARuns => {
+                start_tx.send(()).unwrap();
+                idle_rx
+                    .recv_timeout(T5)
+                    .expect("runtime A did not see B poll");
+                let reader = reader(rx);
+                go_drop_tx.send(()).unwrap();
+                (reader, a.join().unwrap())
+            }
+            When::BeforeADrop => {
+                idle_rx.recv_timeout(T5).unwrap();
+                start_tx.send(()).unwrap();
+                // B has polled (and posted its probe to A, which does not run).
+                thread::sleep(Duration::from_millis(20));
+                let reader = reader(rx);
+                go_drop_tx.send(()).unwrap();
+                (reader, a.join().unwrap())
+            }
+            When::AfterADrop => {
+                idle_rx.recv_timeout(T5).unwrap();
+                let reader = reader(rx);
+                go_drop_tx.send(()).unwrap();
+                let took = a.join().unwrap();
+                start_tx.send(()).unwrap();
+                (reader, took)
+            }
+        };
+        let (waited, closed) = done_rx
+            .recv_timeout(T5)
+            .unwrap_or_else(|_| panic!("{name}: B's wait hung after runtime A was dropped"));
+        b.join().unwrap();
+        let got = reader.join().unwrap();
+        eprintln!("{name}: A's drop took {took:?}, B waited {waited:?}, close {closed:?}");
+
+        match orphan {
+            // The waiter of a staged write whose runtime went gets the dead-runtime error
+            // (even though the write landed): from `poll_flush`, or kept by `sync_all` for
+            // `close`.
+            Orphan::Staged => match waiter {
+                Waiter::Executor => {
+                    let e = waited.unwrap_err();
+                    assert!(
+                        e.to_string().contains("dropped before it completed"),
+                        "{name}: {e}"
+                    );
+                }
+                // `sync_all` keeps the error's kind for `close`.
+                Waiter::Runtime => {
+                    waited.unwrap();
+                    let e = closed.unwrap().unwrap_err();
+                    assert_eq!(e.kind(), std::io::ErrorKind::Other, "{name}: {e}");
+                }
+            },
+            // An orphan's result is dropped: the waits succeed.
+            Orphan::Owned => {
+                waited.unwrap();
+                if let Some(c) = closed {
+                    c.unwrap();
+                }
+            }
+        }
+        assert_eq!(got.len(), filled + LEN, "{name}: bytes through the pipe");
+        assert!(got[..filled].iter().all(|&b| b == 0xEE), "{name}: fill");
+        assert!(
+            got[filled..] == expect[..],
+            "{name}: the write's bytes differ"
+        );
+        assert!(
+            took < Duration::from_secs(2),
+            "{name}: A's drop took {took:?}"
+        );
+        assert_eq!(fd_counts(), base, "{name}: (fds, io_uring fds) != baseline");
+    }
+
+    fn all_timings(orphan: Orphan, waiter: Waiter) {
+        let _serial = serial();
+        for round in 0..3 {
+            for when in [When::WhileARuns, When::BeforeADrop, When::AfterADrop] {
+                eprintln!("round {round}");
+                case(orphan, when, waiter);
+            }
+        }
+    }
+
+    #[test]
+    fn staged_write_waited_on_runtime_b() {
+        all_timings(Orphan::Staged, Waiter::Runtime);
+    }
+
+    #[test]
+    fn staged_write_waited_on_without_runtime() {
+        all_timings(Orphan::Staged, Waiter::Executor);
+    }
+
+    #[test]
+    fn owned_orphan_waited_on_runtime_b() {
+        all_timings(Orphan::Owned, Waiter::Runtime);
+    }
+
+    #[test]
+    fn owned_orphan_waited_on_without_runtime() {
+        all_timings(Orphan::Owned, Waiter::Executor);
+    }
+}
