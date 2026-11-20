@@ -6,6 +6,7 @@ edition.workspace = true
 keywords.workspace = true
 license.workspace = true
 name = "adaptif-gatotkaca-monoio-macros"
+publish = false
 repository.workspace = true
 version = "0.3.0"
 
