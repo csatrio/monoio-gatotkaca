@@ -89,6 +89,7 @@ impl<S: 'static> OwnedTasks<S> {
     }
 
     /// Whether the list is closed (the runtime shuts its tasks down).
+    #[cfg(feature = "ktls")]
     pub(crate) fn is_closed(&self) -> bool {
         self.closed.get()
     }
