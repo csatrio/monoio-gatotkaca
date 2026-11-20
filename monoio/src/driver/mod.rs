@@ -117,6 +117,31 @@ pub fn reset_driver_stats() {
     CURRENT.with(|inner| unsafe { (*inner.0.get()).reset_stats() })
 }
 
+/// Zero-copy notifications seen by every io_uring driver of the process, see
+/// [`zero_copy_usage`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ZeroCopyUsage {
+    /// Notification CQEs (`IORING_CQE_F_NOTIF`) of zero-copy sends (`SEND_ZC`/`SENDMSG_ZC`):
+    /// one per send that the kernel accepted, once it released the buffer.
+    pub notifications: u64,
+    /// Those of them whose data the kernel copied after all, or for which it did not use
+    /// zero-copy (`IORING_NOTIF_USAGE_ZC_COPIED`, reported because every zero-copy send sets
+    /// `IORING_SEND_ZC_REPORT_USAGE`). Over loopback every send is copied; on a NIC with
+    /// scatter-gather none should be.
+    pub copied: u64,
+}
+
+/// The zero-copy notifications of all runtimes of the process so far (relaxed counters, no
+/// `metrics` feature needed; they are never reset). Read it before and after a piece of work
+/// and subtract.
+pub fn zero_copy_usage() -> ZeroCopyUsage {
+    use std::sync::atomic::Ordering::Relaxed;
+    ZeroCopyUsage {
+        notifications: uring::ZC_NOTIFICATIONS.load(Relaxed),
+        copied: uring::ZC_COPIED.load(Relaxed),
+    }
+}
+
 /// Run the kernel's deferred task work of this thread's ring now (a GETEVENTS enter that never
 /// waits), after pushing out the SQ. On a `DEFER_TASKRUN` ring the completion of an op submitted
 /// by a plain submit, such as the cancel of a dropped socket's readiness poll (whose file

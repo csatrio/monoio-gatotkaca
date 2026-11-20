@@ -52,6 +52,7 @@ pub use driver::msghdr_pool::hooks as __vectored;
 #[cfg_attr(docsrs, doc(cfg(feature = "metrics")))]
 pub use driver::{driver_stats, reset_driver_stats, DriverStats};
 pub use driver::{raw as uring, Driver, IoUringDriver};
+pub use driver::{zero_copy_usage, ZeroCopyUsage};
 /// The `io_uring` crate this runtime is built on, re-exported so that users get the exact same
 /// version (`monoio::io_uring::{opcode, squeue, cqueue, types, Probe, ..}`).
 pub use io_uring;

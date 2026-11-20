@@ -386,6 +386,7 @@ impl<T: IoBuf> OpAble for SendZc<T> {
         let (ptr, len) = (self.buf.read_ptr(), self.buf.bytes_init() as _);
         sqe_fd!(self.fd, |fd| opcode::SendZc::new(fd, ptr, len)
             .flags(FLAGS)
+            .zc_flags(super::send_zc::ZC_REPORT_USAGE)
             .build())
     }
 }

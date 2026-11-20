@@ -6,6 +6,7 @@ use std::{
     mem::{ManuallyDrop, MaybeUninit},
     os::unix::prelude::{AsRawFd, RawFd},
     rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
     task::{Context, Poll},
     time::Duration,
 };
@@ -102,8 +103,17 @@ const REGISTER_RING_FDS: libc::c_uint = 20;
 const UNREGISTER_RING_FDS: libc::c_uint = 21;
 
 /// `IORING_CQE_F_NOTIF`: the notification CQE of a zero-copy send.
-#[cfg(feature = "metrics")]
 const CQE_F_NOTIF: u32 = 1 << 3;
+
+/// `IORING_NOTIF_USAGE_ZC_COPIED`: set in the result of a notification CQE when the kernel copied
+/// the data of that zero-copy send after all (or never used zero-copy for it), for sends with
+/// `IORING_SEND_ZC_REPORT_USAGE`, which every zero-copy send of this driver sets.
+const NOTIF_USAGE_ZC_COPIED: u32 = 1 << 31;
+
+/// Process-wide count of zero-copy notification CQEs, see [`zero_copy_usage`](super::zero_copy_usage).
+pub(super) static ZC_NOTIFICATIONS: AtomicU64 = AtomicU64::new(0);
+/// Process-wide count of notification CQEs that carried `IORING_NOTIF_USAGE_ZC_COPIED`.
+pub(super) static ZC_COPIED: AtomicU64 = AtomicU64::new(0);
 
 /// How often a full SQ is flushed before pushing an SQE gives up.
 const PUSH_RETRIES: usize = 8;
@@ -1051,19 +1061,28 @@ impl UringInner {
                 // tail of a `send_then_recv` pair lands here too, it is the pair's plain
                 // completion).
                 _ if index >> 61 == 0 => {
-                    metric!(if cqe.flags() & CQE_F_NOTIF != 0 {
-                        self.stats.zc_notifs += 1;
-                    });
+                    let mut res = cqe.result();
+                    if cqe.flags() & CQE_F_NOTIF != 0 {
+                        metric!(self.stats.zc_notifs += 1);
+                        ZC_NOTIFICATIONS.fetch_add(1, Ordering::Relaxed);
+                        // The result of a notification is only the usage report: never an
+                        // error. Clear it, or bit 31 would read as a negative errno.
+                        if res as u32 & NOTIF_USAGE_ZC_COPIED != 0 {
+                            ZC_COPIED.fetch_add(1, Ordering::Relaxed);
+                        }
+                        res = 0;
+                    }
                     metric!(if let Some(mut slot) = self.ops.slab.get(index as _) {
                         if let Some((op, bucket)) = slot.take_op_ticks(self.tick) {
                             self.stats.op_ticks_by_opcode[op][bucket] += 1;
                         }
                     });
                     if small_io_max != 0 {
-                        crate::scheduler::set_cqe_hint(cqe.result(), small_io_max);
+                        crate::scheduler::set_cqe_hint(res, small_io_max);
                     }
-                    // SAFETY: the CQE comes from the kernel for the op at `index`.
-                    let done = unsafe { self.ops.complete(index as _, cqe.result(), cqe.flags()) };
+                    // SAFETY: the CQE comes from the kernel for the op at `index` (`res` is its
+                    // result, or 0 for a notification, which carries no fd).
+                    let done = unsafe { self.ops.complete(index as _, res, cqe.flags()) };
                     if small_io_max != 0 {
                         crate::scheduler::clear_cqe_hint();
                     }
