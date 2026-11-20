@@ -381,6 +381,11 @@ impl<D> Runtime<D> {
 
         self.driver.with(|| {
             CURRENT.set(&self.context, || {
+                // Cold (once per `block_on`): reap what finished and run the wakes that came
+                // from other threads or from outside a `block_on` since the last one, so those
+                // tasks queue ahead of the future (tokio polls a task woken between two
+                // `block_on`s before it polls the new future again).
+                let _ = self.driver.submit();
                 // SAFETY: `join` stays in this frame (pinned below), and `_main_guard` shuts the
                 // task down before the frame ends on an unwind; otherwise `block_on` returns only
                 // once the task completed.
@@ -527,16 +532,25 @@ impl<D> Runtime<D> {
                     #[cfg(feature = "metrics")]
                     let park_start = std::time::Instant::now();
 
+                    // The hook may have woken or spawned something (tokio's `before_park`):
+                    // then only poll the driver, do not sleep.
+                    let mut hook_woke = false;
                     if let Some(f) = &self.context.park_hooks.on_park {
                         f();
+                        hook_woke = !self.context.tasks.is_empty() || poll_pending();
                     }
 
                     // Wait and Process CQ(the error is ignored for not debug mode)
+                    let parked = if hook_woke {
+                        self.driver.park_timeout(std::time::Duration::ZERO)
+                    } else {
+                        self.driver.park()
+                    };
                     #[cfg(not(all(debug_assertions, feature = "debug")))]
-                    let _ = self.driver.park();
+                    let _ = parked;
 
                     #[cfg(all(debug_assertions, feature = "debug"))]
-                    if let Err(e) = self.driver.park() {
+                    if let Err(e) = parked {
                         trace!("park error: {:?}", e);
                     }
 

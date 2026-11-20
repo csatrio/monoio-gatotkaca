@@ -44,8 +44,8 @@
 //!   [`Runtime::shutdown_background`]): every task placed by [`spawn`] is cancelled (its future
 //!   dropped on its worker; its `JoinHandle` gives a cancelled `JoinError`), and so is every
 //!   later spawn. Tasks spawned with the local [`crate::spawn`] on a worker are dropped with the
-//!   worker's runtime, not cancelled. `spawn_blocking` closures keep running; the drop does not
-//!   wait for them.
+//!   worker's runtime, not cancelled. `spawn_blocking` closures keep running; the drop waits for the
+//!   blocking pool's threads for [`BLOCKING_GRACE`] (one second) only, then detaches them.
 //! - **Context**: workers, `block_on` and [`Handle::enter`] make the runtime current for
 //!   [`Handle::current`], [`spawn`], [`spawn_blocking`]; `spawn_blocking` closures run with it
 //!   entered. On a plain monoio runtime (no compat runtime current) [`spawn`] is the local
@@ -101,6 +101,10 @@ pub const LOCAL_SLACK: usize = 4;
 
 /// Grace the per-core runtime gives the workers to cancel their tasks after a shutdown.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(60);
+
+/// How long dropping a [`Runtime`] waits for its blocking pool's threads (running closures are
+/// detached after that).
+pub const BLOCKING_GRACE: Duration = Duration::from_secs(1);
 
 /// Task polls a shutdown waits for aborted tasks to finish before it gives up on them.
 const SWEEP_ROUNDS: usize = 1024;
@@ -1251,12 +1255,21 @@ impl Handle {
                     id: BLOCK_ON_ID.fetch_add(1, Ordering::Relaxed),
                 };
                 let mut aborted = false;
+                let mut started = false;
                 lease.ring().block_on(poll_fn(|cx| {
+                    if started {
+                        // Tasks were just started behind this one in the queue (the future may
+                        // have woken itself, as `yield_now` does): requeue after them, so each
+                        // runs once before the future is polled again, as in tokio.
+                        started = false;
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
                     // The future first: once it is ready this `block_on` takes no more tasks.
                     if let Poll::Ready(out) = future.as_mut().poll(cx) {
                         return Poll::Ready(out);
                     }
-                    drain(&slot, cx);
+                    started = drain(&slot, cx);
                     // Checked after `drain` registered this `block_on`'s waker under the inject
                     // lock: a shutdown that took the wakers before that stored `closed` before
                     // it (seen here); one that takes them after wakes this `block_on` (#60).
@@ -1289,7 +1302,7 @@ fn abort_tracked() {
 }
 
 /// Start the tasks queued for a current-thread runtime and register for more.
-fn drain(slot: &DrainSlot<'_>, cx: &Context<'_>) {
+fn drain(slot: &DrainSlot<'_>, cx: &Context<'_>) -> bool {
     let tasks = {
         let mut inj = lock(slot.inject);
         match inj.wakers.iter_mut().find(|(id, _)| *id == slot.id) {
@@ -1302,13 +1315,14 @@ fn drain(slot: &DrainSlot<'_>, cx: &Context<'_>) {
         }
         // Registration order is age order: only the oldest running `block_on` drains.
         if inj.tasks.is_empty() || inj.wakers.first().is_none_or(|(id, _)| *id != slot.id) {
-            return;
+            return false;
         }
         std::mem::take(&mut inj.tasks)
     };
     for t in tasks {
         t.adopt();
     }
+    true
 }
 
 /// tokio's `runtime::EnterGuard`, from [`Handle::enter`]; `!Send`.
@@ -1536,7 +1550,9 @@ impl Runtime {
                     let running: Vec<Waker> = inj.wakers.iter().map(|(_, w)| w.clone()).collect();
                     (std::mem::take(&mut inj.tasks), running)
                 };
-                // Cancelled: their `JoinHandle`s resolve.
+                // Cancelled: their `JoinHandle`s resolve. Their futures drop with the runtime
+                // entered, as tokio's do (`Handle::try_current` works in a `Drop`).
+                let _ctx = enter_for_drop(&self.handle, Role::Entered);
                 drop(queued);
                 // Every running `block_on` (any thread) aborts its tasks at its next poll.
                 for w in running {
@@ -1562,10 +1578,14 @@ impl Runtime {
                 }
             }
         }
-        if let Some(d) = deadline {
-            let pool = lock(&inner.pool).clone();
-            pool.shutdown_timeout(d.saturating_duration_since(Instant::now()));
-        }
+        // A drop gives the pool a short grace to stop its idle threads (so `on_thread_stop` has
+        // run for them when it returns, as tokio's does); a closure still running is detached.
+        let wait = match deadline {
+            Some(d) => d.saturating_duration_since(Instant::now()),
+            None => BLOCKING_GRACE,
+        };
+        let pool = lock(&inner.pool).clone();
+        pool.shutdown_timeout(wait);
     }
 }
 
@@ -1579,6 +1599,14 @@ fn far_future() -> Instant {
     Instant::now() + Duration::from_secs(86400 * 365 * 30)
 }
 
+/// The runtime entered while a shutdown drops its tasks' futures; `None` inside a runtime or when
+/// this thread's locals are gone already (a runtime dropped by a TLS destructor).
+fn enter_for_drop(handle: &Handle, role: Role) -> Option<ContextGuard> {
+    let usable =
+        !CURRENT.is_set() && CONTEXT.try_with(|_| ()).is_ok() && DEPTH.try_with(|_| ()).is_ok();
+    usable.then(|| ContextGuard::set(handle.clone(), role))
+}
+
 /// Drop this thread's `block_on` ring of `inner` (closed). A current-thread runtime's tasks on
 /// it are cancelled first, which needs a `block_on` of the ring: not possible inside another
 /// runtime, where they are only dropped with the ring.
@@ -1590,6 +1618,13 @@ fn sweep_this_thread(inner: &Arc<Shared>) {
             .map(|i| r.swap_remove(i))
     });
     if let Ok(Some(entry)) = entry {
+        // The aborted tasks drop with the runtime entered (see `Runtime::shutdown`).
+        let _ctx = enter_for_drop(
+            &Handle {
+                inner: inner.clone(),
+            },
+            Role::BlockOn,
+        );
         entry.sweep();
     }
 }

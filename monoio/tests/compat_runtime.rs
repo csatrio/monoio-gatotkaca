@@ -463,7 +463,8 @@ fn drop_after_native_shutdown_waits_for_workers() {
     rt.handle().workers().unwrap().shutdown();
     thread::sleep(Duration::from_millis(50));
     drop(rt);
-    assert_eq!(stopped.load(Ordering::SeqCst), 2);
+    // The two workers, and the blocking pool's core thread (the drop waits a grace for it).
+    assert_eq!(stopped.load(Ordering::SeqCst), 3);
 }
 
 /// Review finding: a short `block_on` on another thread, still alive afterwards, does not take
