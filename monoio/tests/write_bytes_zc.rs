@@ -937,3 +937,126 @@ fn four_gib_bytes_sends_clamped_count() {
         })
     });
 }
+
+/// 10. The socket closes promptly once the last op that holds it is gone, on a runtime that is
+///     alive but idle (#1389). A `write_bytes_zc` A finishes with `n` bytes queued (64 KiB send
+///     buffer, the peer's 4 KiB receive buffer, the peer does not read), a second one B waits
+///     for space; the stream is dropped and B cancelled: by `cancel()` (it resolves to
+///     `ECANCELED`) or by dropping its future (`drop_b`). Only A's queued bytes
+///     still pin the op data, and with it the fd. The runtime then only ticks a 10 ms timer
+///     while the peer reads to EOF: once the notifications came and the owner was dropped, the
+///     fd is closed (no `/proc/self/fd` link to its inode) and the peer sees EOF, both within
+///     1 s, not at the end of `block_on`. Run at both page layouts (see 6a): at 0xce0 each
+///     segment straddles pages and the notification comes seconds after the reader started.
+fn close_after_cancelled_send(page_offset: usize, drop_b: bool) {
+    const BOUND: Duration = Duration::from_secs(1);
+    bounded(Duration::from_secs(40), move || {
+        timer_runtime().block_on(async move {
+            let (client, peer) = slow_pair(64 * 1024);
+            let ino = socket_inode(client.as_raw_fd());
+            let client = TcpStream::from_std(client).unwrap();
+            let data = payload(MIB);
+            let (bytes, dropped, _) = tracked_at(&data, page_offset);
+
+            let n = client.write_bytes_zc(bytes.clone()).await.unwrap();
+            assert!(n > 0 && n < data.len(), "n = {n}");
+            let mut b = client.write_bytes_zc(bytes);
+            hold_for(Duration::from_millis(100), || {
+                if (&mut b).now_or_never().is_some() {
+                    return Err("the second send completed on a full socket".into());
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+            drop(client);
+            let res = if drop_b {
+                // The future's drop cancels the send; its result is never seen.
+                drop(b);
+                None
+            } else {
+                b.cancel();
+                let res = monoio::time::timeout(Duration::from_secs(3), &mut b)
+                    .await
+                    .expect("the cancelled send did not resolve within 3 s");
+                drop(b);
+                Some(res)
+            };
+            let sent = match res {
+                Some(Err(ref e)) => {
+                    assert_eq!(e.raw_os_error(), Some(libc::ECANCELED), "{e:?}");
+                    0
+                }
+                Some(Ok(k)) => k,
+                // Unknown: whatever B put on the wire is a prefix of the payload (checked below).
+                None => usize::MAX,
+            };
+            assert!(!dropped.load(Ordering::SeqCst));
+            assert_eq!(fd_links_to(ino), 1, "fd closed while A's bytes are queued");
+
+            let (tx, rx) = mpsc::channel();
+            let reader = read_to_eof_on_thread(peer, Duration::ZERO);
+            std::thread::spawn(move || {
+                let r = reader.recv();
+                let _ = tx.send((r, Instant::now()));
+            });
+            let start = Instant::now();
+            let ok = wait_until(Duration::from_secs(20), || dropped.load(Ordering::SeqCst)).await;
+            let notified = Instant::now();
+            assert!(ok, "owner not dropped 20 s after the reader started");
+            let closed = wait_until(Duration::from_secs(5), || fd_links_to(ino) == 0).await;
+            let closed_after = notified.elapsed();
+            assert!(closed, "fd still open 5 s after the last notification");
+            // The runtime stays alive (ticking) until the peer's result is in.
+            let mut got = None;
+            wait_until(Duration::from_secs(12), || {
+                got = got.take().or_else(|| rx.try_recv().ok());
+                got.is_some()
+            })
+            .await;
+            let (peer_res, eof_at) = got.expect("no result from the peer");
+            let (received, eof) = peer_res.unwrap();
+            let eof_after = eof_at.saturating_duration_since(notified);
+            eprintln!(
+                "close_after_cancelled_send({page_offset:#x}): n = {n}, drop_b = {drop_b}, B: {res:?}, \
+                 owner dropped {:?} after the reader started, fd closed {closed_after:?} and \
+                 EOF {eof_after:?} after that",
+                notified - start,
+            );
+            assert!(closed_after < BOUND, "fd closed {closed_after:?} after the notification");
+            assert!(eof, "no EOF: the socket was not closed before the peer's read timeout");
+            assert!(eof_after < BOUND, "EOF {eof_after:?} after the notification");
+            assert!(received.len() >= n, "{} < {n}", received.len());
+            if sent != usize::MAX {
+                assert_eq!(received.len(), n + sent);
+            }
+            assert_eq!(received[..n], data[..n]);
+            assert_eq!(received[n..], data[..received.len() - n]);
+        })
+    });
+}
+
+/// 10 at page offset 0x10, where glibc puts an mmapped 1 MiB block; B by `cancel()`.
+#[test]
+fn close_after_cancelled_send_mmapped() {
+    close_after_cancelled_send(0x10, false);
+}
+
+/// 10 at page offset 0xce0 (#1383's heap block): each segment straddles pages, as in #1389;
+/// B by `cancel()`.
+#[test]
+fn close_after_cancelled_send_straddling() {
+    close_after_cancelled_send(0xce0, false);
+}
+
+/// 10 at page offset 0x10; B cancelled by dropping its future.
+#[test]
+fn close_after_dropped_send_mmapped() {
+    close_after_cancelled_send(0x10, true);
+}
+
+/// 10 at page offset 0xce0; B cancelled by dropping its future.
+#[test]
+fn close_after_dropped_send_straddling() {
+    close_after_cancelled_send(0xce0, true);
+}
