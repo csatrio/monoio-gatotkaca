@@ -83,7 +83,8 @@ const LIMIT_MARGIN: u64 = 1 << 16;
 /// TCP, and a close or `SHUT_WR` would lose them. So [`poll_shutdown`](Self::poll_shutdown)
 /// waits until TCP has every record, and dropping the stream keeps the socket open in a task
 /// until then (at most `SO_LINGER` seconds, or 30 s; `SO_LINGER` 0 closes at once), reading and
-/// discarding what the peer sends meanwhile so that the close sends FIN, not RST. Both re-check
+/// discarding what the peer sends meanwhile so that the close sends FIN, not RST (except after a
+/// TLS 1.3 KeyUpdate from the peer: then the kernel decrypts nothing more). Both re-check
 /// on the runtime's timer: in a runtime built without `enable_timer`, or when dropped outside a
 /// runtime, the socket is closed at once and those records can be lost; the same with 256
 /// sockets of this runtime lingering already.

@@ -67,9 +67,10 @@ pub(super) const DROP_LINGER_MAX: usize = 256;
 /// Scratch buffer of a lingering socket for the data it discards: one full record, so that each
 /// `recvmsg` takes a whole record (data or control) at once.
 const DISCARD_BUF: usize = 16 * 1024 + 256;
-/// `recvmsg` calls of the last discard pass before the close (1 MiB at most): a peer that keeps
-/// sending can't hold the close up.
-const LAST_DISCARD_CALLS: usize = 64;
+/// Most `recvmsg` calls of one discard round (about 1 MiB): per poll of the linger task, and in
+/// the last pass before the close, so a peer that keeps sending can't hold the thread or the
+/// close up.
+const DISCARD_CALLS: usize = 64;
 
 thread_local! {
     /// Sockets lingering on this thread's runtime (each holds a [`LingerSlot`]).
@@ -290,41 +291,70 @@ impl DrainWait {
 /// Reads and discards what arrives on a lingering socket, so that its close sends FIN and not
 /// RST (#1393). Owns its scratch buffer: plain non-blocking `recvmsg`, no ring op.
 struct Discard {
-    buf: Box<[MaybeUninit<u8>]>,
+    /// Allocated at the first receive: most lingering sockets never get anything.
+    buf: Option<Box<[MaybeUninit<u8>]>>,
     /// Still reading: not at end of stream, and no error yet.
     reading: bool,
+    /// The last `recvmsg` returned 0: another 0 right after it is the end of stream.
+    empty_before: bool,
+}
+
+/// What one [`Discard::recv`] got.
+enum Got {
+    /// Data or a record, or a first 0 (an empty record): receive again.
+    Again,
+    /// Nothing there now (`WouldBlock`), or reading stopped.
+    Nothing,
 }
 
 impl Discard {
     fn new() -> Self {
         Self {
-            buf: Box::new_uninit_slice(DISCARD_BUF),
+            buf: None,
             reading: true,
+            empty_before: false,
         }
     }
 
-    /// One `recvmsg`; `None` when it returned no data. Any record type is taken (the control
-    /// message buffer is there, so a control record does not fail with `EIO`).
-    fn recv(&mut self, fd: RawFd, io: &TcpStream, readiness: bool) -> Result<bool, Broken> {
+    /// One `recvmsg` of any record type (the control message buffer is there, so a control
+    /// record does not fail with `EIO`). With `readiness`, through the socket's cached readiness
+    /// (`try_io`), which a `WouldBlock` clears.
+    fn recv(&mut self, fd: RawFd, io: &TcpStream, readiness: bool) -> Result<Got, Broken> {
+        let buf = self
+            .buf
+            .get_or_insert_with(|| Box::new_uninit_slice(DISCARD_BUF));
         let res = if readiness {
-            io.try_io(Interest::READABLE, || sys::recv_record(fd, &mut self.buf))
+            io.try_io(Interest::READABLE, || sys::recv_record(fd, buf))
         } else {
-            sys::recv_record(fd, &mut self.buf)
+            sys::recv_record(fd, buf)
         };
         match res {
+            // The kernel also returns 0 (no cmsg) for an empty application-data record followed
+            // by a record of another type, which it leaves queued (as in `KtlsStream::poll_read`):
+            // ask once more. A real end of stream returns 0 again at once.
+            Ok((0, _)) if !self.empty_before => {
+                self.empty_before = true;
+                Ok(Got::Again)
+            }
             Ok((0, _)) => {
                 // End of stream: nothing more can arrive (and the read readiness stays set).
                 self.reading = false;
-                Ok(false)
+                Ok(Got::Nothing)
             }
-            Ok(_) => Ok(true),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
+            Ok(_) => {
+                self.empty_before = false;
+                Ok(Got::Again)
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                self.empty_before = false;
+                Ok(Got::Nothing)
+            }
             // TLS 1.3 KeyUpdate from the peer: the kernel stops decrypting until the next
             // receive key is set, which only the dropped stream could derive. The transmit side
-            // is unaffected; what arrives from now on stays unread.
+            // is unaffected; what arrives from now on stays unread (and the close sends RST).
             Err(e) if e.raw_os_error() == Some(libc::EKEYEXPIRED) => {
                 self.reading = false;
-                Ok(false)
+                Ok(Got::Nothing)
             }
             // A socket error (the receive returned and so cleared `sk_err`, which the drain
             // check looks for), a bad record (kTLS set `sk_err`) or a reset: TCP can't deliver
@@ -341,21 +371,23 @@ impl Discard {
     fn poll(&mut self, io: &TcpStream, cx: &mut Context<'_>) -> Result<(), Broken> {
         use std::os::fd::AsRawFd;
         let fd = io.as_raw_fd();
-        // The coop budget bounds this loop: `poll_read_ready` returns `Pending` (and wakes the
-        // task) once it is spent, so a peer that keeps sending can't hold the thread.
-        while self.reading {
+        // At most this many receives per poll (the coop budget may be unlimited): a peer that
+        // keeps sending can't hold the thread.
+        for _ in 0..DISCARD_CALLS {
+            if !self.reading {
+                return Ok(());
+            }
             match io.poll_read_ready(cx) {
-                Poll::Pending => break,
-                // The poll could not be armed: no more discarding, the last pass still runs.
-                Poll::Ready(Err(_)) => {
-                    self.reading = false;
-                    break;
-                }
+                Poll::Pending => return Ok(()),
+                // The poll could not be armed (SQ full) or ended with an error: the next poll,
+                // at the latest on the drain timer, arms a new one.
+                Poll::Ready(Err(_)) => return Ok(()),
                 Poll::Ready(Ok(_)) => {
                     self.recv(fd, io, true)?;
                 }
             }
         }
+        cx.waker().wake_by_ref();
         Ok(())
     }
 
@@ -363,8 +395,8 @@ impl Discard {
     fn last(&mut self, io: &TcpStream) {
         use std::os::fd::AsRawFd;
         let fd = io.as_raw_fd();
-        for _ in 0..LAST_DISCARD_CALLS {
-            if !self.reading || !matches!(self.recv(fd, io, false), Ok(true)) {
+        for _ in 0..DISCARD_CALLS {
+            if !self.reading || !matches!(self.recv(fd, io, false), Ok(Got::Again)) {
                 return;
             }
         }
