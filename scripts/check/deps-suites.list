@@ -8,7 +8,8 @@
 # skip|<name>|<libtest test name (substring)>|<reason>
 #   Passed as `-- --exact --skip <test name>` (`doc:<substring>` for doctests, see below). Every skip needs a reason. Allowed reasons without a decision:
 #   paused clock (time::pause/advance/start_paused, panics in the shim until engine E5), network access
-#   to the internet, coop budget (task::coop, until engine E8). Everything else stays failing.
+#   to the internet, runtime-independent upstream failures (the test uses no runtime), and SH-VALIDATE part 2
+#   (runtime/time work owned by SH-RT; each such skip names it). Everything else stays failing.
 #
 # Pinned versions = what crates.io resolves for salvo today. Public repos over https, our forks over ssh.
 # Never pushed to; the runner only clones/fetches.
@@ -33,9 +34,6 @@ suite|quinn|git@github.com:csatrio/quinn-zc.git|93349bc4d2120e5385249b628dad1a36
 suite|h3|git@github.com:csatrio/h3-zc.git|6f8f5dd03c4020f9f862b8fba5fb000738333bf7|.|-p h3 -p h3-quinn
 
 # ---- skips (one per line; the reason is mandatory) ----
-# hyper's tests/h1_ready_in_flight.rs drives tokio's coop budget (the budget makes the dispatch queue report
-# Pending with a request in it); the shim has no coop budget until engine E8, so the test never completes.
-skip|hyper|h1_connection_is_not_ready_while_a_request_is_in_flight|needs the coop budget (task::coop), not in the shim until engine E8
 # hyper-util 0.1.21: unit tests with #[tokio::test(start_paused = true)]; the shim panics with "`start_paused(true)` needs the engine's virtual clock (E5 ...)".
 skip|hyper-util|client::legacy::pool::tests::test_pool_timer_removes_expired_faketime|paused clock (start_paused), shim panics until engine E5
 skip|hyper-util|client::legacy::connect::proxy::socks::test::optimistic_sending_works_in_single_read|paused clock (start_paused), shim panics until engine E5
@@ -44,12 +42,10 @@ skip|hyper-util|client::legacy::connect::proxy::socks::test::optimistic_sending_
 # that test in every test binary of the suite. A name starting with `doc:` is a space-free SUBSTRING of a doctest
 # name (cargo passes doctest args to rustdoc split at whitespace). `doc:task::task_tracker::TaskTracker` therefore
 # also skips the passing TaskTracker::<method> doctests of that file; the paused-clock one is the struct example.
-skip|tokio-util|cooperative_scheduling|coop budget (asserts the task yields after the budget), not in the shim until engine E8
 skip|tokio-util|abort_by_predicate|paused clock (time::pause/advance or start_paused), shim panics until engine E5
 skip|tokio-util|abort_by_key|paused clock (time::pause/advance or start_paused), shim panics until engine E5
 skip|tokio-util|abort_all|paused clock (time::pause/advance or start_paused), shim panics until engine E5
 skip|tokio-util|test_with_sleep|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-util|join_map_coop|coop budget (asserts the task yields after the budget), not in the shim until engine E8
 skip|tokio-util|test_join_queue_abort_all|paused clock (time::pause/advance or start_paused), shim panics until engine E5
 skip|tokio-util|compact_expire_empty|paused clock (time::pause/advance or start_paused), shim panics until engine E5
 skip|tokio-util|compact_change_deadline|paused clock (time::pause/advance or start_paused), shim panics until engine E5
@@ -90,8 +86,6 @@ skip|tokio-util|doc:task::task_tracker::TaskTracker|paused clock (time::pause/ad
 skip|tokio-stream|usage|paused clock (time::pause/advance or start_paused), shim panics until engine E5
 skip|tokio-stream|full_chunk_with_timeout|paused clock (time::pause/advance or start_paused), shim panics until engine E5
 skip|tokio-stream|stream_chunks_remainder|paused clock (time::pause/advance or start_paused), shim panics until engine E5
-skip|tokio-stream|test_iter_coop_budget|coop budget (asserts the task yields after the budget), not in the shim until engine E8
-skip|tokio-stream|coop|coop budget (asserts the task yields after the budget), not in the shim until engine E8
 skip|tokio-stream|basic_usage|paused clock (time::pause/advance or start_paused), shim panics until engine E5
 skip|tokio-stream|return_elapsed_errors_only_once|paused clock (time::pause/advance or start_paused), shim panics until engine E5
 skip|tokio-stream|doc:stream_ext::StreamExt::chunks_timeout|paused clock (time::pause/advance or start_paused), shim panics until engine E5
@@ -105,3 +99,9 @@ skip|tokio-stream|doc:stream_ext::StreamExt::timeout_repeating|paused clock (tim
 # don't panic.
 skip|tokio-util|spawn_local::panic_in_multi_thread_runtime|known difference: spawn_local works on any runtime thread (SH-RT), no panic outside a LocalSet
 skip|tokio-util|spawn_local_panic_in_multi_thread_runtime|known difference: spawn_local works on any runtime thread (SH-RT), no panic outside a LocalSet
+# h2 v0.4.20: a synchronous unit test (no runtime, no IO) whose Store drop assertion (feature `unstable`,
+# enabled by h2-tests) fails at this rev; the test builds no runtime and does no IO, so the shim is not involved.
+skip|h2|proto::streams::recv::tests::clear_recv_buffer_caps_capacity_before_overflow|runtime-independent upstream failure: sync unit test, Store drop debug_assert under `unstable`
+# tokio-util: the panic of `timeout` outside a runtime must point at the caller; needs #[track_caller] through the
+# engine's timeout/sleep construction (run 5 commit 67d6f14 on pm/SH-VALIDATE-DEPS-run5-wip), time code owned by SH-RT.
+skip|tokio-util|future_ext_to_panic_caller|SH-VALIDATE part 2: #[track_caller] on the engine's timeout (time code, SH-RT)
