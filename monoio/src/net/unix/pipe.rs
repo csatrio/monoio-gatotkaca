@@ -144,7 +144,9 @@ impl From<Pipe> for Stdio {
     /// The fd moves into the `Stdio` as [`Pipe::try_into_raw_fd`] gives it out. While an op
     /// dropped in flight still holds the fd, the `Stdio` gets a duplicate of it
     /// (`F_DUPFD_CLOEXEC`) instead, and the original is closed once the runtime reaped that op's
-    /// final completion; the child sees the same pipe either way.
+    /// final completion; the child sees the same pipe either way. Until then that op may still
+    /// take bytes from a read end (a dropped read is cancelled, but may have read first), so
+    /// convert a read end with no read in flight when the child must see every byte.
     ///
     /// # Panics
     /// Only if that duplicate cannot be made (the process is out of file descriptors).

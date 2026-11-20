@@ -1065,15 +1065,18 @@ mod tests {
     use super::*;
 
     /// A ring id no runtime has.
+    #[cfg(feature = "sync")]
     const GONE: RingId = usize::MAX - 7;
 
     /// Records, when woken, whether the file's `inner` lock was free.
+    #[cfg(feature = "sync")]
     struct LockProbe {
         file: Arc<File>,
         woken: AtomicUsize,
         locked_at_wake: AtomicUsize,
     }
 
+    #[cfg(feature = "sync")]
     impl Wake for LockProbe {
         fn wake(self: Arc<Self>) {
             self.wake_by_ref();
@@ -1089,7 +1092,8 @@ mod tests {
 
     /// #65: the dead-ring probe of `poll_take` completes the staged op inside
     /// `poll_complete_inflight`, i.e. under `File::inner`; the waiter is woken only once the
-    /// lock is released.
+    /// lock is released. The waker shares the `File`, which is `Send + Sync` only with `sync`.
+    #[cfg(feature = "sync")]
     #[test]
     fn dead_ring_probe_wakes_after_the_file_lock_is_released() {
         let std = tempfile::tempfile().unwrap();
