@@ -29,13 +29,19 @@
 //!   dropped mid-flight keeps moving the cursor without the state knowing (as any dropped
 //!   cursor op).
 //! - locks are taken `File::inner` first, then the completion's slot; none is held across an
-//!   await or while waking.
+//!   await or while waking. A `Completion` completed while this thread holds a `File::inner`
+//!   lock (the dead-ring probe of `poll_take` can complete it right there) puts off its wakes
+//!   and dropped results until the lock is released (`InnerGuard`, `wake_or_defer`);
+//! - an orphaned owned write (`Completion::orphan`) keeps no result: the buffer comes back from
+//!   the op only after its last CQE and is dropped there, not kept until the file is next used.
 
 use std::{
+    cell::RefCell,
     cmp,
     future::poll_fn,
     io::{self, IoSlice, SeekFrom},
     mem::{self, MaybeUninit},
+    ops::{Deref, DerefMut},
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
     task::{Context, Poll, Waker},
 };
@@ -185,6 +191,9 @@ struct Slot {
     completed: bool,
     /// A dead-ring probe is on its way to `ring` (see `poll_take`).
     probing: bool,
+    /// Nobody takes the result (an owned write whose future was dropped): `complete` drops it
+    /// instead of keeping it in `done`.
+    orphaned: bool,
     waiters: Vec<Waker>,
 }
 
@@ -213,20 +222,36 @@ impl Completion {
         self.lock().completed
     }
 
-    /// Posts the result and wakes every waiter; only the first call counts.
+    /// Marks the result as unwanted: the op's future was dropped (`owned.rs`). A result already
+    /// posted is handed back, for the caller to drop outside any lock; one posted later is
+    /// dropped by `complete`. Either way the buffer is released when the op ended (its last CQE
+    /// arrived, or its task was dropped), never earlier: the op owns it until then.
+    #[cfg(feature = "bytes")]
+    pub(crate) fn orphan(&self) -> Option<(Operation, StagingBuf)> {
+        let mut slot = self.lock();
+        slot.orphaned = true;
+        slot.done.take()
+    }
+
+    /// Posts the result and wakes every waiter; only the first call counts. An orphan's result
+    /// is dropped instead of posted. Under a `File::inner` lock of this thread the wakes and the
+    /// drop are put off until it is released (`wake_or_defer`).
     fn complete(&self, op: Operation, buf: StagingBuf) {
-        let waiters = {
+        let (waiters, unwanted) = {
             let mut slot = self.lock();
             if slot.completed {
                 return;
             }
             slot.completed = true;
-            slot.done = Some((op, buf));
-            mem::take(&mut slot.waiters)
+            let unwanted = if slot.orphaned {
+                Some((op, buf))
+            } else {
+                slot.done = Some((op, buf));
+                None
+            };
+            (mem::take(&mut slot.waiters), unwanted)
         };
-        for w in waiters {
-            w.wake();
-        }
+        wake_or_defer(waiters, unwanted);
     }
 
     /// Takes the result, or registers `cx`'s waker (every distinct waker is woken).
@@ -241,10 +266,25 @@ impl Completion {
         self: &Arc<Self>,
         cx: &mut Context<'_>,
     ) -> Poll<(Operation, StagingBuf)> {
+        self.poll_with(cx, |slot| slot.done.take())
+    }
+
+    /// `Ready` once the op completed, without taking its result (an orphan keeps none). Same
+    /// waker registration and dead-ring probe as [`poll_take`](Self::poll_take).
+    fn poll_completed(self: &Arc<Self>, cx: &mut Context<'_>) -> Poll<()> {
+        self.poll_with(cx, |slot| slot.completed.then_some(()))
+    }
+
+    /// `Ready(r)` once `ready` returns `Some(r)` on the slot; the body of `poll_take`.
+    fn poll_with<T>(
+        self: &Arc<Self>,
+        cx: &mut Context<'_>,
+        mut ready: impl FnMut(&mut Slot) -> Option<T>,
+    ) -> Poll<T> {
         let probe = {
             let mut slot = self.lock();
-            if let Some(done) = slot.done.take() {
-                return Poll::Ready(done);
+            if let Some(r) = ready(&mut slot) {
+                return Poll::Ready(r);
             }
             if !slot.waiters.iter().any(|w| w.will_wake(cx.waker())) {
                 slot.waiters.push(cx.waker().clone());
@@ -267,12 +307,102 @@ impl Completion {
                 }
             });
             // The completion may already be there (the probe ran here and found the ring gone).
-            let mut slot = self.lock();
-            if let Some(done) = slot.done.take() {
-                return Poll::Ready(done);
+            if let Some(r) = ready(&mut self.lock()) {
+                return Poll::Ready(r);
             }
         }
         Poll::Pending
+    }
+}
+
+/// What `Completion::complete` put off while this thread holds `File::inner` locks.
+#[derive(Default)]
+struct Deferred {
+    /// `InnerGuard`s alive on this thread.
+    depth: usize,
+    wakers: Vec<Waker>,
+    unwanted: Vec<(Operation, StagingBuf)>,
+}
+
+thread_local! {
+    static DEFERRED: RefCell<Deferred> = RefCell::new(Deferred::default());
+}
+
+/// Wakes `waiters` and drops `unwanted`, or, while this thread holds a `File::inner` lock, hands
+/// them to the outermost [`InnerGuard`], which does so after the lock is released: a waker may
+/// run arbitrary code (or drop the last reference to a task), which must not happen inside the
+/// file's critical section.
+fn wake_or_defer(waiters: Vec<Waker>, unwanted: Option<(Operation, StagingBuf)>) {
+    let mut now = Some((waiters, unwanted));
+    let _ = DEFERRED.try_with(|d| {
+        let mut d = d.borrow_mut();
+        if d.depth > 0 {
+            let (waiters, unwanted) = now.take().unwrap();
+            d.wakers.extend(waiters);
+            d.unwanted.extend(unwanted);
+        }
+    });
+    if let Some((waiters, unwanted)) = now {
+        for w in waiters {
+            w.wake();
+        }
+        drop(unwanted);
+    }
+}
+
+/// The `File::inner` lock. While one is alive on a thread, completions put off their wakes and
+/// dropped results (`wake_or_defer`); the outermost one runs them after unlocking.
+pub(crate) struct InnerGuard<'a> {
+    guard: Option<MutexGuard<'a, Inner>>,
+    /// Counted in `DEFERRED.depth` (false only while the thread-local is being destroyed).
+    counted: bool,
+}
+
+impl<'a> InnerGuard<'a> {
+    fn new(guard: MutexGuard<'a, Inner>) -> Self {
+        let counted = DEFERRED.try_with(|d| d.borrow_mut().depth += 1).is_ok();
+        InnerGuard {
+            guard: Some(guard),
+            counted,
+        }
+    }
+}
+
+impl Deref for InnerGuard<'_> {
+    type Target = Inner;
+
+    fn deref(&self) -> &Inner {
+        self.guard.as_ref().unwrap()
+    }
+}
+
+impl DerefMut for InnerGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Inner {
+        self.guard.as_mut().unwrap()
+    }
+}
+
+impl Drop for InnerGuard<'_> {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        if !self.counted {
+            return;
+        }
+        let put_off = DEFERRED
+            .try_with(|d| {
+                let mut d = d.borrow_mut();
+                d.depth -= 1;
+                (d.depth == 0).then(|| (mem::take(&mut d.wakers), mem::take(&mut d.unwanted)))
+            })
+            .ok()
+            .flatten();
+        // The thread-local is not borrowed here: a waker may lock a file again.
+        if let Some((wakers, unwanted)) = put_off {
+            for w in wakers {
+                w.wake();
+            }
+            drop(unwanted);
+        }
     }
 }
 
@@ -367,10 +497,15 @@ impl Inner {
         }
     }
 
-    /// Waits until every orphaned owned write is done (their results are dropped).
+    #[cfg(all(test, feature = "bytes"))]
+    pub(crate) fn orphan_count(&self) -> usize {
+        self.orphans.len()
+    }
+
+    /// Waits until every orphaned owned write is done (`complete` dropped their results).
     fn poll_orphans(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         while let Some(c) = self.orphans.last() {
-            let _ = std::task::ready!(c.poll_take(cx));
+            std::task::ready!(c.poll_completed(cx));
             self.orphans.pop();
         }
         Poll::Ready(())
@@ -599,8 +734,8 @@ fn start_write(fd: &SharedFd, mut buf: StagingBuf) -> (State, io::Result<()>) {
 }
 
 impl File {
-    pub(crate) fn lock_inner(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    pub(crate) fn lock_inner(&self) -> InnerGuard<'_> {
+        InnerGuard::new(self.inner.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     fn inner_mut(&mut self) -> &mut Inner {
@@ -914,5 +1049,137 @@ impl File {
     /// Whether a staged op is in flight (for `try_into_std`).
     pub(crate) fn is_busy(&mut self) -> bool {
         matches!(self.inner_mut().state, State::Busy(_))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        task::{Context, Wake, Waker},
+    };
+
+    use super::*;
+
+    /// A ring id no runtime has.
+    const GONE: RingId = usize::MAX - 7;
+
+    /// Records, when woken, whether the file's `inner` lock was free.
+    struct LockProbe {
+        file: Arc<File>,
+        woken: AtomicUsize,
+        locked_at_wake: AtomicUsize,
+    }
+
+    impl Wake for LockProbe {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.woken.fetch_add(1, Ordering::SeqCst);
+            if self.file.inner.try_lock().is_err() {
+                self.locked_at_wake.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// #65: the dead-ring probe of `poll_take` completes the staged op inside
+    /// `poll_complete_inflight`, i.e. under `File::inner`; the waiter is woken only once the
+    /// lock is released.
+    #[test]
+    fn dead_ring_probe_wakes_after_the_file_lock_is_released() {
+        let std = tempfile::tempfile().unwrap();
+        let file = Arc::new(File::from_std(std).unwrap());
+        file.lock_inner().state = State::Busy(Completion::new(GONE, Kind::Write));
+        let probe = Arc::new(LockProbe {
+            file: file.clone(),
+            woken: AtomicUsize::new(0),
+            locked_at_wake: AtomicUsize::new(0),
+        });
+        let waker = Waker::from(probe.clone());
+        let mut cx = Context::from_waker(&waker);
+        // The probe finds the ring gone at once: the op completes with the "dropped" error.
+        let res = file.lock_inner().poll_complete_inflight(&mut cx);
+        assert!(res.is_ready());
+        assert_eq!(probe.woken.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.locked_at_wake.load(Ordering::SeqCst), 0);
+        assert!(file.lock_inner().last_write_err.is_some());
+        assert_eq!(DEFERRED.with(|d| d.borrow().depth), 0);
+    }
+
+    /// Outside any `File::inner` lock a completion wakes at once; inside one (nested too) it
+    /// wakes when the outermost guard goes.
+    #[test]
+    fn complete_defers_wakes_until_the_outermost_guard() {
+        struct Count(AtomicUsize);
+        impl Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let count = Arc::new(Count(AtomicUsize::new(0)));
+        let waker = Waker::from(count.clone());
+        let mut cx = Context::from_waker(&waker);
+
+        let c = Completion::new(NO_RING, Kind::Other);
+        assert!(c.poll_take(&mut cx).is_pending());
+        c.complete(Operation::Other, StagingBuf::default());
+        assert_eq!(count.0.load(Ordering::SeqCst), 1);
+
+        let a = File::from_std(tempfile::tempfile().unwrap()).unwrap();
+        let b = File::from_std(tempfile::tempfile().unwrap()).unwrap();
+        let c = Completion::new(NO_RING, Kind::Other);
+        assert!(c.poll_take(&mut cx).is_pending());
+        let outer = a.lock_inner();
+        let inner = b.lock_inner();
+        c.complete(Operation::Other, StagingBuf::default());
+        drop(inner);
+        assert_eq!(count.0.load(Ordering::SeqCst), 1);
+        drop(outer);
+        assert_eq!(count.0.load(Ordering::SeqCst), 2);
+        assert!(c.poll_take(&mut cx).is_ready());
+    }
+
+    /// #66: an orphan's result is dropped when it completes, or at once if it already had.
+    #[cfg(feature = "bytes")]
+    #[test]
+    fn orphan_result_is_dropped_on_completion() {
+        use std::sync::atomic::AtomicBool;
+
+        struct Owner(Arc<AtomicBool>);
+        impl AsRef<[u8]> for Owner {
+            fn as_ref(&self) -> &[u8] {
+                b"data"
+            }
+        }
+        impl Drop for Owner {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let write = |flag: &Arc<AtomicBool>| {
+            Operation::WriteOwned(Ok(()), bytes::Bytes::from_owner(Owner(flag.clone())))
+        };
+
+        // Orphaned, then completed: `complete` drops the buffer.
+        let freed = Arc::new(AtomicBool::new(false));
+        let c = Completion::new(NO_RING, Kind::WriteOwned);
+        assert!(c.orphan().is_none());
+        assert!(!freed.load(Ordering::SeqCst));
+        c.complete(write(&freed), StagingBuf::default());
+        assert!(freed.load(Ordering::SeqCst));
+        assert!(c.is_completed());
+
+        // Completed, then orphaned: `orphan` hands the result back.
+        let freed = Arc::new(AtomicBool::new(false));
+        let c = Completion::new(NO_RING, Kind::WriteOwned);
+        c.complete(write(&freed), StagingBuf::default());
+        assert!(!freed.load(Ordering::SeqCst));
+        drop(c.orphan().expect("the posted result"));
+        assert!(freed.load(Ordering::SeqCst));
     }
 }

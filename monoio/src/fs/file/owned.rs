@@ -18,8 +18,9 @@
 //! - a write future dropped before its result was taken registers the op as an orphan in the
 //!   file (`Inner::add_orphan`); everything that waits for the staged op also waits for orphans
 //!   (`set_len`, `sync_*`, `close`, cursor IO, the owned methods), so a rollback `set_len` after
-//!   a cancelled write is ordered after it. A dropped read has no effect on the file: not
-//!   tracked;
+//!   a cancelled write is ordered after it. An orphan's result (and its buffer) is dropped as
+//!   soon as the write ends, not kept until then (`Completion::orphan`). A dropped read has no
+//!   effect on the file: not tracked;
 //! - if the op's task is dropped, or its runtime is gone, the future returns an error with an
 //!   empty buffer (the original is lost with the op; see `Kind::dropped`).
 
@@ -133,6 +134,9 @@ struct OrphanOnDrop<'a> {
 impl Drop for OrphanOnDrop<'_> {
     fn drop(&mut self) {
         if let Some(c) = self.c.take() {
+            // A result already posted is dropped here, before the file's lock is taken; a later
+            // one is dropped by `complete`, so the buffer is not kept until the file is next used.
+            drop(c.orphan());
             self.file.lock_inner().add_orphan(c);
         }
     }
@@ -293,6 +297,60 @@ mod tests {
             assert_eq!(buf.as_ptr() as usize, ptr);
             assert_eq!(LAST_READ_AT_PTR.with(|p| p.get()), ptr);
             assert_eq!(&buf[..], &data[..8192]);
+        });
+    }
+
+    /// #66: a dropped `write_all_at_owned` keeps its buffer while the write is in flight, and
+    /// releases it when the write ends, without the file being used again.
+    #[test]
+    fn orphaned_write_releases_its_buffer_when_it_completes() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        struct Owner(Arc<AtomicBool>, Vec<u8>);
+        impl AsRef<[u8]> for Owner {
+            fn as_ref(&self) -> &[u8] {
+                &self.1
+            }
+        }
+        impl Drop for Owner {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let data: Vec<u8> = (0..256 * 1024u32).map(|i| (i % 253) as u8).collect();
+        let freed = Arc::new(AtomicBool::new(false));
+        let mut rt = RuntimeBuilder::<IoUringDriver>::new()
+            .enable_timer()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let file = crate::fs::OpenOptions::new()
+                .write(true)
+                .open(tmp.path())
+                .await
+                .unwrap();
+            let buf = bytes::Bytes::from_owner(Owner(freed.clone(), data.clone()));
+            {
+                let mut w = std::pin::pin!(file.write_all_at_owned(buf, 0));
+                assert!(futures::poll!(w.as_mut()).is_pending());
+            }
+            // The write's task has not run yet: the buffer is still owned (by it).
+            assert!(!freed.load(Ordering::SeqCst));
+            assert_eq!(file.lock_inner().orphan_count(), 1);
+            for _ in 0..5000 {
+                if freed.load(Ordering::SeqCst) {
+                    break;
+                }
+                crate::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            assert!(freed.load(Ordering::SeqCst), "orphan kept its buffer");
+            // The write itself landed.
+            assert_eq!(std::fs::read(tmp.path()).unwrap(), data);
         });
     }
 }
