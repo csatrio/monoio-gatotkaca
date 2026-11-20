@@ -126,8 +126,8 @@ pub struct ZeroCopyUsage {
     pub notifications: u64,
     /// Those of them whose data the kernel copied after all, or for which it did not use
     /// zero-copy (`IORING_NOTIF_USAGE_ZC_COPIED`, reported because every zero-copy send sets
-    /// `IORING_SEND_ZC_REPORT_USAGE`). Over loopback every send is copied; on a NIC with
-    /// scatter-gather none should be.
+    /// `IORING_SEND_ZC_REPORT_USAGE`, on Linux 6.2+; older kernels report nothing, so this stays
+    /// 0 there). Over loopback every send is copied; on a NIC with scatter-gather none should be.
     pub copied: u64,
 }
 

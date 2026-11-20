@@ -150,6 +150,12 @@ pub(crate) fn has_send_msg_ring() -> bool {
     cfg!(feature = "min-kernel-6-13") || kernel_support().send_msg_ring
 }
 
+/// `IORING_SEND_ZC_REPORT_USAGE` on zero-copy sends (Linux 6.2+; older kernels reject the flag
+/// with `EINVAL`). No opcode to probe: decided by the kernel version, or by `min-kernel-6-13`.
+pub(crate) fn has_zc_report_usage() -> bool {
+    cfg!(feature = "min-kernel-6-13") || kernel_support().version >= (6, 2)
+}
+
 /// The minimum kernel the crate was built for (`min-kernel-*` features), if any.
 pub(crate) const MIN_KERNEL: Option<&str> = if cfg!(feature = "min-kernel-6-13") {
     Some("6.13")

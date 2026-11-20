@@ -37,7 +37,18 @@ const NOSIGNAL: i32 = libc::MSG_NOSIGNAL;
 /// `IORING_SEND_ZC_REPORT_USAGE` (Linux 6.2): the notification CQE says in its result whether
 /// the kernel had to copy the data after all (`IORING_NOTIF_USAGE_ZC_COPIED`, counted by
 /// [`zero_copy_usage`](crate::driver::zero_copy_usage)).
-pub(crate) const ZC_REPORT_USAGE: u16 = 1 << 3;
+const ZC_REPORT_USAGE: u16 = 1 << 3;
+
+/// The zero-copy flags of every SEND_ZC/SENDMSG_ZC: the usage report where the kernel has it
+/// (older kernels fail the whole send with `EINVAL` on an unknown flag).
+#[inline]
+pub(crate) fn zc_flags() -> u16 {
+    if crate::driver::kernel::has_zc_report_usage() {
+        ZC_REPORT_USAGE
+    } else {
+        0
+    }
+}
 
 /// `IORING_OP_SEND_ZC` of one buffer, optionally a registered one (`buf_index`).
 pub(crate) struct SendZcBuf<T> {
@@ -96,7 +107,7 @@ impl<T: IoBuf> OpAble for SendZcBuf<T> {
         sqe_fd!(self.fd, |fd| opcode::SendZc::new(fd, ptr, len)
             .buf_index(self.buf_index)
             .flags(NOSIGNAL)
-            .zc_flags(ZC_REPORT_USAGE)
+            .zc_flags(zc_flags())
             .build())
     }
 }
@@ -313,7 +324,7 @@ impl<T: IoVecBuf> OpAble for SendMsgZc<T> {
         let msg = self.msg.as_ptr();
         sqe_fd!(self.fd, |fd| opcode::SendMsgZc::new(fd, msg)
             .flags(NOSIGNAL as u32)
-            .ioprio(ZC_REPORT_USAGE)
+            .ioprio(zc_flags())
             .build())
     }
 }
