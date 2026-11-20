@@ -7,7 +7,7 @@ use std::{
     mem::MaybeUninit,
     net::SocketAddr,
     os::fd::AsRawFd,
-    sync::Arc,
+    sync::{mpsc, Arc},
     thread,
     time::{Duration, Instant},
 };
@@ -831,4 +831,143 @@ fn compat_runtime_drop_closes_a_stream_dropped_in_shutdown() {
     // until the worker's runtime drops), the drop ~1-2 ms. Only the close is guaranteed.
     assert!(lingered.is_some(), "the task's drop never ran");
     closed_within_1s(&mut peer);
+}
+
+// A stream moved to another thread's runtime and dropped there (review comment 526): the drain
+// task runs on that runtime (B), while the readiness poll and the fixed slot stay on the ring the
+// stream was used on (A). B's drop of `io` closes the fd on B and posts their release to A.
+
+type Pair = (crate::net::TcpStream, std::net::TcpStream);
+
+/// Runtime A on a thread of its own: a stream whose IO went through A's ring (a fixed slot, a
+/// send, a readiness poll left armed by a timed-out `readable`), sent to `to`. A keeps driving
+/// its ring until `done` says so or is dropped, then the thread drops the runtime.
+fn spawn_runtime_a(to: mpsc::Sender<Pair>, done: mpsc::Receiver<()>) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut rt = RuntimeBuilder::<IoUringDriver>::new()
+            .enable_timer()
+            .with_fixed_files(8)
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            use std::io::Read;
+
+            use crate::io::AsyncWriteRentExt;
+            let (mut io, mut peer) = tcp_pair().await;
+            io.register_fixed().unwrap();
+            assert!(io.is_fixed());
+            let (res, _) = io.write_all(b"abc").await;
+            res.unwrap();
+            let mut got = [0u8; 3];
+            let mut n = 0;
+            let deadline = Instant::now() + IO_TIMEOUT;
+            while n < 3 {
+                match peer.read(&mut got[n..]) {
+                    Ok(m) => n += m,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "peer got {n} bytes");
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(e) => panic!("peer read: {e}"),
+                }
+            }
+            assert_eq!(&got, b"abc");
+            // The peer sends nothing: the wait times out, its poll stays armed on A's ring.
+            let wait = crate::time::timeout(Duration::from_millis(5), io.readable());
+            assert!(wait.await.is_err(), "nothing to read");
+            to.send((io, peer)).unwrap();
+            while let Err(mpsc::TryRecvError::Empty) = done.try_recv() {
+                crate::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+    })
+}
+
+/// `SO_LINGER` 1 s on a stream moved from runtime A to runtime B (virtual clock): the drain task
+/// on B keeps the socket open for 1 s, then closes it on B; the poll and slot on A, still
+/// running, are released there and the peer sees FIN.
+#[cfg(feature = "test-util")]
+#[test]
+fn linger_of_a_stream_moved_to_another_runtime_closes_there() {
+    use super::drain::{linger_close, DrainTarget};
+    let (to_b, from_a) = mpsc::channel();
+    let (done_a, done) = mpsc::channel();
+    let a = spawn_runtime_a(to_b, done);
+    let b = thread::spawn(move || {
+        paused_runtime().block_on(async move {
+            let (io, mut peer) = from_a.recv().unwrap();
+            // The slot belongs to A's ring: here the fd is used.
+            assert!(!io.is_fixed());
+            set_linger(io.as_raw_fd(), Some(1));
+            assert!(linger_close(io, DrainTarget::never()), "must linger");
+            still_open(&mut peer).await;
+            crate::time::advance(Duration::from_millis(500)).await;
+            still_open(&mut peer).await;
+            crate::time::advance(Duration::from_secs(1)).await;
+            assert_eq!(settle(&mut peer).await, PeerSees::Fin);
+        });
+        drop(done_a);
+    });
+    b.join().unwrap();
+    a.join().unwrap();
+}
+
+/// Default linger (30 s) on a stream moved from runtime A to runtime B; B is dropped meanwhile.
+/// `a_first`: A's runtime is dropped (its thread ends) before B, while the stream lingers on B.
+/// Neither drop panics or waits, and the peer sees FIN within 1 s of B's drop.
+fn runtime_drop_with_the_stream_on_another_runtime(a_first: bool) {
+    use super::drain::{linger_close, DrainTarget};
+    let (to_b, from_a) = mpsc::channel();
+    let (done_a, done) = mpsc::channel();
+    let a = spawn_runtime_a(to_b, done);
+    let b = thread::spawn(move || {
+        let mut rt = RuntimeBuilder::<IoUringDriver>::new()
+            .enable_timer()
+            .build()
+            .unwrap();
+        let mut peer = rt.block_on(async move {
+            let (io, mut peer) = from_a.recv().unwrap();
+            assert!(linger_close(io, DrainTarget::never()), "must linger");
+            still_open(&mut peer).await;
+            peer
+        });
+        if a_first {
+            drop(done_a);
+            a.join().unwrap();
+            // A's ring is gone with its poll and slot; the task on B still holds the fd.
+            assert_eq!(peer_sees(&mut peer), PeerSees::Open);
+            let start = Instant::now();
+            drop(rt);
+            assert!(
+                start.elapsed() < Duration::from_secs(1),
+                "{:?}",
+                start.elapsed()
+            );
+            closed_within_1s(&mut peer);
+        } else {
+            assert_eq!(peer_sees(&mut peer), PeerSees::Open);
+            let start = Instant::now();
+            drop(rt);
+            assert!(
+                start.elapsed() < Duration::from_secs(1),
+                "{:?}",
+                start.elapsed()
+            );
+            // A, still running, releases its poll and slot.
+            closed_within_1s(&mut peer);
+            drop(done_a);
+            a.join().unwrap();
+        }
+    });
+    b.join().unwrap();
+}
+
+#[test]
+fn runtime_drop_closes_a_stream_lingering_on_another_runtime() {
+    runtime_drop_with_the_stream_on_another_runtime(false);
+}
+
+#[test]
+fn runtime_drop_closes_a_stream_lingering_after_its_first_runtime_is_gone() {
+    runtime_drop_with_the_stream_on_another_runtime(true);
 }

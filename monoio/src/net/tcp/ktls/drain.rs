@@ -254,8 +254,9 @@ pub(super) fn linger_close(io: TcpStream, target: DrainTarget) -> bool {
     // - the stream was moved here from another thread's runtime (`TcpStream` is `Send`): the
     //   task runs on this thread's runtime and uses only the fd number (`getsockopt`, `ioctl`;
     //   `io` keeps the fd open) and this runtime's timer. Dropping `io` here is the same
-    //   cross-thread drop as without the linger (`SharedFd`: the readiness polls on the
-    //   socket's own ring are cancelled there, or are gone with that ring).
+    //   cross-thread drop as without the linger (`SharedFd`: the readiness polls and fixed slot
+    //   on the socket's own ring are released there at its next round, or go with that ring;
+    //   until then they keep the file, so the FIN waits for that ring).
     drop(crate::spawn(async move {
         std::future::poll_fn(|cx| wait.poll(fd, cx)).await;
         drop(io);
