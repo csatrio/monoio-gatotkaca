@@ -854,6 +854,8 @@ fn block_on_unwind_drops_main_future_in_place() {
 ///     runtime's thread, and the thread exits without a panic or abort.
 #[cfg(feature = "sync")]
 #[test]
+// The handle is returned out of `block_on` on purpose: it is awaited after the runtime drop.
+#[allow(clippy::async_yields_async)]
 fn runtime_in_thread_local_dropped_at_thread_exit() {
     thread_local! {
         static RT: std::cell::RefCell<Option<Runtime<TimeDriver<IoUringDriver>>>> =
