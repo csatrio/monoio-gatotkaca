@@ -18,7 +18,7 @@ GK_SHIM_FS_MIN="${GK_SHIM_FS_MIN:-fs_file:19 fs_dir:7 fs_link:5 fs_open_options:
 # The same for the shim's signal tests (one binary each: signal handlers are process-wide).
 GK_SHIM_SIGNAL_MIN="${GK_SHIM_SIGNAL_MIN:-signal_ctrl_c:1 signal_usr1:1 signal_twice:1 signal_drop_recv:1 signal_drop_rt:1 signal_drop_signal:1 signal_multi_rt:1 signal_notify_both:1 signal_realtime:1 signal_shim:5}"
 # The same for the time / io-std tests (tokio 1.54.1's ports, paused clock included, and the shim's own).
-GK_SHIM_TIME_MIN="${GK_SHIM_TIME_MIN:-time_sleep:24 time_timeout:8 time_interval:14 time_pause:18 time_rt:4 time_panic:4 time_shim:32 io_std_shim:6}"
+GK_SHIM_TIME_MIN="${GK_SHIM_TIME_MIN:-time_sleep:24 time_timeout:8 time_interval:14 time_pause:18 time_rt:4 time_panic:4 time_shim:34 io_std_shim:6}"
 # The same for the shim's task/runtime tests (SH-RT): "<file>:<tests that run, ignored ones excluded>".
 GK_SHIM_RT_MIN="${GK_SHIM_RT_MIN:-rt_smoke:2 rt_blocking_shim:4 rt_local:6 rt_local_shim:6 rt_handle:6 task_abort:8 task_blocking:13 task_id:12 task_join_set:24 task_local:6 task_local_set:18 task_shim:22 task_yield_now:2}"
 GK_SHIM_MACROS_MIN="${GK_SHIM_MACROS_MIN:-macros_select:33 macros_join:14 macros_try_join:15 macros_pin:1 macros_test:7 macros_rename_test:3 macros_flavor:8}"

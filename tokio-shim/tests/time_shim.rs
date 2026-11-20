@@ -201,7 +201,8 @@ async fn interval_poll_tick() {
     let start = Instant::now();
     let mut i = interval_at(start, ms(2000));
     let mut cx = Context::from_waker(noop_waker_ref());
-    // A deadline inside the current wheel tick is `Pending` on its first poll in the engine.
+    // As in tokio on a real clock: a deadline inside the current 1 ms tick is `Pending` on its
+    // first poll (#106; see `first_poll_*` below). Let it pass first.
     tokio::time::sleep(ms(20)).await;
     assert_eq!(i.poll_tick(&mut cx), Poll::Ready(start));
     assert_eq!(i.poll_tick(&mut cx), Poll::Pending);
@@ -470,4 +471,43 @@ fn start_paused_false_is_real_time() {
         std::thread::sleep(ms(5));
         assert!(start.elapsed() >= ms(5));
     });
+}
+
+/// #106: on the paused clock a deadline that is due now is `Ready` on its first poll, as in tokio
+/// (tokio 1.54.1, measured: `Ready` 200 of 200 times for each of these).
+#[tokio::test(start_paused = true)]
+async fn first_poll_of_a_due_timer_on_the_paused_clock() {
+    use futures::task::noop_waker_ref;
+    use std::future::Future;
+    use std::task::{Context, Poll};
+    let mut cx = Context::from_waker(noop_waker_ref());
+    let mut s = std::pin::pin!(tokio::time::sleep(Duration::ZERO));
+    assert_eq!(s.as_mut().poll(&mut cx), Poll::Ready(()));
+    let mut s = std::pin::pin!(tokio::time::sleep_until(Instant::now()));
+    assert_eq!(s.as_mut().poll(&mut cx), Poll::Ready(()));
+    let start = Instant::now();
+    let mut i = interval(ms(1000));
+    assert_eq!(i.poll_tick(&mut cx), Poll::Ready(start));
+    let mut t = std::pin::pin!(timeout(Duration::ZERO, pending::<()>()));
+    assert!(matches!(t.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
+}
+
+/// #106: on a real clock a deadline that has passed is `Ready` on its first poll (here right
+/// after a sleep, so the wheel is current). A deadline inside the current 1 ms tick is `Pending`
+/// in tokio 1.54.1 as well (measured: `sleep(0)`, `sleep_until(now)`, a fresh `interval`'s first
+/// tick and `timeout(0, ..)` were `Ready` 0 of 200 times), so it is not asserted either way.
+#[tokio::test]
+async fn first_poll_of_a_passed_deadline_on_a_real_clock() {
+    use futures::task::noop_waker_ref;
+    use std::future::Future;
+    use std::task::{Context, Poll};
+    let mut cx = Context::from_waker(noop_waker_ref());
+    tokio::time::sleep(ms(20)).await;
+    let past = Instant::now() - ms(10);
+    let mut s = std::pin::pin!(tokio::time::sleep_until(past));
+    assert_eq!(s.as_mut().poll(&mut cx), Poll::Ready(()));
+    let mut i = interval_at(past, ms(1000));
+    assert_eq!(i.poll_tick(&mut cx), Poll::Ready(past));
+    let mut t = std::pin::pin!(tokio::time::timeout_at(past, pending::<()>()));
+    assert!(matches!(t.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
 }
