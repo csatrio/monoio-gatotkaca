@@ -578,10 +578,7 @@ impl Inner {
     /// With an op to wait for, spends one unit of the task's coop budget, as tokio's
     /// `JoinHandle` poll does (given back if the op is pending: the guard is dropped without
     /// `made_progress`). Idle: no spend (#1339).
-    fn poll_coop(
-        &self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<crate::task::coop::RestoreOnPending>> {
+    fn poll_coop(&self, cx: &mut Context<'_>) -> Poll<Option<crate::task::coop::RestoreOnPending>> {
         match self.state {
             State::Busy(_) => crate::task::coop::poll_proceed(cx).map(Some),
             State::Idle(_) => Poll::Ready(None),
