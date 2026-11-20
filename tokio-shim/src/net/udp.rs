@@ -176,6 +176,10 @@ impl UdpSocket {
     #[track_caller]
     fn new(socket: mio::net::UdpSocket) -> io::Result<UdpSocket> {
         let io = PollEvented::new(socket)?;
+        // A datagram socket is writable from birth (an empty send buffer): tokio's first driver
+        // turn reports that (mio's initial event), and `try_send` callers such as quinn's
+        // stateless replies (Retry, refuse) rely on it without ever waiting for writability.
+        io.registration().assume_ready(Ready::WRITABLE);
         Ok(UdpSocket { io })
     }
 

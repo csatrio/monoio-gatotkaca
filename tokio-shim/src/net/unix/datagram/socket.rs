@@ -436,11 +436,6 @@ impl UnixDatagram {
         let (a, b) = mio::net::UnixDatagram::pair()?;
         let a = UnixDatagram::new(a)?;
         let b = UnixDatagram::new(b)?;
-        // A fresh pair has empty buffers: writable now, readable only once
-        // the peer sends.
-        a.io.registration().assume_ready(Ready::WRITABLE);
-        b.io.registration().assume_ready(Ready::WRITABLE);
-
         Ok((a, b))
     }
 
@@ -499,6 +494,10 @@ impl UnixDatagram {
 
         let socket = mio::net::UnixDatagram::from_std(datagram);
         let io = PollEvented::new(socket)?;
+        // A datagram socket is writable from birth (an empty send buffer): tokio's first driver
+        // turn reports that (mio's initial event), and `try_send` callers such as quinn's
+        // stateless replies (Retry, refuse) rely on it without ever waiting for writability.
+        io.registration().assume_ready(Ready::WRITABLE);
         Ok(UnixDatagram { io })
     }
 
@@ -532,6 +531,10 @@ impl UnixDatagram {
 
     fn new(socket: mio::net::UnixDatagram) -> io::Result<UnixDatagram> {
         let io = PollEvented::new(socket)?;
+        // A datagram socket is writable from birth (an empty send buffer): tokio's first driver
+        // turn reports that (mio's initial event), and `try_send` callers such as quinn's
+        // stateless replies (Retry, refuse) rely on it without ever waiting for writability.
+        io.registration().assume_ready(Ready::WRITABLE);
         Ok(UnixDatagram { io })
     }
 

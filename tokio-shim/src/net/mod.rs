@@ -43,8 +43,9 @@
 //!   poll on the current monoio runtime's ring (it panics there without one).
 //! - **Empty initial readiness, as tokio.** A fresh registration has no readiness: the first
 //!   wait (`poll_*`, `readable()`, `async_io`) arms the poll, which reports the current state at
-//!   once. Accepted and connected sockets and `pair()`s `assume_ready` (tokio's rule), so their
-//!   first syscall is tried without a wait. `try_io` never arms anything: it sees only what a
+//!   once. Accepted and connected sockets and `pair()`s `assume_ready` (tokio's rule), and UDP and
+//!   Unix datagram sockets assume WRITABLE at creation (what tokio's first driver turn reports), so
+//!   their first syscall is tried without a wait. `try_io` never arms anything: it sees only what a
 //!   prior wait folded (tokio's epoll registration would deliver the initial event after a
 //!   yield). `TcpStream::connect` waits for the kernel's writability before checking `SO_ERROR`.
 //! - **No `Interest::PRIORITY`**: `ready(Interest::PRIORITY)` & co. return
