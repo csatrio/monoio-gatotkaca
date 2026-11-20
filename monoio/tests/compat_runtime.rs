@@ -651,6 +651,8 @@ fn current_thread_shutdown_leaves_tasks_of_an_idle_thread_until_it_exits() {
     let (jh_tx, jh_rx) = mpsc::channel();
     let (go_tx, go_rx) = mpsc::channel::<()>();
     let b = thread::spawn(move || {
+        // The handle is the output, awaited elsewhere.
+        #[allow(clippy::async_yields_async)]
         let jh = h.block_on(async { spawn(fut) });
         jh_tx.send((jh, thread::current().id())).unwrap();
         // Idle (no `block_on`) through the shutdown, then exits.
@@ -684,6 +686,8 @@ fn current_thread_shutdown_inside_block_on_cancels_before_it_returns() {
     let h = rt.handle().clone();
     let (dropped, fut) = probed_pending();
     let (gone, jh) = thread::spawn(move || {
+        // The handle is the output, awaited elsewhere.
+        #[allow(clippy::async_yields_async)]
         let jh = h.block_on(async move {
             let jh = spawn(fut);
             // The task runs (and parks) before the shutdown.
