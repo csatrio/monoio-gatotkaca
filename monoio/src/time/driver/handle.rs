@@ -164,7 +164,8 @@ impl Handle {
 
     /// Makes `handle` the current timer of this model thread (runtime B of a loom model), or
     /// none. The model clears it before it ends: the thread local outlives the model's objects.
-    #[cfg(loom)]
+    /// Test-only: a `--cfg loom` build of the lib as a dependency (the shim's models) has no caller.
+    #[cfg(all(test, loom))]
     pub(super) fn set_model_current(handle: Option<Handle>) {
         MODEL_CURRENT.with(|c| *c.borrow_mut() = handle);
     }

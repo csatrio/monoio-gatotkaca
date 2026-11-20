@@ -61,8 +61,10 @@ futures = "0.3.34"
 local-sync = "0.1.1"
 tempfile = "3.27.0"
 
-# model tests of the blocking pool (`src/blocking/loom_tests.rs`), with `--cfg loom`
-[target.'cfg(loom)'.dev-dependencies]
+# The `*::loom_tests` models, with `--cfg loom`. A normal (not dev-) dependency so that the lib also builds
+# under `--cfg loom` as a dependency: the tokio shim's own loom models (scripts/check/loom-miri.sh) build
+# the engine with the same flag. Without `--cfg loom` (every normal build) it is not in the tree.
+[target.'cfg(loom)'.dependencies]
 loom = { version = "0.7.2", features = ["futures"] }
 
 
