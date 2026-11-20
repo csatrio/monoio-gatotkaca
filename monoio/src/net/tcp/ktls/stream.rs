@@ -8,7 +8,8 @@
 //! stays empty unless rustls ever hands back plaintext during the handshake.)
 //!
 //! Control records (`TLS_GET_RECORD_TYPE` cmsg) on the plain read path:
-//! - alert close_notify → end of stream (reads return 0 from then on);
+//! - alert close_notify → end of stream (reads return 0 from then on); the TCP stream ending
+//!   without close_notify → `UnexpectedEof`, like rustls/tokio-rustls (a possible truncation);
 //! - user_canceled, and in TLS 1.2 any warning alert → ignored; every other alert →
 //!   `ConnectionAborted` (sticky: later reads fail the same way);
 //! - handshake messages: TLS 1.3 KeyUpdate → receive rekey (below); TLS 1.2 renegotiation
@@ -299,7 +300,8 @@ impl KtlsStream {
     /// Read plaintext into `buf` (tokio's `poll_read` on the unfilled part of a `ReadBuf`).
     ///
     /// `Ok(n)`: the first `n` bytes of `buf` are initialized application data; `Ok(0)` with a
-    /// non-empty `buf`: end of stream (close_notify, or the TCP stream ended without one).
+    /// non-empty `buf`: end of stream, only after the peer's close_notify. The TCP stream ending
+    /// without one fails with `UnexpectedEof` (as rustls/tokio-rustls do: a truncation).
     pub fn poll_read(
         &mut self,
         cx: &mut Context<'_>,
@@ -331,6 +333,12 @@ impl KtlsStream {
                 Err(e) => return Poll::Ready(Err(map_recv_error(e))),
             };
             if ty == RecordType::APPLICATION_DATA {
+                if n == 0 {
+                    // `buf` is non-empty and close_notify was not seen (`read_closed`): the TCP
+                    // stream ended without it, possibly mid-record. Like rustls/tokio-rustls, a
+                    // possible truncation attack, not a clean end of stream.
+                    return Poll::Ready(Err(unexpected_eof()));
+                }
                 if self.control_type.is_some() {
                     return Poll::Ready(Err(invalid("kTLS: truncated control record")));
                 }
@@ -777,6 +785,14 @@ fn map_recv_error(e: io::Error) -> io::Error {
         Some(libc::EMSGSIZE) => invalid("kTLS: record too large"),
         _ => e,
     }
+}
+
+/// The TCP stream ended before the peer's close_notify (rustls' wording).
+fn unexpected_eof() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        "kTLS: peer closed connection without sending TLS close_notify",
+    )
 }
 
 fn tls_err(e: rustls::Error) -> io::Error {
