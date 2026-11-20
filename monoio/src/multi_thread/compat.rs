@@ -841,13 +841,16 @@ impl Drop for LocalRing {
                 .is_none_or(|s| s.closed.load(Ordering::Acquire));
         if let Some(mut ring) = self.ring.take() {
             // May run in this thread's TLS destructors, where the ring's own thread-locals can
-            // be gone already: a failed sweep or drop leaks what is left of the ring.
-            let _ = catch_unwind(AssertUnwindSafe(move || {
-                if dead && !CURRENT.is_set() {
-                    ring.block_on(abort_all(tracked));
+            // be gone already: a failed sweep or drop leaks what is left of the ring. The ring
+            // stays outside the sweep's unwind, so a sweep that panics never drops it there.
+            if dead && !CURRENT.is_set() {
+                let swept = catch_unwind(AssertUnwindSafe(|| ring.block_on(abort_all(tracked))));
+                if swept.is_err() {
+                    std::mem::forget(ring);
+                    return;
                 }
-                drop(ring);
-            }));
+            }
+            let _ = catch_unwind(AssertUnwindSafe(move || drop(ring)));
         }
     }
 }
@@ -948,10 +951,21 @@ impl Drop for RingLease {
                 }
             }
         });
+        if closed && dead.is_none() {
+            // Not found: the shutdown ran on this thread inside this `block_on` (its
+            // `sweep_this_thread` took the entry) or TLS is going away. Swept all the same.
+            if let Some((ring, tracked)) = back.take() {
+                dead = Some(LocalRing {
+                    shared: Arc::downgrade(&self.shared),
+                    ring,
+                    tracked: tracked.unwrap_or_default(),
+                });
+            }
+        }
         if let Some(e) = dead {
             e.sweep();
         }
-        // Not found (the runtime shut down meanwhile, or TLS is going away): dropped here.
+        // Not found and still open (TLS is going away): dropped here.
         drop(back);
     }
 }
@@ -1256,14 +1270,14 @@ impl Handle {
 /// Abort the tasks of the current-thread runtime on this ring (inside its `block_on`, after it
 /// shut down): the aborts are local, so they are cancelled at their next poll on this ring,
 /// which keeps running while the `block_on` does. Spawns and adoptions after the shutdown are
-/// cancelled at once, so nothing is tracked after this.
+/// cancelled at once, so nothing new is tracked after this.
 fn abort_tracked() {
     let tasks = TRACKED.with(|t| std::mem::take(&mut *t.borrow_mut()));
     for t in &tasks {
         t.abort();
     }
-    // Dropped with `TRACKED` not borrowed (see `track`).
-    drop(tasks);
+    // Kept: if the `block_on` returns before they ran, its `RingLease` sweep waits for them.
+    TRACKED.with(|t| t.borrow_mut().extend(tasks));
 }
 
 /// Start the tasks queued for a current-thread runtime and register for more.

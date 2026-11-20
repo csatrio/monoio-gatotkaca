@@ -602,9 +602,14 @@ fn current_thread_shutdown_cancels_tasks_before_block_on_returns() {
         let (dropped, ready) = (dropped.clone(), ready.clone());
         thread::spawn(move || {
             h.block_on(async move {
-                jh_tx.send(spawn(fut)).unwrap();
-                // Ready only once polled after `ready` is set; no wake of its own.
+                let mut jh = Some(spawn(fut));
+                // Ready only once polled after `ready` is set; no wake of its own. The handle
+                // goes out at the first poll, so `ready` is set only after that poll.
                 std::future::poll_fn(|_| {
+                    if let Some(jh) = jh.take() {
+                        jh_tx.send(jh).unwrap();
+                        return std::task::Poll::Pending;
+                    }
                     if ready.load(Ordering::SeqCst) {
                         std::task::Poll::Ready(())
                     } else {
