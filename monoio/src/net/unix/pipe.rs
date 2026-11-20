@@ -2,7 +2,7 @@ use std::{
     future::Future,
     io,
     os::{
-        fd::{AsRawFd, FromRawFd, IntoRawFd},
+        fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd},
         unix::prelude::RawFd,
     },
     process::Stdio,
@@ -139,10 +139,36 @@ impl AsRawFd for Pipe {
 }
 
 impl From<Pipe> for Stdio {
-    #[inline]
+    /// Hands the pipe end to a child process.
+    ///
+    /// The fd moves into the `Stdio` as [`Pipe::try_into_raw_fd`] gives it out. While an op
+    /// dropped in flight still holds the fd, the `Stdio` gets a duplicate of it
+    /// (`F_DUPFD_CLOEXEC`) instead, and the original is closed once the runtime reaped that op's
+    /// final completion; the child sees the same pipe either way.
+    ///
+    /// # Panics
+    /// Only if that duplicate cannot be made (the process is out of file descriptors).
     fn from(pipe: Pipe) -> Self {
-        let rawfd = pipe.fd.try_unwrap().unwrap();
-        unsafe { Stdio::from_raw_fd(rawfd) }
+        let fd = match pipe.try_into_raw_fd() {
+            // SAFETY: `try_into_raw_fd` gave out the last handle: the fd is open, nothing else
+            // in the engine names it any more (its readiness polls and fixed slot were
+            // released), and the caller owns it, so the `OwnedFd` may close it.
+            Ok(fd) => unsafe { OwnedFd::from_raw_fd(fd) },
+            Err(pipe) => {
+                // SAFETY: `pipe` keeps its fd open for this call (it is not direct-only: a `Pipe`
+                // always has a raw fd); `fcntl` takes no memory.
+                let dup = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+                if dup < 0 {
+                    panic!(
+                        "could not duplicate the pipe fd for Stdio: {}",
+                        io::Error::last_os_error()
+                    );
+                }
+                // SAFETY: `dup` is a new fd that only this `OwnedFd` refers to.
+                unsafe { OwnedFd::from_raw_fd(dup) }
+            }
+        };
+        Stdio::from(fd)
     }
 }
 
@@ -169,5 +195,57 @@ impl AsyncReadRent for Pipe {
                 Err((e, buf)) => (Err(e), buf),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use super::*;
+    use crate::{IoUringDriver, RuntimeBuilder};
+
+    /// #72: a pipe end whose fd an op dropped in flight still holds converts into a `Stdio`
+    /// (it used to panic), and the child uses the same pipe.
+    #[test]
+    fn stdio_from_pipe_with_an_op_in_flight() {
+        let mut rt = RuntimeBuilder::<IoUringDriver>::new().build().unwrap();
+        let out = rt.block_on(async {
+            // A read on an empty pipe never completes by itself: dropped in flight, its op keeps
+            // a handle to the read end's fd until the runtime reaps its cancellation.
+            let (mut rx, _tx) = new_pipe().unwrap();
+            {
+                let mut read = std::pin::pin!(rx.read(Vec::with_capacity(8)));
+                assert!(futures::poll!(read.as_mut()).is_pending());
+            }
+            let status = Command::new("true")
+                .stdin(Stdio::from(rx))
+                .status()
+                .unwrap();
+            assert!(status.success());
+
+            // The child writes into the write end of a pipe whose fd is still held; the reader
+            // sees EOF once the held handle (the last write-end fd) closes too.
+            let (mut rx, tx) = new_pipe().unwrap();
+            let held = tx.fd.clone();
+            let status = Command::new("sh")
+                .args(["-c", "printf hello"])
+                .stdout(Stdio::from(tx))
+                .status()
+                .unwrap();
+            assert!(status.success());
+            // The held fd is closed through the ring: read asynchronously, so the runtime runs.
+            drop(held);
+            let mut out = Vec::new();
+            loop {
+                let (res, buf) = rx.read(Vec::with_capacity(64)).await;
+                if res.unwrap() == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf);
+            }
+            String::from_utf8(out).unwrap()
+        });
+        assert_eq!(out, "hello");
     }
 }
