@@ -576,6 +576,9 @@ pub(crate) struct UringInner {
     /// The shutdown drain hit its deadline with ops still in flight: `final_drain` does not
     /// wait for them again.
     drain_timed_out: bool,
+    // When the runtime's drop started waiting for the ops marked to finish
+    // (`finish_marked_ops`): the drain's wait for them ends at the same deadline.
+    shutdown_since: Option<std::time::Instant>,
 }
 
 // When dropping the driver, all in-flight operations must have completed. This
@@ -610,6 +613,7 @@ impl IoUringDriver {
             deferred: Vec::new(),
             runtime_id: crate::builder::BUILD_THREAD_ID.with(|id| *id),
             drain_timed_out: false,
+            shutdown_since: None,
             doorbells: Default::default(),
         }));
 
@@ -666,6 +670,7 @@ impl IoUringDriver {
             deferred: Vec::new(),
             runtime_id: crate::builder::BUILD_THREAD_ID.with(|id| *id),
             drain_timed_out: false,
+            shutdown_since: None,
             doorbells: Default::default(),
         }));
 
@@ -934,9 +939,12 @@ impl Driver for IoUringDriver {
     fn finish_marked_ops(&self) {
         let start = std::time::Instant::now();
         loop {
-            // SAFETY: called by the runtime's drop with the runtime entered and nothing of the
-            // driver borrowed; the reap below wakes tasks (queued, never run) as `park` does.
+            // SAFETY: called by the runtime's drop with the runtime entered, from no code of the
+            // driver, so no other borrow of its state is alive. As in `park`, the reap below
+            // runs wakers under this borrow (they only queue tasks, which never run); deferred
+            // drops are left to the drain.
             let inner = unsafe { &mut *self.inner.get() };
+            inner.shutdown_since.get_or_insert(start);
             let (_, finish) = inner.in_flight();
             if finish == 0 || start.elapsed() >= SHUTDOWN_FINISH_WAIT {
                 return;
@@ -2140,7 +2148,13 @@ impl UringInner {
     }
 
     fn shutdown_inner(this: &Rc<UnsafeCell<UringInner>>) {
-        let start = std::time::Instant::now();
+        // The marked ops had their time from the start of `finish_marked_ops` (the runtime's
+        // drop), if it ran: one deadline for both waits.
+        let start = {
+            // SAFETY: as below, nothing else borrows the driver state here.
+            let inner = unsafe { &*this.get() };
+            inner.shutdown_since.unwrap_or_else(std::time::Instant::now)
+        };
         // Wakers of in-flight ops marked to finish: kept (with their tasks) until those finish.
         let mut held = Vec::new();
         let mut wakers = Vec::new();

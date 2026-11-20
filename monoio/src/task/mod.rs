@@ -13,7 +13,7 @@ use self::core::{Cell, Header};
 
 mod harness;
 use self::harness::Harness;
-pub(crate) use self::harness::{drop_wakes_of, flush_dropped_wakes};
+pub(crate) use self::harness::{drop_wakes_of, flush_dropped_wakes, tls_alive};
 
 mod join;
 #[allow(unreachable_pub)] // https://github.com/rust-lang/rust/issues/57411

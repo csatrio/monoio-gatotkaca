@@ -111,6 +111,8 @@ impl State {
     pub(super) fn transition_to_running(&self) -> TransitionToRunning {
         self.fetch_update_action(|mut curr| {
             if curr.is_complete() {
+                // Only a shutdown completes a task that still has a notification.
+                debug_assert!(curr.is_cancelled());
                 return (TransitionToRunning::Failed, None);
             }
             debug_assert!(curr.is_notified());

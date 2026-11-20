@@ -385,9 +385,12 @@ where
     }
 
     /// A `Task` of this task that does not own a reference: only to be borrowed (it must not be
-    /// dropped, see `ManuallyDrop`).
+    /// dropped, see `ManuallyDrop`), while the caller holds a reference of its own.
     fn get_new_task_ref(&self) -> mem::ManuallyDrop<Task<S>> {
-        // SAFETY: wrapped in `ManuallyDrop`, the `Task` never drops the reference it does not own.
+        // SAFETY: wrapped in `ManuallyDrop`, the `Task` never drops the reference it does not
+        // own. The pointer stays valid while it is borrowed because the caller holds a
+        // reference for that long (in `poll`: the notification being run, released only after
+        // `poll` returns).
         mem::ManuallyDrop::new(unsafe { Task::from_raw(self.cell.cast()) })
     }
 
@@ -439,6 +442,12 @@ pub(crate) fn drop_wakes_of<R>(owner: usize, f: impl FnOnce() -> R) -> R {
 thread_local! {
     /// Task references whose wakes were dropped, see [`drop_wakes_of`].
     static DROPPED_WAKES: std::cell::RefCell<Vec<Waker>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether this thread's deferred-wake list is still there (`false` while thread-local storage
+/// is destroyed), see `driver::ring::can_enter`.
+pub(crate) fn tls_alive() -> bool {
+    DROPPED_WAKES.try_with(|_| ()).is_ok()
 }
 
 fn defer_waker_drop(waker: Waker) {

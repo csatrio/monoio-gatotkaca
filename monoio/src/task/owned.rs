@@ -69,12 +69,11 @@ impl<S: 'static> OwnedTasks<S> {
         let list = unsafe { &mut *self.list.get() };
         // A task's index names a slot of its owner's list; `CURRENT` is the owner whenever one
         // of its tasks completes. Checked anyway: a wrong list must not lose another task.
+        // (Unreachable: owner ids are per runtime and every bind uses the owner's context. A
+        // mismatch keeps the reference, the task is not freed: no panic inside `poll`.)
         match list.get(idx) {
             Some(t) if t.ptr_eq(task) => {}
-            _ => {
-                debug_assert!(false, "task completed outside its owner runtime");
-                return None;
-            }
+            _ => return None,
         }
         let entry = list.swap_remove(idx);
         if let Some(moved) = list.get(idx) {
@@ -84,16 +83,17 @@ impl<S: 'static> OwnedTasks<S> {
         Some(entry)
     }
 
-    /// Close the list (later binds fail) and take every task out of it, each with the list's
-    /// reference.
-    pub(crate) fn close_and_take(&self) -> Vec<Task<S>> {
+    /// Close the list: later binds fail.
+    pub(crate) fn close(&self) {
         self.closed.set(true);
-        // SAFETY: as in `bind`; the vector is moved out before any task is touched.
-        let tasks = std::mem::take(unsafe { &mut *self.list.get() });
-        for t in &tasks {
-            t.header().owned_idx.set(NOT_OWNED);
-        }
-        tasks
+    }
+
+    /// Take a task out of the list, with the list's reference.
+    pub(crate) fn pop(&self) -> Option<Task<S>> {
+        // SAFETY: as in `bind`; `pop` drops nothing.
+        let task = unsafe { &mut *self.list.get() }.pop()?;
+        task.header().owned_idx.set(NOT_OWNED);
+        Some(task)
     }
 
     /// Number of bound tasks.
@@ -166,9 +166,11 @@ mod tests {
         assert!(owned.remove(&tasks[0].0).is_none());
         drop(owned.remove(&tasks[2].0).unwrap());
         assert_eq!(tasks[1].0.header().owned_idx.get(), 0);
-        let rest = owned.close_and_take();
-        assert_eq!(rest.len(), 1);
+        owned.close();
         assert!(!owned.bind(&tasks[0].0), "closed");
+        let rest = owned.pop().unwrap();
+        assert!(owned.pop().is_none());
+        assert_eq!(rest.header().owned_idx.get(), NOT_OWNED);
         drop(rest);
         drop(tasks);
         // Every future dropped exactly once (with its last reference: nothing ran here).
@@ -192,7 +194,8 @@ mod tests {
         drop(owned.remove(&done).unwrap());
         done.run();
         assert_eq!(poll_join(&mut h2).map(|r| r.unwrap()), Poll::Ready(2));
-        for t in owned.close_and_take() {
+        owned.close();
+        while let Some(t) = owned.pop() {
             t.shutdown();
         }
         assert_eq!(*log.borrow(), [2, 1], "future dropped by the shutdown");

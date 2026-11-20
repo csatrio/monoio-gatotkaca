@@ -151,6 +151,8 @@ unsafe fn cancel_unpolled<T: Future, S: Schedule>(ptr: NonNull<Header>) {
 }
 
 unsafe fn shutdown<T: Future, S: Schedule>(ptr: NonNull<Header>) {
+    // SAFETY: `ptr` is a task of this vtable's `T` and `S`; the caller's contract is
+    // `RawTask::shutdown`'s.
     let harness = Harness::<T, S>::from_raw(ptr);
     harness.shutdown();
 }

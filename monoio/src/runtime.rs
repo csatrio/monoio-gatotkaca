@@ -122,7 +122,10 @@ impl Context {
     /// here, on the owner thread, and their `JoinHandle`s resolve to a cancelled `JoinError`.
     /// Tasks spawned meanwhile (by a future's drop) are cancelled as they are bound.
     pub(crate) fn shutdown_tasks(&self) {
-        for task in self.owned.close_and_take() {
+        self.owned.close();
+        // One at a time: if a shutdown panics (a drop outside its catch), the tasks not reached
+        // stay in the list, and `Context`'s drop shuts them down, here on the owner thread.
+        while let Some(task) = self.owned.pop() {
             task.shutdown();
         }
     }
@@ -378,12 +381,21 @@ impl<D> Runtime<D> {
 
         self.driver.with(|| {
             CURRENT.set(&self.context, || {
+                // SAFETY: `join` stays in this frame (pinned below), and `_main_guard` shuts the
+                // task down before the frame ends on an unwind; otherwise `block_on` returns only
+                // once the task completed.
                 #[cfg(feature = "sync")]
                 let join = unsafe { spawn_without_static(future) };
                 #[cfg(not(feature = "sync"))]
                 let join = future;
 
                 let mut join = std::pin::pin!(join);
+                // The main future may borrow from the caller's frame: if a panic leaves
+                // `block_on` (a park hook, a waker that panics in the reap), it is dropped here,
+                // during the unwind, while those borrows are alive. Declared after `join`, so
+                // dropped before it (the handle's reference keeps the task alive).
+                #[cfg(feature = "sync")]
+                let _main_guard = join.as_ref().get_ref().shutdown_on_unwind();
                 set_poll();
                 let coop = self.context.coop_budget;
                 let lifo = self.context.lifo_slot;
@@ -611,6 +623,14 @@ where
     join
 }
 
+/// `block_on`'s main future as a task of this runtime. It is not bound to the owned-task list:
+/// it may borrow from `block_on`'s caller, so it must never outlive that frame, which a drop by
+/// `Runtime`'s drop could. `block_on` completes it, or shuts it down in place on an unwind
+/// (`JoinHandle::shutdown_on_unwind`).
+///
+/// # Safety
+/// The caller keeps the returned `JoinHandle` (and so the future) within the frame the future
+/// borrows from, and shuts the task down before that frame ends if it is not complete.
 #[cfg(feature = "sync")]
 unsafe fn spawn_without_static<T>(future: T) -> JoinHandle<T::Output>
 where
@@ -624,7 +644,7 @@ where
     );
 
     CURRENT.with(|ctx| {
-        ctx.bind(task);
+        ctx.tasks.push(task);
         metric!(ctx.stats.with(|s| s.tasks_spawned += 1));
     });
     join

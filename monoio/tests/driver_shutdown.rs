@@ -730,6 +730,8 @@ fn spawn_and_panic_during_shutdown() {
             (a, b)
         });
         drop(rt);
+        // Finished, so the waits below cannot hang if this regresses.
+        assert!(spawner.is_finished() && panicker.is_finished());
         assert!(futures::executor::block_on(spawner)
             .unwrap_err()
             .is_cancelled());
@@ -756,11 +758,21 @@ fn spawn_and_panic_during_shutdown() {
 fn runtime_dropped_inside_another_runtime() {
     let _serial = serial();
     on_thread(|| {
+        /// Spawns from its drop: the task lands on whichever runtime is current then.
+        struct SpawnOnDrop(std::sync::Arc<Mutex<Option<monoio::task::JoinHandle<u8>>>>);
+        impl Drop for SpawnOnDrop {
+            fn drop(&mut self) {
+                *self.0.lock().unwrap() = Some(monoio::spawn(async { 1 }));
+            }
+        }
+        let late = std::sync::Arc::new(Mutex::new(None));
         let mut inner = build();
         let (probe, dropped_on) = DropProbe::new();
+        let spawner = SpawnOnDrop(late.clone());
         let handle = inner.block_on(async {
             let h = monoio::spawn(async move {
                 let _probe = probe;
+                let _spawner = spawner;
                 std::future::pending::<()>().await;
             });
             monoio::time::sleep(Duration::from_millis(5)).await;
@@ -772,10 +784,107 @@ fn runtime_dropped_inside_another_runtime() {
             drop(inner);
             assert!(dropped_on.lock().unwrap().is_some());
             assert!(handle.await.unwrap_err().is_cancelled());
+            // Spawned during the inner runtime's shutdown, with the inner runtime current: it
+            // is cancelled, not run by the outer one.
+            let late = late
+                .lock()
+                .unwrap()
+                .take()
+                .expect("spawned during the drop");
+            assert!(late.await.unwrap_err().is_cancelled());
             other.await.unwrap()
         });
         assert_eq!(n, 7);
     });
+}
+
+/// 7h. A panic leaving `block_on` (here from an `on_thread_park` hook) drops the main future
+///     during the unwind, while the caller's locals it borrows are alive: never later, in the
+///     runtime's drop (the main future is not `'static`).
+#[cfg(feature = "sync")]
+#[test]
+fn block_on_unwind_drops_main_future_in_place() {
+    struct Local(std::sync::Arc<Mutex<Vec<&'static str>>>);
+    impl Drop for Local {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().push("caller's local dropped");
+        }
+    }
+    struct Borrowing<'a>(&'a Local);
+    impl Drop for Borrowing<'_> {
+        fn drop(&mut self) {
+            // Reads the borrow: after the local's drop this would be a use after scope.
+            self.0 .0.lock().unwrap().push("main future dropped");
+        }
+    }
+    let _serial = serial();
+    on_thread(|| {
+        let log = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let mut rt = RuntimeBuilder::<IoUringDriver>::new()
+            .enable_timer()
+            .on_thread_park(|| panic!("park hook panics"))
+            .build()
+            .unwrap();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let local = Local(log.clone());
+            rt.block_on(async {
+                let _b = Borrowing(&local);
+                std::future::pending::<()>().await;
+            });
+        }));
+        assert!(res.is_err(), "the park hook panics");
+        log.lock().unwrap().push("block_on unwound");
+        drop(rt);
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                "main future dropped",
+                "caller's local dropped",
+                "block_on unwound"
+            ]
+        );
+    });
+}
+
+/// 7i. A runtime kept in a thread local, dropped when its thread exits: its parked task's
+///     `JoinHandle` (on another thread) still resolves cancelled, the future is dropped on the
+///     runtime's thread, and the thread exits without a panic or abort.
+#[cfg(feature = "sync")]
+#[test]
+fn runtime_in_thread_local_dropped_at_thread_exit() {
+    thread_local! {
+        static RT: std::cell::RefCell<Option<Runtime<TimeDriver<IoUringDriver>>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let _serial = serial();
+    let slot = std::sync::Arc::new(Mutex::new(None));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let owner = {
+        let slot = slot.clone();
+        std::thread::spawn(move || {
+            let mut rt = build();
+            let (probe, dropped_on) = DropProbe::new();
+            let handle = rt.block_on(async {
+                let h = monoio::spawn(async move {
+                    let _probe = probe;
+                    park_waker_in(slot).await;
+                });
+                monoio::time::sleep(Duration::from_millis(5)).await;
+                h
+            });
+            tx.send((handle, dropped_on)).unwrap();
+            RT.with(|r| *r.borrow_mut() = Some(rt));
+            std::thread::current().id()
+        })
+    };
+    let (handle, dropped_on) = recv_within(&rx, 10, "handle");
+    let owner_id = owner.join().expect("the thread exits cleanly");
+    assert_eq!(*dropped_on.lock().unwrap(), Some(owner_id));
+    assert!(handle.is_finished());
+    assert!(futures::executor::block_on(handle)
+        .unwrap_err()
+        .is_cancelled());
+    drop(slot.lock().unwrap().take());
 }
 
 /// 8. I2, and the thread-keyed tables (ring registry, remote waker senders): two runtimes on

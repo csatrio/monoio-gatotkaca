@@ -59,12 +59,13 @@ pub(crate) fn current_ring() -> RingId {
     CURRENT_RING.try_with(Cell::get).unwrap_or(NO_RING)
 }
 
-/// Whether [`enter`] (and the runtime's own scoped thread-local) can still be used on this
-/// thread: `false` while its thread-local storage is being destroyed.
+/// Whether this thread's thread-local storage is still usable for a runtime's drop to enter
+/// the runtime: `false` once it is being destroyed (a runtime kept in a thread local). The keys
+/// [`enter`] sets have no destructor (their `try_with` always succeeds), so this probes keys
+/// that do and that the shutdown uses: this module's ring list and the task module's deferred
+/// wakes. Best effort: other keys may be gone already.
 pub(crate) fn can_enter() -> bool {
-    CURRENT_RING.try_with(|_| ()).is_ok()
-        && CURRENT.is_accessible()
-        && crate::runtime::CURRENT.is_accessible()
+    RINGS.try_with(|_| ()).is_ok() && crate::task::tls_alive()
 }
 
 /// Run `f` with `inner` as the current driver of ring `id` (`IoUringDriver::with`).
