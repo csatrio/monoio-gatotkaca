@@ -5,9 +5,10 @@
 # stable (checked: `cargo check --workspace` with each added on top of the list). Left out on purpose:
 #   unstable              nightly-only, does not compile on stable;
 #   tls-rustls-aws-lc-rs  alternative crypto provider to tls-rustls-ring (pick one).
+#   test-util is IN the list: monoio/tests/time_pause.rs and time/clock.rs unit tests need it.
 # Not listed because they are implied or default: async-cancel, macros, utils (default), tls-rustls,
 # min-kernel-6-1 and 6-7 (implied by min-kernel-6-13).
-GK_FEATURES="${GK_FEATURES-metrics,sync,splice,mkdirat,unlinkat,renameat,symlinkat,signal,signal-termination,zero-copy,udp-zc,debug,min-kernel-6-13,tls-rustls-ring,ktls}"
+GK_FEATURES="${GK_FEATURES-metrics,sync,splice,mkdirat,unlinkat,renameat,symlinkat,signal,signal-termination,zero-copy,udp-zc,debug,min-kernel-6-13,tls-rustls-ring,ktls,test-util}"
 GK_FEATURE_ARGS=(); [ -n "$GK_FEATURES" ] && GK_FEATURE_ARGS=(--features "$GK_FEATURES")
 
 # Extra arguments for `cargo test` (after the workspace flags).

@@ -22,16 +22,30 @@ GK_SHIM_TIME_MIN="${GK_SHIM_TIME_MIN:-time_sleep:9 time_timeout:2 time_interval:
 # The same for the shim's task/runtime tests (SH-RT): "<file>:<tests that run, ignored ones excluded>".
 GK_SHIM_RT_MIN="${GK_SHIM_RT_MIN:-rt_smoke:2 rt_blocking_shim:4 rt_local:6 rt_local_shim:6 rt_handle:6 task_abort:8 task_blocking:9 task_id:12 task_join_set:19 task_local:6 task_local_set:18 task_shim:22 task_yield_now:2}"
 GK_SHIM_MACROS_MIN="${GK_SHIM_MACROS_MIN:-macros_select:32 macros_join:14 macros_try_join:15 macros_pin:1 macros_test:7 macros_rename_test:3 macros_flavor:8}"
+# The engine's test files that only build with a feature (a feature slip must not give "0 passed"):
+# "<file>:<tests it has>". time_pause needs test-util (in GK_FEATURES); update when it gains tests.
+GK_ENGINE_MIN="${GK_ENGINE_MIN:-time_pause:23}"
 
 run_tests() {
   local rc=0 log
-  cargo test --workspace --no-fail-fast "${GK_FEATURE_ARGS[@]}" "${GK_TEST_EXTRA[@]}" "$@" || rc=1
-
   log="$(mktemp)"
+  cargo test --workspace --no-fail-fast "${GK_FEATURE_ARGS[@]}" "${GK_TEST_EXTRA[@]}" "$@" 2>&1 | tee "$log"
+  [ "${PIPESTATUS[0]}" = 0 ] || rc=1
+  local n entry file min
+  for entry in $GK_ENGINE_MIN; do
+    file="${entry%%:*}" min="${entry##*:}"
+    n="$(awk -v f="Running tests/$file.rs" 'index($0, f) {s=1} s && /^test result:/ {
+             for (i=1;i<=NF;i++) if ($i ~ /^passed;?$/) { print $(i-1); exit } }' "$log")"
+    if [ -z "$n" ] || [ "$n" -lt "$min" ]; then
+      gk_fail "engine: tests/$file.rs ran ${n:-no} tests (expected >= $min)"; rc=1
+    else
+      gk_ok "engine: tests/$file.rs ran $n tests"
+    fi
+  done
+  : > "$log"
   cargo test -p tokio -p tokio-macros --no-fail-fast --features "$GK_SHIM_TEST_FEATURES" 2>&1 | tee "$log"
   [ "${PIPESTATUS[0]}" = 0 ] || rc=1
   # The libtest summary that follows "Running tests/<file>.rs".
-  local n entry file min
   for entry in "vendored_smoke:$GK_SHIM_SMOKE_MIN" $GK_SHIM_NET_MIN $GK_SHIM_FS_MIN $GK_SHIM_SIGNAL_MIN $GK_SHIM_TIME_MIN $GK_SHIM_RT_MIN $GK_SHIM_MACROS_MIN; do
     file="${entry%%:*}" min="${entry##*:}"
     n="$(awk -v f="Running tests/$file.rs" 'index($0, f) {s=1} s && /^test result:/ {
