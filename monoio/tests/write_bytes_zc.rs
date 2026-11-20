@@ -15,7 +15,7 @@ use std::{
     net::{SocketAddr, TcpStream as StdTcpStream},
     os::fd::AsRawFd,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc,
     },
     time::{Duration, Instant},
@@ -79,13 +79,59 @@ fn set_int_opt(fd: i32, level: i32, opt: i32, val: i32) {
     assert_eq!(rc, 0, "setsockopt: {}", std::io::Error::last_os_error());
 }
 
+/// The owner of a `Bytes` of `MIB` bytes that start at a chosen offset into a page (the
+/// payload's page layout decides how TCP segments it into skbs, see test 6a). When dropped it
+/// sets `dropped` and records the process-wide notification count in `notifs_at_drop`.
+struct PlacedOwner {
+    buf: Vec<u8>,
+    start: usize,
+    dropped: Arc<AtomicBool>,
+    notifs_at_drop: Arc<AtomicU64>,
+}
+
+impl AsRef<[u8]> for PlacedOwner {
+    fn as_ref(&self) -> &[u8] {
+        &self.buf[self.start..self.start + MIB]
+    }
+}
+
+impl Drop for PlacedOwner {
+    fn drop(&mut self) {
+        self.notifs_at_drop
+            .store(monoio::zero_copy_usage().notifications, Ordering::SeqCst);
+        self.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+/// `payload(MIB)` in a `Bytes` that starts at `page_offset` into a page; its owner's flags.
+fn tracked_at(page_offset: usize) -> (Bytes, Arc<AtomicBool>, Arc<AtomicU64>) {
+    let mut buf = vec![0; MIB + 4096];
+    let start = (page_offset + 4096 - buf.as_ptr() as usize % 4096) % 4096;
+    buf[start..start + MIB].copy_from_slice(&payload(MIB));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let notifs_at_drop = Arc::new(AtomicU64::new(0));
+    let bytes = Bytes::from_owner(PlacedOwner {
+        buf,
+        start,
+        dropped: dropped.clone(),
+        notifs_at_drop: notifs_at_drop.clone(),
+    });
+    assert_eq!(bytes.as_ptr() as usize % 4096, page_offset);
+    (bytes, dropped, notifs_at_drop)
+}
+
 /// A connected loopback pair: the sender (a blocking std socket, to be handed to a runtime
 /// with `TcpStream::from_std`) with `SO_SNDBUF = sndbuf`, and the peer (blocking std socket)
 /// accepted from a listener with a tiny `SO_RCVBUF` (set before `listen`, so the window scale
 /// and the window are small from the handshake on).
 fn slow_pair(sndbuf: i32) -> (StdTcpStream, StdTcpStream) {
+    pair(sndbuf, 4096)
+}
+
+/// As [`slow_pair`], with the peer's `SO_RCVBUF = rcvbuf`.
+fn pair(sndbuf: i32, rcvbuf: usize) -> (StdTcpStream, StdTcpStream) {
     let listener = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
-    listener.set_recv_buffer_size(4096).unwrap();
+    listener.set_recv_buffer_size(rcvbuf).unwrap();
     listener
         .bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into())
         .unwrap();
@@ -433,20 +479,39 @@ fn timer_runtime() -> monoio::Runtime<monoio::time::TimeDriver<IoUringDriver>> {
 }
 
 /// 6a. The runtime is dropped while the sends are in flight; the peer starts reading 300 ms
-///     into the drop. The shutdown drain waits for the notifications (within its deadline),
-///     then drops the owner; the drop does not hang; the future left unresolved returns `Err`
-///     afterwards; the peer receives a prefix-correct stream and EOF.
-#[test]
-fn runtime_drop_drains_send() {
-    bounded(Duration::from_secs(30), || {
-        let (client, peer) = slow_pair(64 * 1024);
+///     into the drop. The shutdown drain keeps the owner until the notifications came, and
+///     drops it after them (within the drain's deadline, `SHUTDOWN_CANCEL_WAIT` = 2 s); the
+///     drop does not hang; the future left unresolved returns `Err` afterwards; the peer
+///     receives a prefix-correct stream and EOF.
+///
+///     What the kernel guarantees, and so what this test may assume (#1383): the notification
+///     of a `SEND_ZC` comes once every skb that references the payload's pages is freed, which
+///     for TCP is once the bytes were acked; the socket closing does not release them early.
+///     So the drain can only see it within its deadline if the late reader drains the sender's
+///     queue fast. With the 4 KiB peer receive buffer of [`slow_pair`] it does not, whenever
+///     the payload starts past the middle of a page: the 2 KiB segments then each straddle a
+///     page boundary, pin two pages and are charged their page-aligned size (8 KiB of
+///     truesize, the zero-copy rule) to the peer's 8 KiB receive buffer; the peer prunes and
+///     drops them (`TcpExtRcvPruned`, `TCPRcvQDrop`) and TCP recovers by retransmit timeouts
+///     with backoff: the notification came 4.1-4.3 s after the reader started, the drain had
+///     given up at 2 s and leaked the op (test 6b's case). glibc places a 1 MiB block at page
+///     offset 0x10 when it mmaps it and anywhere when it comes from the heap (0xce0 in
+///     #1383), so the old test passed or failed with the allocator's mmap threshold. Hence
+///     the peer here gets 32 KiB: enough that no segment is dropped at any page offset, and
+///     still small enough that the queue cannot drain into it before the reader starts (at
+///     256 KiB the notification came after 44 ms, before any read). And the test runs at both
+///     page layouts: 0x10 (an mmapped block) and 0xce0 (#1383's heap block).
+fn drop_drains_send(page_offset: usize) {
+    bounded(Duration::from_secs(30), move || {
+        let (client, peer) = pair(64 * 1024, 32 * 1024);
         let data = payload(MIB);
-        let (bytes, dropped) = tracked(data.clone());
+        let (bytes, dropped, notifs_at_drop) = tracked_at(page_offset);
         let mut rt = timer_runtime();
         let (pending, n) = send_then_leave(&mut rt, client, bytes, &dropped);
         assert!(!dropped.load(Ordering::SeqCst));
 
         let rx = read_to_eof_on_thread(peer, Duration::from_millis(300));
+        let notifs_before = monoio::zero_copy_usage().notifications;
         let start = Instant::now();
         drop(rt);
         let took = start.elapsed();
@@ -455,6 +520,15 @@ fn runtime_drop_drains_send() {
             "owner not dropped by the runtime drop (took {took:?})"
         );
         assert!(took < Duration::from_secs(5), "runtime drop took {took:?}");
+        // Both sends hold the owner: it went after both notifications, not before. (The count
+        // is process-wide: tests running beside this one can only raise it.)
+        let notifs = notifs_at_drop.load(Ordering::SeqCst) - notifs_before;
+        assert!(notifs >= 2, "owner dropped after {notifs} notifications");
+        // The reader started 300 ms in: the notifications could not come before it.
+        assert!(
+            took >= Duration::from_millis(250),
+            "runtime drop took {took:?}"
+        );
 
         let res = pending
             .now_or_never()
@@ -469,6 +543,18 @@ fn runtime_drop_drains_send() {
         assert_eq!(received[n..], data[..received.len() - n]);
         eprintln!("runtime drop with a late reader took {took:?}, n = {n}, pending: {res:?}");
     });
+}
+
+/// 6a at page offset 0x10, where glibc puts an mmapped 1 MiB block.
+#[test]
+fn runtime_drop_drains_send() {
+    drop_drains_send(0x10);
+}
+
+/// 6a at page offset 0xce0, where glibc put #1383's heap block: each segment straddles pages.
+#[test]
+fn runtime_drop_drains_send_straddling() {
+    drop_drains_send(0xce0);
 }
 
 /// 6b. As 6a, but the peer never reads: the notification cannot come, so the drain gives up at
