@@ -17,13 +17,21 @@
 //!    (a WebSocket header) are written first, in order.
 //! 2. **Buffer lifetime.** The op owns its `Bytes` until the notification CQE (engine E23): dropping
 //!    the stream, the caller's future, or the runtime never frees memory the kernel still reads.
+//!    Dropping the stream cancels a send that has no result yet (one waiting for socket buffer
+//!    space would otherwise keep the socket open through its duplicate fd); a send that has its
+//!    result keeps the socket open until its notification, so the FIN (or an `SO_LINGER(0)` RST)
+//!    leaves after the peer acknowledged those bytes. After the first zero-copy send the stream
+//!    holds a second fd (the duplicate the ring ops use) for its life.
 //! 3. **AsyncWrite contract.** A submitted send is recorded as in flight. `poll_write` returns
 //!    `Pending` until its send result; the next `poll_write`/`poll_write_vectored` (which must offer
 //!    the same bytes first, as every retrying writer does) reports that result and never submits it
 //!    again. `poll_flush` and `poll_shutdown` wait for the result first (keeping it for that report),
 //!    so a FIN never overtakes the send. A caller that drops its write future leaves the op recorded
 //!    in the stream: the next write completes it first. A caller that offers other bytes after
-//!    `Pending` gets an error (the lent bytes went out; the stream no longer matches its view).
+//!    `Pending` gets an error (the lent bytes went out; the stream no longer matches its view); an
+//!    empty write meanwhile returns `Ok(0)`. A send that fails sent nothing, so the retry goes
+//!    through `writev` instead (which reports the real error, if any); `EOPNOTSUPP`/`EINVAL` also
+//!    stop lending on that stream (silent fallback).
 //! 4. **Bounded registry.** At most [`MAX_LENT`] entries; the oldest is evicted. An entry is removed
 //!    once its last byte was sent zero-copy, or once its tail is too short for zero-copy (it then goes
 //!    out through `writev`), and all of them when the stream is dropped. A lender whose stream is gone
@@ -45,7 +53,7 @@ use std::future::Future;
 use std::io::{self, IoSlice};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::task::{ready, Context, Poll};
 
@@ -59,6 +67,9 @@ pub const ZC_MIN_LEN: usize = monoio::net::ZC_MIN_LEN;
 
 /// Most lent buffers a stream keeps; lending one more evicts the oldest.
 pub const MAX_LENT: usize = 8;
+
+/// Longest single zero-copy send (the SQE length is a `u32`; page-aligned below 2 GiB).
+const MAX_ZC_LEN: usize = (i32::MAX as usize) & !4095;
 
 /// Zero-copy sends on a [`TcpStream`].
 pub trait TcpStreamZcExt {
@@ -163,6 +174,9 @@ pub fn zc_stats() -> Option<ZcStats> {
 pub(crate) struct Lent {
     count: AtomicUsize,
     entries: Mutex<VecDeque<Bytes>>,
+    /// Zero-copy does not work on this socket (`EOPNOTSUPP`/`EINVAL` from `SEND_ZC`, or no
+    /// duplicate fd): lending is refused from now on.
+    disabled: AtomicBool,
 }
 
 /// Where a run of bytes lies in the lent buffers.
@@ -180,6 +194,7 @@ impl Lent {
         Lent {
             count: AtomicUsize::new(0),
             entries: Mutex::new(VecDeque::new()),
+            disabled: AtomicBool::new(false),
         }
     }
 
@@ -194,9 +209,27 @@ impl Lent {
         self.count.load(Ordering::Acquire) != 0
     }
 
+    /// Refuses lending from now on and drops what is lent.
+    pub(crate) fn disable(&self) {
+        self.disabled.store(true, Ordering::Release);
+        let dropped = {
+            let mut e = self.lock();
+            self.count.store(0, Ordering::Release);
+            std::mem::take(&mut *e)
+        };
+        drop(dropped);
+    }
+
     pub(crate) fn lend(&self, buf: Bytes) {
+        if self.disabled.load(Ordering::Acquire) {
+            return;
+        }
         let evicted = {
             let mut e = self.lock();
+            // Checked again under the lock: `disable` empties the deque under it.
+            if self.disabled.load(Ordering::Relaxed) {
+                return;
+            }
             let evicted = if e.len() >= MAX_LENT {
                 e.pop_front()
             } else {
@@ -287,8 +320,10 @@ impl Shared {
         if let Some(e) = self.engine.get() {
             return Ok(e);
         }
-        let dup = fd.try_clone_to_owned()?;
-        let e = monoio::net::TcpStream::from_std(std::net::TcpStream::from(dup))?;
+        let e = fd
+            .try_clone_to_owned()
+            .and_then(|dup| monoio::net::TcpStream::from_std(std::net::TcpStream::from(dup)))
+            .inspect_err(|_| self.lent.disable())?;
         // A racing first send may have set it; ours is then dropped (closes the extra dup).
         let _ = self.engine.set(e);
         Ok(self.engine.get().expect("set above"))
@@ -382,6 +417,10 @@ impl ZcState {
 
         // 1. A send in flight is reported first, and only to a caller retrying the same bytes.
         if let Some(f) = &mut self.inflight {
+            if first.is_none() {
+                // An empty write writes nothing; the send stays recorded for the retry.
+                return Poll::Ready(Ok(0));
+            }
             ready!(f.poll_done(cx));
             let f = self.inflight.take().expect("checked above");
             let InFlightState::Done(res) = f.state else {
@@ -399,7 +438,20 @@ impl ZcState {
                     "write retried with other bytes while a zero-copy send of the earlier ones was in flight",
                 )));
             }
-            return Poll::Ready(res);
+            match res {
+                Ok(n) => return Poll::Ready(Ok(n)),
+                // A send that fails sent nothing (a partial send reports its count instead), so
+                // the same bytes go through the plain path, which gives the real error if the
+                // socket is broken. A socket that cannot do zero-copy stops lending.
+                Err(e) => {
+                    if matches!(e.raw_os_error(), Some(libc::EOPNOTSUPP | libc::EINVAL)) {
+                        if let Some(shared) = self.shared.get() {
+                            shared.lent.disable();
+                        }
+                    }
+                    return plain(cx, bufs);
+                }
+            }
         }
 
         let Some(first) = first else {
@@ -426,8 +478,15 @@ impl ZcState {
             return plain(cx, &bufs[..i]);
         }
 
-        // 3. Submit it and record it as in flight before the first poll.
-        let (ptr, len) = (bufs[i].as_ptr() as usize, bufs[i].len());
+        // 3. Submit it and record it as in flight before the first poll. The SQE length is a
+        //    `u32`: longer slices are sent in parts below 2 GiB.
+        let (ptr, mut len) = (bufs[i].as_ptr() as usize, bufs[i].len());
+        let (bytes, to_end) = if len > MAX_ZC_LEN {
+            len = MAX_ZC_LEN;
+            (bytes.slice(..MAX_ZC_LEN), false)
+        } else {
+            (bytes, to_end)
+        };
         let fut = match shared.start(fd, bytes) {
             Ok(f) => f,
             // No ring here (or no dup fd): plain path, nothing was submitted.
@@ -440,6 +499,21 @@ impl ZcState {
             state: InFlightState::Running(fut),
         });
         self.poll_write_vectored(fd, cx, bufs, plain)
+    }
+}
+
+impl Drop for ZcState {
+    fn drop(&mut self) {
+        // A send still waiting (e.g. for socket buffer space) would hold the socket open through
+        // its duplicate fd, so no FIN or RST, for as long as the peer does not read: cancel it. Its
+        // buffer stays alive until the kernel released it (engine E23).
+        if let Some(InFlight {
+            state: InFlightState::Running(f),
+            ..
+        }) = &self.inflight
+        {
+            f.cancel();
+        }
     }
 }
 
