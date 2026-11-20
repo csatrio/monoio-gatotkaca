@@ -11,13 +11,12 @@ file's header.
 
 Reasons in short: *platform* = not Linux; *unstable* = needs `--cfg tokio_unstable`, which the shim
 doesn't build (taskdump, metrics, hooks, io-uring fs, alt timer); *not provided* = listed under "Not
-provided" in `tokio-shim/README.md`; *part 2* = still being ported by SH-VALIDATE part 2.
+provided" in `tokio-shim/README.md`.
 
 ## Files
 
 | File | Reason |
 |---|---|
-| `coop_budget` | part 2: rt/coop, ported by SH-VALIDATE part 2 (the engine coop budget landed with E8) |
 | `dump` | unstable: taskdump |
 | `fs_open_options_windows` | platform: Windows |
 | `fs_symlink_dir_windows` | platform: Windows |
