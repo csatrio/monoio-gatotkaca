@@ -45,7 +45,7 @@ MIRI_MODULES=(
   driver::msghdr_pool::tests::free_list driver::uring::lifecycle
   driver::op::send:: driver::chain
   blocking::queue blocking::mpmc blocking::idle
-  io::ready io::interest io::util::split time::driver::wheel
+  io::ready io::interest io::util::split io::util::prefixed_io time::driver::wheel
   task::owned
 )
 # Modules that leak on purpose (a handle in driver::shared_fd, `Box::leak` for 'static buffers in
