@@ -976,16 +976,30 @@ impl File {
 
     /// Waits for the staged op in flight and returns the cursor position of the last seek
     /// (tokio's `AsyncSeek::poll_complete`).
+    ///
+    /// With an op to wait for, it spends one unit of the task's coop budget (tokio's polls the
+    /// op's `spawn_blocking` `JoinHandle`, which does). A seek completes in `start_seek`
+    /// without a ring op, so this is what makes a seek-only loop yield (issue #1318). Idle, it
+    /// returns at once without spending, as tokio's.
     pub fn poll_complete(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
         let inner = self.inner_mut();
-        loop {
+        // Given back if the op is still pending (dropped without `made_progress`).
+        let coop = match inner.state {
+            State::Busy(_) => Some(std::task::ready!(crate::task::coop::poll_proceed(cx))),
+            State::Idle(_) => None,
+        };
+        let res = loop {
             match std::task::ready!(inner.poll_op(cx)) {
-                None => return Poll::Ready(Ok(inner.pos)),
-                Some(Operation::Seek(res)) => return Poll::Ready(res),
+                None => break Ok(inner.pos),
+                Some(Operation::Seek(res)) => break res,
                 Some(Operation::Write(Err(e))) => inner.last_write_err = Some(e.kind()),
                 Some(_) => {}
             }
+        };
+        if let Some(coop) = coop {
+            coop.made_progress();
         }
+        Poll::Ready(res)
     }
 
     /// Moves the cursor; returns the new position from the start of the file. Waits for a
