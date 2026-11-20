@@ -354,9 +354,14 @@ impl std::fmt::Debug for UnixStream {
     }
 }
 
-// SAFETY: every method only reads `self.fd` (an `Arc`-backed handle with interior state) and
-// starts an op or a direct syscall on it; no `&mut` is formed, so a read-side and a write-side
-// future can run interleaved (or on two threads when `UnixStream: Sync`).
+// SAFETY: every method only reads `self.fd` (an `Arc`-backed handle whose shared state is in
+// cells/atomics) and starts an op or a direct syscall on it. No `&mut UnixStream` and no
+// `&mut` into it is ever formed, so a read-side and a write-side future can run interleaved (or
+// on two threads when `UnixStream: Sync`), and the `&self` methods stay sound meanwhile.
+// Not run under miri: these paths submit io_uring ops (FFI miri cannot execute). The generic
+// halves they instantiate are miri-tested in `io::util::split` over a mock stream; the halves of
+// this type run concurrently in the native io_uring tests (tcp_split, uds_split, tcp_into_split,
+// tls_split).
 unsafe impl Split for UnixStream {
     #[inline]
     unsafe fn read_shared<T: IoBufMut>(&self, buf: T) -> impl Future<Output = BufResult<usize, T>> {
