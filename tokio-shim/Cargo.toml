@@ -194,6 +194,12 @@ required-features = ["net", "macros", "io-util", "rt", "gk-ktls"]
 name = "gk_udp_zc"
 required-features = ["net", "macros", "rt", "rt-multi-thread", "sync", "gk-udp-zc"]
 
+# `tokio::gk::zc` (zero-copy sends through `write_bytes_zc` and the lend side channel); the counters
+# of `zc_stats` are the proof, hence gk-metrics.
+[[test]]
+name = "gk_zc"
+required-features = ["net", "macros", "io-util", "rt", "time", "gk-metrics"]
+
 [dev-dependencies]
 # tokio-util 0.7.20 (`LocalPoolHandle` uses `LocalRuntime`); resolves `tokio` to this shim.
 tokio-util = { version = "0.7.20", features = ["rt"] }

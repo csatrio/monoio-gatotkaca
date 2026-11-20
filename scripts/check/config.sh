@@ -23,8 +23,9 @@ GK_FORBIDDEN_RUNTIMES=(async-std smol glommio tokio-uring actix-rt)
 GK_TREE_KNOWN_FILE="${GK_TREE_KNOWN_FILE:-$GK_SCRIPTS_DIR/check/tree-guard.known}"
 
 # Features for the `tokio` shim's own test run (scripts/check/test.sh runs it after the workspace tests).
-# gk-ktls: tests/gk_ktls.rs (`tokio::gk::ktls`); gk-udp-zc: tests/gk_udp_zc.rs (`tokio::gk::udp_zc`).
-GK_SHIM_TEST_FEATURES="${GK_SHIM_TEST_FEATURES:-full,test-util,gk,gk-ktls,gk-udp-zc}"
+# gk-ktls: tests/gk_ktls.rs (`tokio::gk::ktls`); gk-udp-zc: tests/gk_udp_zc.rs (`tokio::gk::udp_zc`);
+# gk-metrics: tests/gk_zc.rs (`tokio::gk::zc::zc_stats`).
+GK_SHIM_TEST_FEATURES="${GK_SHIM_TEST_FEATURES:-full,test-util,gk,gk-ktls,gk-udp-zc,gk-metrics}"
 
 # tokio test subset (scripts/check/tokio-subset.sh): upstream files listed in tokio-shim-tests/SKIPPED.md and
 # `#[ignore]`d tests in the ported files. Both may only shrink: lower them when you port or un-ignore.
