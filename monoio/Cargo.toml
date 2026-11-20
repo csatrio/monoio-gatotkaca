@@ -59,8 +59,6 @@ rustls = { version = "0.23.46", default-features = false, features = ["std", "tl
 futures = "0.3.34"
 local-sync = "0.1.1"
 tempfile = "3.27.0"
-# baseline pool for the blocking_bench example
-threadpool = "1.8.1"
 
 # model tests of the blocking pool (`src/blocking/loom_tests.rs`), with `--cfg loom`
 [target.'cfg(loom)'.dev-dependencies]
@@ -138,16 +136,6 @@ required-features = ["utils"]
 name = "smallframes"
 required-features = ["bytes", "utils"]
 
-# multi-threaded runtime: SO_REUSEPORT echo over 1..N workers, remote spawn round trip
-[[example]]
-name = "multi_thread_bench"
-required-features = ["sync", "utils", "macros"]
-
-# spawn_blocking pool: submit cost, round trip, throughput, fairness (new pool vs threadpool)
-[[example]]
-name = "blocking_bench"
-required-features = ["sync"]
-
 # request/response reproducer for round 3 (docs/performance-improvement/ROUND3-PLAN.md, r3-repro)
 [[example]]
 name = "reqresp"
@@ -158,22 +146,6 @@ required-features = ["bytes", "utils"]
 [[test]]
 name = "time_pause"
 required-features = ["test-util", "sync"]
-
-[[example]]
-name = "task_bench"
-
-# file read throughput on warm data: borrowed poll_read vs owned read_bytes_at
-[[example]]
-name = "fs_read_bench"
-required-features = ["bytes"]
-
-[[example]]
-name = "compat_bench"
-required-features = ["sync"]
-
-[[example]]
-name = "lfq_bench"
-required-features = ["utils"]
 
 # kTLS server sessions against a rustls peer
 [[test]]

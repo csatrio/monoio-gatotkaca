@@ -6,7 +6,6 @@ What is still open after 0.10.0 (round 3 was 0.9.0). Item ids (A1, F7, ...) refe
 Measured so far (do not re-open): `defer` against `coop` (round 3 G0/G1: many connections → `defer`), `skip_empty_enter` and `register_ring_fd` (in every round-3 variant, not isolated), `min_wait` (round 3 G1, `minwait80`), `task_budget`/`lifo_slot`/`small_io_priority` (round 2 G2/G3), multishot accept (round 2 G0, round 3 G0/G1), multishot recv and the working set (round 2 G3, round 3 G1), fixed files and direct accept (round 2 G3, round 3 G1), fixed buffers and `zc` (round 2 G0/G2), `drain_taskrun`, `send_eager`, `Deadline` (round 3 G1). All on loopback.
 - Recv bundles (`recv_multi_bundle`, `recv_bundle`) and `send_zc_early` have no gate run of their own.
 - Confirm the TLS write counts (A15) with `strace -c` on a real 64 KiB TLS echo. Today they come from a counting wrapper in `tests/tls_throughput.rs`.
-- `event_channel` and remote wakes: `examples/lfq_bench.rs` (`--features sync`) is the benchmark now (1M `u64` messages into one receiver from 1/4/8 pinned producers, best of 5; 256 tasks woken from 1/4/8 threads). Run it on the target hardware, and with a larger `T` than `u64`.
 - Fixed files (A3) and direct accept: measured on loopback only (round 3 G1: direct accept +0.4% against `register_fixed`, 3 syscalls fewer per connection). Measure on a real NIC, and on a connection-churn load (accept and close per request), where the per-connection savings would show.
 - Zero-copy receive (`zcrx`) and NAPI busy poll need a real NIC (ROUND3.md, "Not asked").
 
@@ -18,7 +17,6 @@ Measured so far (do not re-open): `defer` against `coop` (round 3 G0/G1: many co
 - Live ring resizing (`IORING_REGISTER_RESIZE_RINGS`, 6.13+) works only on `defer_taskrun` rings, where the ring size made no difference; not built. Revisit if a load shows overflow (`cq_overflow_seen`) on a default ring.
 - `task_budget` could follow tokio's adaptive interval (a time target of about 200 µs of task work between driver checks, from a moving average of poll time) instead of twice the queue length; not measured.
 - Timers fire only when the ring reaches the driver: a main future that keeps waking itself starves them (see Known limits). A check every N polls, like tokio's `event_interval`, would fix it.
-- `bench/xversion` measures one server ring on loopback; add the multi-ring and real-NIC cases.
 
 ## Not done from ROUND1.md
 - **A14, coalesced cancel-by-fd on drop.** Several dropped ops of one fd still push one `AsyncCancel` each. `IORING_ASYNC_CANCEL_FD | ALL` would also cancel ops on that fd that are still wanted (the other split half, other futures). It needs per-fd counting of live vs dropped ops in `SharedFd`.
