@@ -42,9 +42,18 @@ enum Slot {
     Taken,
 }
 
-type Shared = Arc<Mutex<Slot>>;
+/// What the caller's future and the op's task share.
+struct State {
+    slot: Slot,
+    /// [`WriteBytesZc::cancel`] was called.
+    cancel: bool,
+    /// The waker of the op's task, to deliver a cancel request.
+    task: Option<Waker>,
+}
 
-fn lock(s: &Shared) -> MutexGuard<'_, Slot> {
+type Shared = Arc<Mutex<State>>;
+
+fn lock(s: &Shared) -> MutexGuard<'_, State> {
     // No code panics while holding the lock; a poisoned slot is still consistent.
     s.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -57,8 +66,9 @@ impl Post {
     fn post(&mut self, res: io::Result<usize>) {
         let Some(shared) = self.0.take() else { return };
         let waker = {
-            let mut slot = lock(&shared);
-            match std::mem::replace(&mut *slot, Slot::Done(res)) {
+            let mut state = lock(&shared);
+            state.task = None;
+            match std::mem::replace(&mut state.slot, Slot::Done(res)) {
                 Slot::Waiting(w) => w,
                 // Only `post` fills the slot, once.
                 Slot::Done(_) | Slot::Taken => unreachable!("send result posted twice"),
@@ -83,8 +93,8 @@ impl Drop for Post {
 /// fewer than the buffer holds, like `write`) or the error.
 ///
 /// `Send`, `Sync`, `Unpin` and `'static`. The SQE is pushed when `write_bytes_zc` is called;
-/// dropping this future does not cancel the send, and the buffer stays alive until the kernel
-/// released it.
+/// dropping this future does not cancel the send ([`cancel`](Self::cancel) does), and the
+/// buffer stays alive until the kernel released it.
 #[must_use = "the send is already submitted; dropping this only discards its result"]
 pub struct WriteBytesZc {
     shared: Shared,
@@ -94,8 +104,9 @@ impl Future for WriteBytesZc {
     type Output = io::Result<usize>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
-        let mut slot = lock(&self.shared);
-        match &mut *slot {
+        let mut state = lock(&self.shared);
+        let slot = &mut state.slot;
+        match slot {
             Slot::Waiting(w) => {
                 match w {
                     Some(w) if w.will_wake(cx.waker()) => {}
@@ -103,7 +114,7 @@ impl Future for WriteBytesZc {
                 }
                 Poll::Pending
             }
-            Slot::Done(_) => match std::mem::replace(&mut *slot, Slot::Taken) {
+            Slot::Done(_) => match std::mem::replace(slot, Slot::Taken) {
                 Slot::Done(res) => Poll::Ready(res),
                 _ => unreachable!(),
             },
@@ -112,9 +123,30 @@ impl Future for WriteBytesZc {
     }
 }
 
+impl WriteBytesZc {
+    /// Asks the kernel to cancel the send if its result is not known yet (best effort, like
+    /// [`SendZcFuture::cancel`]): a send still waiting for socket buffer space then ends with
+    /// `ECANCELED` (or with the bytes it queued so far). Use it when the socket is being given
+    /// up, so that the op stops holding it open. The buffer is still kept until the kernel
+    /// released it. Can be called from any thread; this future still resolves.
+    pub fn cancel(&self) {
+        let task = {
+            let mut state = lock(&self.shared);
+            if !matches!(state.slot, Slot::Waiting(_)) {
+                return;
+            }
+            state.cancel = true;
+            state.task.take()
+        };
+        if let Some(w) = task {
+            w.wake();
+        }
+    }
+}
+
 impl fmt::Debug for WriteBytesZc {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let state = match &*lock(&self.shared) {
+        let state = match &lock(&self.shared).slot {
             Slot::Waiting(_) => "Waiting",
             Slot::Done(_) => "Done",
             Slot::Taken => "Taken",
@@ -148,13 +180,39 @@ impl TcpStream {
     /// # Panics
     /// Must be called inside a runtime (the op runs in a task on it).
     pub fn write_bytes_zc(&self, buf: Bytes) -> WriteBytesZc {
-        let shared: Shared = Arc::new(Mutex::new(Slot::Waiting(None)));
+        let shared: Shared = Arc::new(Mutex::new(State {
+            slot: Slot::Waiting(None),
+            cancel: false,
+            task: None,
+        }));
         let mut post = Post(Some(shared.clone()));
+        let in_task = shared.clone();
         // Pushes the SQE now; on failure the buffer comes back at once (never seen by the
         // kernel) and the future returns the error.
-        let send = SendZcFuture::new(Op::<SendZcBuf<Bytes>>::send_zc_buf(self.fd.clone(), buf));
+        let mut send = SendZcFuture::new(Op::<SendZcBuf<Bytes>>::send_zc_buf(self.fd.clone(), buf));
         crate::spawn(async move {
-            let (res, pending) = send.await;
+            let mut asked = false;
+            let (res, pending) = std::future::poll_fn(|cx| {
+                if !asked {
+                    // The waker is stored before the flag is read, under the same lock as
+                    // `cancel` sets the flag: a request is either seen here or wakes this task.
+                    let cancel = {
+                        let mut state = lock(&in_task);
+                        match &state.task {
+                            Some(w) if w.will_wake(cx.waker()) => {}
+                            _ => state.task = Some(cx.waker().clone()),
+                        }
+                        state.cancel
+                    };
+                    if cancel {
+                        send.cancel();
+                        asked = true;
+                    }
+                }
+                Pin::new(&mut send).poll(cx)
+            })
+            .await;
+            drop(in_task);
             post.post(res);
             // The op data (and `buf`) stay in the driver's op slot until the notification CQE.
             drop(pending);
