@@ -21,7 +21,7 @@ while [ $# -gt 0 ]; do
     --zc) zc=1; shift ;;
     --deps) deps=1; shift ;;
     --tag) zc=1; deps=1; shift ;;
-    -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     --) shift; passthru=("$@"); break ;;
     *) gk_fail "unknown argument: $1"; exit 2 ;;
   esac
