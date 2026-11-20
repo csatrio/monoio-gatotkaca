@@ -487,6 +487,293 @@ fn task_parked_on_sleep_holding_stream() {
     );
 }
 
+/// Records the thread its drop runs on; `!Send` (an `Rc` inside), as a `spawn_local` future
+/// may be.
+struct DropProbe {
+    dropped_on: std::sync::Arc<Mutex<Option<std::thread::ThreadId>>>,
+    _not_send: std::rc::Rc<()>,
+}
+
+impl DropProbe {
+    fn new() -> (Self, std::sync::Arc<Mutex<Option<std::thread::ThreadId>>>) {
+        let dropped_on = std::sync::Arc::new(Mutex::new(None));
+        (
+            DropProbe {
+                dropped_on: dropped_on.clone(),
+                _not_send: std::rc::Rc::new(()),
+            },
+            dropped_on,
+        )
+    }
+}
+
+impl Drop for DropProbe {
+    fn drop(&mut self) {
+        *self.dropped_on.lock().unwrap() = Some(std::thread::current().id());
+    }
+}
+
+/// A future that never completes and hands a clone of its waker to `slot` on each poll (so the
+/// waker outlives the runtime there, as one kept by a channel of another runtime would).
+async fn park_waker_in(slot: std::sync::Arc<Mutex<Option<std::task::Waker>>>) {
+    poll_fn(|cx| {
+        *slot.lock().unwrap() = Some(cx.waker().clone());
+        Poll::<()>::Pending
+    })
+    .await
+}
+
+/// Wait for `rx` (a test thread's result) at most `secs` seconds: a hang fails the test.
+fn recv_within<T>(rx: &std::sync::mpsc::Receiver<T>, secs: u64, what: &str) -> T {
+    rx.recv_timeout(Duration::from_secs(secs))
+        .unwrap_or_else(|e| panic!("{what}: no result within {secs} s ({e})"))
+}
+
+/// 7b. Issue #42: the `JoinHandle` of a task parked on a waker held by another thread,
+///     awaited inside another runtime on another thread, resolves to a cancelled `JoinError`
+///     when the task's runtime is dropped (as tokio's), instead of waiting forever.
+#[cfg(feature = "sync")]
+#[test]
+fn join_handle_on_other_thread_resolves_cancelled() {
+    let _serial = serial();
+    let slot = std::sync::Arc::new(Mutex::new(None));
+    let (handle_tx, handle_rx) = std::sync::mpsc::channel();
+    let (drop_tx, drop_rx) = std::sync::mpsc::channel::<()>();
+    let owner = {
+        let slot = slot.clone();
+        std::thread::spawn(move || {
+            let mut rt = build();
+            rt.block_on(async {
+                let handle = monoio::spawn(park_waker_in(slot));
+                monoio::time::sleep(Duration::from_millis(5)).await;
+                handle_tx.send(handle).unwrap();
+            });
+            drop_rx.recv().unwrap();
+            drop(rt);
+        })
+    };
+    let handle = recv_within(&handle_rx, 10, "spawned task's handle");
+    let (res_tx, res_rx) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        let mut rt = build();
+        let res = rt.block_on(handle);
+        res_tx.send(res.map_err(|e| e.is_cancelled())).unwrap();
+    });
+    // The waiter parks on the handle before the owner goes.
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        res_rx.try_recv().is_err(),
+        "resolved before the runtime drop"
+    );
+    drop_tx.send(()).unwrap();
+    owner.join().unwrap();
+    assert_eq!(
+        recv_within(&res_rx, 10, "JoinHandle after the runtime drop"),
+        Err(true),
+        "the JoinHandle must resolve to a cancelled JoinError"
+    );
+    waiter.join().unwrap();
+    // The waker the task left on this thread outlives everything: dropping it frees the task
+    // here, which must not touch its (already dropped) future.
+    assert!(slot.lock().unwrap().take().is_some());
+}
+
+/// 7c. Issue #42 for tasks still queued (notified) when the runtime goes: tasks that keep
+///     yielding. Their handles resolve cancelled, their futures are dropped by the runtime drop
+///     on its thread, and their queued notifications then do nothing.
+#[test]
+fn queued_tasks_resolve_cancelled() {
+    let _serial = serial();
+    on_thread(|| {
+        let mut rt = build();
+        let mut probes = Vec::new();
+        let handles = rt.block_on(async {
+            let handles = (0..8)
+                .map(|_| {
+                    let (probe, dropped_on) = DropProbe::new();
+                    probes.push(dropped_on);
+                    monoio::spawn(async move {
+                        let _probe = probe;
+                        loop {
+                            monoio::task::yield_now().await;
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
+            monoio::time::sleep(Duration::from_millis(5)).await;
+            handles
+        });
+        assert!(probes.iter().all(|p| p.lock().unwrap().is_none()));
+        assert!(handles.iter().all(|h| !h.is_finished()));
+        drop(rt);
+        let me = std::thread::current().id();
+        for p in &probes {
+            assert_eq!(
+                *p.lock().unwrap(),
+                Some(me),
+                "future not dropped by the runtime drop"
+            );
+        }
+        for h in handles {
+            assert!(h.is_finished());
+            let err = futures::executor::block_on(h).unwrap_err();
+            assert!(err.is_cancelled(), "{err:?}");
+        }
+    });
+}
+
+/// 7d. Issue #47: a `!Send` future whose task is parked on a waker held by another thread is
+///     dropped by the runtime drop, on the runtime's thread; the waker's later drop on the other
+///     thread frees only the task's memory. Before, the last reference (that waker) dropped the
+///     future on whichever thread let it go.
+#[cfg(feature = "sync")]
+#[test]
+fn not_send_future_dropped_on_owner_thread() {
+    let _serial = serial();
+    let slot = std::sync::Arc::new(Mutex::new(None));
+    let (probe_tx, probe_rx) = std::sync::mpsc::channel();
+    let owner = {
+        let slot = slot.clone();
+        std::thread::spawn(move || {
+            let mut rt = build();
+            rt.block_on(async {
+                let (probe, dropped_on) = DropProbe::new();
+                drop(monoio::spawn(async move {
+                    let _probe = probe;
+                    park_waker_in(slot).await;
+                }));
+                monoio::time::sleep(Duration::from_millis(5)).await;
+                probe_tx.send(dropped_on).unwrap();
+            });
+            drop(rt);
+        })
+    };
+    let dropped_on = recv_within(&probe_rx, 10, "probe");
+    let owner_id = owner.thread().id();
+    owner.join().unwrap();
+    assert_eq!(
+        *dropped_on.lock().unwrap(),
+        Some(owner_id),
+        "the future must be dropped by the runtime drop, on the runtime's thread"
+    );
+    // The last reference goes here, on another thread: only memory is freed.
+    let waker = slot
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the task left its waker");
+    waker.wake();
+}
+
+/// 7e. Issue #63 through a `JoinHandle`: a task parked only on a timer (a one hour `sleep`)
+///     resolves cancelled when its runtime goes, and its future is dropped on that thread.
+#[test]
+fn timer_parked_task_resolves_cancelled() {
+    let _serial = serial();
+    on_thread(|| {
+        let mut rt = build();
+        let (probe, dropped_on) = DropProbe::new();
+        let handle = rt.block_on(async {
+            let h = monoio::spawn(async move {
+                let _probe = probe;
+                monoio::time::sleep(Duration::from_secs(3600)).await;
+            });
+            monoio::time::sleep(Duration::from_millis(5)).await;
+            h
+        });
+        let took = timed_drop(rt);
+        assert!(took < Duration::from_secs(5), "drop took {took:?}");
+        assert_eq!(
+            *dropped_on.lock().unwrap(),
+            Some(std::thread::current().id())
+        );
+        assert!(futures::executor::block_on(handle)
+            .unwrap_err()
+            .is_cancelled());
+    });
+}
+
+/// 7f. A future whose drop spawns a task (and one whose drop panics) during the runtime drop:
+///     the new task is cancelled at once (its future dropped there, its handle cancelled), the
+///     panic becomes that task's `JoinError`, and the drop itself does not panic.
+#[test]
+fn spawn_and_panic_during_shutdown() {
+    struct SpawnOnDrop(std::sync::Arc<Mutex<Option<monoio::task::JoinHandle<()>>>>);
+    impl Drop for SpawnOnDrop {
+        fn drop(&mut self) {
+            *self.0.lock().unwrap() = Some(monoio::spawn(async {}));
+        }
+    }
+    struct PanicOnDrop;
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("drop panics");
+        }
+    }
+    let _serial = serial();
+    on_thread(|| {
+        let late = std::sync::Arc::new(Mutex::new(None));
+        let mut rt = build();
+        let (spawner, panicker) = rt.block_on(async {
+            let guard = SpawnOnDrop(late.clone());
+            let a = monoio::spawn(async move {
+                let _guard = guard;
+                std::future::pending::<()>().await;
+            });
+            let b = monoio::spawn(async move {
+                let _p = PanicOnDrop;
+                std::future::pending::<()>().await;
+            });
+            monoio::time::sleep(Duration::from_millis(5)).await;
+            (a, b)
+        });
+        drop(rt);
+        assert!(futures::executor::block_on(spawner)
+            .unwrap_err()
+            .is_cancelled());
+        assert!(futures::executor::block_on(panicker)
+            .unwrap_err()
+            .is_panic());
+        let late = late
+            .lock()
+            .unwrap()
+            .take()
+            .expect("spawned during the drop");
+        assert!(late.is_finished());
+        assert!(futures::executor::block_on(late)
+            .unwrap_err()
+            .is_cancelled());
+    });
+}
+
+/// 7g. A runtime dropped inside a task of another runtime on the same thread: its tasks are
+///     shut down inside it (not the outer one), and the outer runtime goes on.
+#[test]
+fn runtime_dropped_inside_another_runtime() {
+    let _serial = serial();
+    on_thread(|| {
+        let mut inner = build();
+        let (probe, dropped_on) = DropProbe::new();
+        let handle = inner.block_on(async {
+            let h = monoio::spawn(async move {
+                let _probe = probe;
+                std::future::pending::<()>().await;
+            });
+            monoio::time::sleep(Duration::from_millis(5)).await;
+            h
+        });
+        let mut outer = build();
+        let n = outer.block_on(async move {
+            let other = monoio::spawn(async { 7 });
+            drop(inner);
+            assert!(dropped_on.lock().unwrap().is_some());
+            assert!(handle.await.unwrap_err().is_cancelled());
+            other.await.unwrap()
+        });
+        assert_eq!(n, 7);
+    });
+}
+
 /// 8. I2, and the thread-keyed tables (ring registry, remote waker senders): two runtimes on
 ///    one thread; the first (with a parked recv task) is dropped, the second still echoes and
 ///    (with `sync`) still takes a wake from another thread.
