@@ -25,6 +25,9 @@ GK_SHIM_MACROS_MIN="${GK_SHIM_MACROS_MIN:-macros_select:33 macros_join:14 macros
 # The engine's test files that only build with a feature (a feature slip must not give "0 passed"):
 # "<file>:<tests it has>". time_pause needs test-util (in GK_FEATURES); update when it gains tests.
 GK_ENGINE_MIN="${GK_ENGINE_MIN:-time_pause:23}"
+# The ported tokio 1.54.1 subset (SH-VALIDATE): io, net, sync, fs, the rt files that run without the paused clock,
+# auto traits; files whose tests are all ignored have no entry. Recorded pass counts of the run that added them.
+GK_SHIM_SUBSET_MIN="${GK_SHIM_SUBSET_MIN:-async_fd:21 buffered:1 duplex_stream:2 fs:2 io_async_read:1 io_buf_reader:13 io_buf_writer:17 io_chain:2 io_copy:6 io_copy_bidirectional:9 io_copy_buf:1 io_fill_buf:1 io_join:2 io_lines:5 io_mem_stream:17 io_panic:10 io_read:2 io_read_buf:2 io_read_exact:2 io_read_int:22 io_read_line:5 io_read_to_end:5 io_read_to_string:5 io_read_until:4 io_repeat:1 io_sink:5 io_split:6 io_take:3 io_util_empty:3 io_write:2 io_write_all:2 io_write_all_buf:4 io_write_buf:2 io_write_int:23 join_handle_panic:1 net_bind_resource:1 net_lookup_host:3 net_panic:2 net_quickack:1 net_unix_pipe:16 no_rt:4 rt_common:127 rt_handle_block_on:27 rt_panic:5 rt_spawn_blocking:1 sync_barrier:5 sync_broadcast:43 sync_broadcast_weak:10 sync_errors:3 sync_mpsc:106 sync_mpsc_weak:28 sync_mutex:9 sync_mutex_owned:6 sync_notify:19 sync_notify_owned:18 sync_once_cell:8 sync_oneshot:22 sync_panic:14 sync_rwlock:19 sync_semaphore:33 sync_semaphore_owned:11 sync_set_once:14 sync_watch:23 task_panic:6 tcp_accept:7 tcp_accept_ready:8 tcp_connect:8 tcp_echo:1 tcp_into_std:1 tcp_peek:1 tcp_shutdown:3 tcp_socket:13 uds_cred:2 uds_datagram:13 uds_socket:3 uds_split:1 unix_shutdown:2 unwindsafe:4}"
 
 run_tests() {
   local rc=0 log
@@ -46,7 +49,8 @@ run_tests() {
   cargo test -p tokio -p tokio-macros --no-fail-fast --features "$GK_SHIM_TEST_FEATURES" 2>&1 | tee "$log"
   [ "${PIPESTATUS[0]}" = 0 ] || rc=1
   # The libtest summary that follows "Running tests/<file>.rs".
-  for entry in "vendored_smoke:$GK_SHIM_SMOKE_MIN" $GK_SHIM_NET_MIN $GK_SHIM_FS_MIN $GK_SHIM_SIGNAL_MIN $GK_SHIM_TIME_MIN $GK_SHIM_RT_MIN $GK_SHIM_MACROS_MIN; do
+  local n entry file min
+  for entry in "vendored_smoke:$GK_SHIM_SMOKE_MIN" $GK_SHIM_NET_MIN $GK_SHIM_FS_MIN $GK_SHIM_SIGNAL_MIN $GK_SHIM_TIME_MIN $GK_SHIM_RT_MIN $GK_SHIM_MACROS_MIN $GK_SHIM_SUBSET_MIN; do
     file="${entry%%:*}" min="${entry##*:}"
     n="$(awk -v f="Running tests/$file.rs" 'index($0, f) {s=1} s && /^test result:/ {
              for (i=1;i<=NF;i++) if ($i ~ /^passed;?$/) { print $(i-1); exit } }' "$log")"
