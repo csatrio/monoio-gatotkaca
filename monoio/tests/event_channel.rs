@@ -122,10 +122,14 @@ async fn batch_wakes_once() {
     for i in 1..50 {
         assert_eq!(rx.recv().await, Some(i));
     }
-    // Armed again; dropping the last sender wakes it once more.
+    // Armed again; dropping the last sender rings it once more. The runtime thread blocks until
+    // the drop is done: if it looked while the sender was dropping, it could see the close
+    // (`senders == 0`) and stop waiting before the sender rings, or wake through the ring before
+    // the sender counted it (#1322). Both are correct, but the count would be 1. That a waiting
+    // receiver is woken by the drop is `close_wakes_waiting_receiver`.
     arm_wait(&mut rx).await;
     drop_tx.send(()).unwrap();
-    assert_eq!(rx.recv().await, None);
+    t.join().unwrap();
     #[cfg(feature = "metrics")]
     assert_eq!(rx.wakeups(), 2);
     // A plain thread posts into the ring (Linux 6.13+) or writes the eventfd.
@@ -134,7 +138,33 @@ async fn batch_wakes_once() {
         let s = rx.stats();
         assert_eq!(s.eventfd_wakeups + s.ring_wakeups, 2);
     }
-    t.join().unwrap();
+    assert_eq!(rx.recv().await, None);
+}
+
+/// The last sender is dropped on another thread at varying moments while the receiver arms its
+/// wait or sleeps (the thread's start-up alone usually lets it arm first). The receiver always
+/// ends with `None` (a lost close wakeup would hang until the timeout), and the drop rings at
+/// most once.
+#[monoio::test(timer_enabled = true)]
+async fn close_wakes_waiting_receiver() {
+    for round in 0..500u32 {
+        let (tx, mut rx) = uring::event_channel::<u32>().unwrap();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let t = thread::spawn(move || {
+            go_rx.recv().unwrap();
+            // 0 to ~50 µs of spinning, so the drop lands at different points of the wait.
+            for _ in 0..(round % 50) * 200 {
+                std::hint::spin_loop();
+            }
+            drop(tx);
+        });
+        go_tx.send(()).unwrap();
+        let got = monoio::time::timeout(Duration::from_secs(10), rx.recv()).await;
+        assert!(matches!(got, Ok(None)), "round {round}: the close was not seen");
+        t.join().unwrap();
+        #[cfg(feature = "metrics")]
+        assert!(rx.wakeups() <= 1, "round {round}: {}", rx.wakeups());
+    }
 }
 
 /// Dropping a `recv` future loses neither messages nor the armed read.
