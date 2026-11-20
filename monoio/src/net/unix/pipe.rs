@@ -42,7 +42,7 @@ impl Pipe {
     }
 }
 
-/// Create a pipe (`pipe2(2)`, blocking mode) and return `(read_end, write_end)`.
+/// Create a pipe (`pipe2(2)` with `O_CLOEXEC`, blocking mode) and return `(read_end, write_end)`.
 ///
 /// The pipe holds 64 KiB by default (`/proc/sys/fs/pipe-max-size` limits how far
 /// `fcntl(F_SETPIPE_SZ)` on [`Pipe::as_raw_fd`](AsRawFd::as_raw_fd) can raise it). io_uring
@@ -56,7 +56,7 @@ impl Pipe {
 /// ```
 pub fn new_pipe() -> io::Result<(Pipe, Pipe)> {
     let mut pipes = [0 as libc::c_int; 2];
-    crate::syscall!(pipe2@RAW(pipes.as_mut_ptr() as _, 0))?;
+    crate::syscall!(pipe2@RAW(pipes.as_mut_ptr() as _, libc::O_CLOEXEC))?;
     Ok((Pipe::from_raw_fd(pipes[0]), Pipe::from_raw_fd(pipes[1])))
 }
 
@@ -249,5 +249,50 @@ mod tests {
             String::from_utf8(out).unwrap()
         });
         assert_eq!(out, "hello");
+    }
+}
+
+#[cfg(test)]
+mod cloexec_tests {
+    use std::os::fd::AsRawFd;
+
+    use super::new_pipe;
+
+    /// Both ends carry `FD_CLOEXEC`, so a child spawned later does not inherit them.
+    #[test]
+    fn new_pipe_sets_cloexec() {
+        let (rx, tx) = new_pipe().unwrap();
+        for fd in [rx.as_raw_fd(), tx.as_raw_fd()] {
+            // SAFETY: F_GETFD takes no pointer; `fd` is open while `rx`/`tx` live.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert!(flags >= 0);
+            assert_ne!(flags & libc::FD_CLOEXEC, 0, "fd {fd} lacks FD_CLOEXEC");
+        }
+    }
+
+    /// The reader sees EOF once the writer is dropped, even while an unrelated child lives.
+    #[test]
+    fn child_does_not_hold_pipe_open() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let (rx, tx) = new_pipe().unwrap();
+        // spawn a second child after creation, as the bug report describes
+        let mut child2 = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let rfd = rx.as_raw_fd();
+        drop(tx);
+        // the write end is closed when the engine drops it; wait for the driver-less close
+        let mut buf = [0u8; 1];
+        // SAFETY: `rfd` is open while `rx` lives; `buf` is valid for 1 byte.
+        let n = unsafe { libc::read(rfd, buf.as_mut_ptr().cast(), 1) };
+        let _ = child.kill();
+        let _ = child2.kill();
+        let _ = child.wait();
+        let _ = child2.wait();
+        assert_eq!(n, 0, "reader must see EOF");
     }
 }
