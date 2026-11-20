@@ -825,16 +825,19 @@ fn block_on_unwind_drops_main_future_in_place() {
             .on_thread_park(|| panic!("park hook panics"))
             .build()
             .unwrap();
+        // The main future's waker is kept elsewhere: its handle's drop alone would not free it.
+        let slot = std::sync::Arc::new(Mutex::new(None));
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let local = Local(log.clone());
             rt.block_on(async {
                 let _b = Borrowing(&local);
-                std::future::pending::<()>().await;
+                park_waker_in(slot.clone()).await;
             });
         }));
         assert!(res.is_err(), "the park hook panics");
         log.lock().unwrap().push("block_on unwound");
         drop(rt);
+        drop(slot.lock().unwrap().take());
         assert_eq!(
             *log.lock().unwrap(),
             [
