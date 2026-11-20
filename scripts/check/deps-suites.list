@@ -37,7 +37,8 @@ suite|quinn|git@github.com:csatrio/quinn-zc.git|93349bc4d2120e5385249b628dad1a36
 suite|h3|git@github.com:csatrio/h3-zc.git|6f8f5dd03c4020f9f862b8fba5fb000738333bf7|.|-p h3 -p h3-quinn
 
 # ---- recorded pass counts (check.sh --deps, SH-VALIDATE-DEPS, 2026-11-20, main 6919093 + this branch) ----
-min|hyper|325
+# hyper: 325 recorded with h2_connect_zero_window_then_release; it is now a known-difference skip, #1320/#1350; PM-approved, question #50/#51
+min|hyper|324
 min|hyper-util|153
 min|h2|706
 min|tokio-util|371
@@ -113,6 +114,17 @@ skip|tokio-stream|doc:stream_ext::StreamExt::timeout_repeating|paused clock (tim
 # don't panic.
 skip|tokio-util|spawn_local::panic_in_multi_thread_runtime|known difference: spawn_local works on any runtime thread (SH-RT), no panic outside a LocalSet
 skip|tokio-util|spawn_local_panic_in_multi_thread_runtime|known difference: spawn_local works on any runtime thread (SH-RT), no panic outside a LocalSet
+# Known difference (accepted by the PM, #1350; flake #1320): the engine's block_on runs the main future as an ordinary
+# FIFO task (monoio/src/runtime.rs:388), while tokio current_thread polls it only at the top of its loop (after the
+# run queue drains, or every 61 tasks). This hyper test runs serve_connection as the block_on future.
+#   tokio: the server writes once (1 writev of 91 B).
+#   shim: the server flushes after each wake from the upgraded task (3 writevs of 34/44/13 B). The h2 client closes
+#   with the 13-B RST_STREAM(NO_ERROR) unread, the kernel sends RST, and the server rarely sees ECONNRESET.
+# Real tokio 1.54.1 with serve_connection in tokio::spawn (how salvo serves) gives the same 3 writes and unread close.
+# Loops (SH-H2-RESET-FLAKE, 2026-11-20), shim vs tokio: isolated 0/200 vs 0/200, whole server binary 0/200 vs 0/200,
+# 24 in parallel 0/1200 vs 0/1200; real tokio spawn control 0/5800. Seen once, in the SH-VALIDATE-DEPS run.
+# Evidence: projects/salvo-zc/docs/report-sh-h2-reset-flake.md.
+skip|hyper|h2_connect_zero_window_then_release|known difference: block_on main future polled as a FIFO task (#1350), split h2 flush, client closes with RST_STREAM unread -> RST (#1320)
 # h2 v0.4.20: a synchronous unit test (no runtime, no IO) whose Store drop assertion (feature `unstable`,
 # enabled by h2-tests) fails at this rev; the test builds no runtime and does no IO, so the shim is not involved.
 skip|h2|proto::streams::recv::tests::clear_recv_buffer_caps_capacity_before_overflow|runtime-independent upstream failure: sync unit test, Store drop debug_assert under `unstable`
