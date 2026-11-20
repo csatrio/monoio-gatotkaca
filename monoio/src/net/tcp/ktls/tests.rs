@@ -1105,3 +1105,334 @@ fn drain_target_reached_on_pending_socket_error() {
         }
     }
 }
+
+// ---- the drop linger's cap (#1392) and its discarding of inbound data (#1393) ----
+
+/// Restores this thread's linger cap when a test ends (also on a panic).
+struct LingerMax;
+
+impl LingerMax {
+    fn set(max: usize) -> Self {
+        super::drain::set_linger_max(max);
+        Self
+    }
+}
+
+impl Drop for LingerMax {
+    fn drop(&mut self) {
+        super::drain::set_linger_max(super::drain::DROP_LINGER_MAX);
+    }
+}
+
+/// A runtime keeps at most its cap of sockets lingering: the next dropped stream closes at once
+/// (FIN), the lingering ones stay open; once they end, their slots are free again.
+#[cfg(feature = "test-util")]
+#[test]
+fn drop_linger_is_capped_per_runtime() {
+    use super::drain::{linger_close, lingering, DrainTarget, DROP_LINGER, DROP_LINGER_MAX};
+    assert_eq!(DROP_LINGER_MAX, 256);
+    let _max = LingerMax::set(2);
+    paused_runtime().block_on(async {
+        let (a, mut peer_a) = tcp_pair().await;
+        let (b, mut peer_b) = tcp_pair().await;
+        let (c, mut peer_c) = tcp_pair().await;
+        assert!(linger_close(a, DrainTarget::never()), "first must linger");
+        assert!(linger_close(b, DrainTarget::never()), "second must linger");
+        assert_eq!(lingering(), 2);
+        assert!(
+            !linger_close(c, DrainTarget::never()),
+            "third is over the cap"
+        );
+        assert_eq!(lingering(), 2);
+        assert_eq!(settle(&mut peer_c).await, PeerSees::Fin);
+        still_open(&mut peer_a).await;
+        still_open(&mut peer_b).await;
+        // Both lingers end by their bound and give their slots back.
+        crate::time::advance(DROP_LINGER + Duration::from_secs(1)).await;
+        assert_eq!(settle(&mut peer_a).await, PeerSees::Fin);
+        assert_eq!(settle(&mut peer_b).await, PeerSees::Fin);
+        assert_eq!(lingering(), 0);
+        let (d, mut peer_d) = tcp_pair().await;
+        assert!(
+            linger_close(d, DrainTarget::never()),
+            "a freed slot is used again"
+        );
+        assert_eq!(lingering(), 1);
+        still_open(&mut peer_d).await;
+    });
+}
+
+/// The runtime's drop releases the slots of the linger tasks it drops.
+#[test]
+fn runtime_drop_releases_linger_slots() {
+    use super::drain::{linger_close, lingering, DrainTarget};
+    let _max = LingerMax::set(1);
+    let mut rt = RuntimeBuilder::<IoUringDriver>::new()
+        .enable_timer()
+        .build()
+        .unwrap();
+    let mut peer = rt.block_on(async {
+        let (io, peer) = tcp_pair().await;
+        assert!(linger_close(io, DrainTarget::never()), "must linger");
+        assert_eq!(lingering(), 1);
+        peer
+    });
+    drop(rt);
+    assert_eq!(lingering(), 0);
+    closed_within_1s(&mut peer);
+    let mut rt = RuntimeBuilder::<IoUringDriver>::new()
+        .enable_timer()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (io, _peer) = tcp_pair().await;
+        assert!(
+            linger_close(io, DrainTarget::never()),
+            "the slot is free again"
+        );
+    });
+}
+
+/// Under the shim's multi-thread runtime the cap is per worker: a worker at its cap closes the
+/// next dropped stream at once.
+#[cfg(feature = "sync")]
+#[test]
+fn compat_worker_caps_its_lingering_sockets() {
+    use crate::multi_thread::compat;
+    let rt = compat::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        // Accepted on `block_on`'s ring (an accept is not `Send`), then moved to the worker.
+        let (a, mut peer_a) = tcp_pair().await;
+        let (b, mut peer_b) = tcp_pair().await;
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(compat::spawn(async move {
+            use super::drain::{linger_close, lingering, set_linger_max, DrainTarget};
+            // On the worker's thread: its runtime's cap.
+            set_linger_max(1);
+            let first = linger_close(a, DrainTarget::never());
+            let second = linger_close(b, DrainTarget::never());
+            tx.send((first, second, lingering())).unwrap();
+        }));
+        let deadline = Instant::now() + IO_TIMEOUT;
+        let got = loop {
+            if let Ok(got) = rx.try_recv() {
+                break got;
+            }
+            assert!(Instant::now() < deadline, "the task never ran");
+            crate::time::sleep(Duration::from_millis(1)).await;
+        };
+        assert_eq!(
+            got,
+            (true, false, 1),
+            "(first lingers, second closes, lingering)"
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match peer_sees(&mut peer_b) {
+                PeerSees::Open => {
+                    assert!(Instant::now() < deadline, "over the cap: not closed");
+                    crate::time::sleep(Duration::from_millis(1)).await;
+                }
+                seen => {
+                    assert_eq!(seen, PeerSees::Fin);
+                    break;
+                }
+            }
+        }
+        assert_eq!(peer_sees(&mut peer_a), PeerSees::Open);
+    });
+}
+
+/// Writes all of `data` from the non-blocking peer, letting the runtime run while it can't.
+async fn peer_write_all(peer: &mut std::net::TcpStream, mut data: &[u8]) {
+    use std::io::Write;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !data.is_empty() {
+        match peer.write(data) {
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "peer write stuck");
+                crate::task::yield_now().await;
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => panic!("peer write: {e}"),
+        }
+    }
+}
+
+/// Data the peer sends during the linger is read and discarded, so the close at its end sends
+/// FIN; unread, it would make the close send RST (and drop TCP's send queue).
+#[cfg(feature = "test-util")]
+#[test]
+fn drop_linger_discards_inbound_data_then_fin() {
+    use super::drain::{linger_close, DrainTarget, DROP_LINGER};
+    paused_runtime().block_on(async {
+        let (io, mut peer) = tcp_pair().await;
+        assert!(linger_close(io, DrainTarget::never()), "must linger");
+        // Some while the task waits for readiness, more than its scratch buffer in one go.
+        peer_write_all(&mut peer, b"GET / HTTP/1.1\r\n\r\n").await;
+        still_open(&mut peer).await;
+        peer_write_all(&mut peer, &[7u8; 100 << 10]).await;
+        still_open(&mut peer).await;
+        // Right before the bound: what the readiness has not delivered yet goes in the last pass.
+        peer_write_all(&mut peer, b"last").await;
+        crate::time::advance(DROP_LINGER + Duration::from_secs(1)).await;
+        assert_eq!(settle(&mut peer).await, PeerSees::Fin);
+    });
+}
+
+/// The peer's FIN during the linger ends the discarding (end of stream), not the linger: the
+/// socket stays open until the bound, then closes with FIN.
+#[cfg(feature = "test-util")]
+#[test]
+fn drop_linger_keeps_lingering_after_peer_fin() {
+    use std::io::Write;
+
+    use super::drain::{linger_close, DrainTarget, DROP_LINGER};
+    paused_runtime().block_on(async {
+        let (io, mut peer) = tcp_pair().await;
+        assert!(linger_close(io, DrainTarget::never()), "must linger");
+        peer.write_all(b"bye").unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        still_open(&mut peer).await;
+        crate::time::advance(DROP_LINGER - Duration::from_secs(1)).await;
+        still_open(&mut peer).await;
+        crate::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(settle(&mut peer).await, PeerSees::Fin);
+    });
+}
+
+/// A peer reset during the linger ends it at once (nothing can be delivered any more) and gives
+/// the slot back, without the clock moving.
+#[cfg(feature = "test-util")]
+#[test]
+fn drop_linger_ends_on_peer_reset() {
+    use super::drain::{linger_close, lingering, DrainTarget};
+    paused_runtime().block_on(async {
+        let (io, peer) = tcp_pair().await;
+        assert!(linger_close(io, DrainTarget::never()), "must linger");
+        assert_eq!(lingering(), 1);
+        set_linger(peer.as_raw_fd(), Some(0));
+        drop(peer);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while lingering() != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the linger did not end on the reset"
+            );
+            crate::task::yield_now().await;
+            thread::sleep(Duration::from_millis(1));
+        }
+    });
+}
+
+/// A second fd of `s`'s socket, as an engine `TcpStream` (kTLS stays on the socket): lets a test
+/// linger the kTLS socket with a target of its choice after `s` is dropped.
+fn dup_socket(s: &KtlsStream) -> crate::net::TcpStream {
+    use std::os::fd::FromRawFd;
+    // SAFETY: `dup` of an fd `s` owns; no memory is passed.
+    let fd = unsafe { libc::dup(s.as_raw_fd()) };
+    assert!(fd >= 0, "{}", io::Error::last_os_error());
+    // SAFETY: `fd` is a fresh duplicate, owned by nothing else; the std stream takes it over.
+    let std = unsafe { std::net::TcpStream::from_raw_fd(fd) };
+    std.set_nonblocking(true).unwrap();
+    crate::net::TcpStream::from_std(std).unwrap()
+}
+
+/// A plain rustls client (no kTLS) on TLS 1.3: handshake, read the server's "!", then encrypt
+/// with its own transmit key, in this order, an empty application-data record, a warning
+/// close_notify and "pipelined", and write them straight onto the socket (the kernel sends no
+/// empty record). Reports `sent`, then returns how the server's close ended the stream.
+fn empty_record_client(addr: SocketAddr, sent: mpsc::Sender<()>) -> io::Result<usize> {
+    use std::io::{Read, Write};
+
+    use rustls::{
+        crypto::cipher::{OutboundChunks, OutboundPlainMessage},
+        ConnectionTrafficSecrets, ContentType, ProtocolVersion,
+    };
+    let mut sock = std::net::TcpStream::connect(addr).unwrap();
+    sock.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+    let mut conn =
+        ClientConnection::new(client_config(TLS13), ServerName::try_from(DOMAIN).unwrap()).unwrap();
+    while conn.is_handshaking() {
+        conn.complete_io(&mut sock).unwrap();
+    }
+    while conn.wants_write() {
+        conn.write_tls(&mut sock).unwrap();
+    }
+    let mut bang = [0u8; 1];
+    loop {
+        match conn.reader().read(&mut bang) {
+            Ok(1) => break,
+            Ok(n) => panic!("read {n} bytes"),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => panic!("read: {e}"),
+        }
+        assert!(conn.read_tls(&mut sock).unwrap() > 0, "server closed early");
+        conn.process_new_packets().unwrap();
+    }
+    assert_eq!(&bang, b"!");
+    let (seq, secrets) = conn.dangerous_extract_secrets().unwrap().tx;
+    let ConnectionTrafficSecrets::Aes128Gcm { key, iv } = secrets else {
+        panic!("not AES-128-GCM");
+    };
+    let mut enc = TLS13.tls13().unwrap().aead_alg.encrypter(key, iv);
+    let records: [(ContentType, &[u8]); 3] = [
+        (ContentType::ApplicationData, b""),
+        (ContentType::Alert, &[1, 0]),
+        (ContentType::ApplicationData, b"pipelined"),
+    ];
+    let mut wire = Vec::new();
+    for (i, (typ, payload)) in records.into_iter().enumerate() {
+        let msg = OutboundPlainMessage {
+            typ,
+            version: ProtocolVersion::TLSv1_2,
+            payload: OutboundChunks::Single(payload),
+        };
+        wire.extend(enc.encrypt(msg, seq + i as u64).unwrap().encode());
+    }
+    sock.write_all(&wire).unwrap();
+    sent.send(()).unwrap();
+    sock.read(&mut [0u8; 64])
+}
+
+/// An empty application-data record makes the kernel's `recvmsg` return 0 once, like the end
+/// of stream (`KtlsStream::poll_read` asks again too): the linger's discarding goes on past it,
+/// through the close_notify and data behind it, so the close sends FIN, not RST.
+#[test]
+fn drop_linger_discards_past_an_empty_record() {
+    use super::drain::{linger_close, DrainTarget};
+    let mut rt = RuntimeBuilder::<IoUringDriver>::new()
+        .enable_timer()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (sent_tx, sent_rx) = mpsc::channel();
+        let client = thread::spawn(move || empty_record_client(addr, sent_tx));
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut s = tcp.into_ktls(server_config(TLS13)).await.unwrap();
+        s.write_all(b"!").await.unwrap();
+        sent_rx.recv_timeout(IO_TIMEOUT).unwrap();
+        // Let the records arrive (loopback: well within this) before the linger reads.
+        crate::time::sleep(Duration::from_millis(20)).await;
+        let io = dup_socket(&s);
+        drop(s);
+        set_linger(io.as_raw_fd(), Some(1));
+        assert!(linger_close(io, DrainTarget::never()), "must linger");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !client.is_finished() {
+            assert!(Instant::now() < deadline, "client hung");
+            crate::time::sleep(Duration::from_millis(2)).await;
+        }
+        match client.join().unwrap() {
+            Ok(0) => {}
+            other => panic!("expected FIN, got {other:?}"),
+        }
+    });
+}
