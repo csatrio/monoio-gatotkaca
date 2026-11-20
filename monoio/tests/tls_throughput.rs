@@ -28,8 +28,38 @@ struct Counting {
     stats: Rc<Stats>,
 }
 
-// SAFETY: forwards to `TcpStream`, whose read and write sides are independent.
-unsafe impl Split for Counting {}
+// SAFETY: forwards each side to the same side of `TcpStream` (whose `Split` impl is sound), so
+// `TcpStream`'s caller contract holds whenever ours does; `stats` is only touched through `Cell`s.
+unsafe impl Split for Counting {
+    async unsafe fn read_shared<T: IoBufMut>(&self, buf: T) -> BufResult<usize, T> {
+        self.stats.reads.set(self.stats.reads.get() + 1);
+        // SAFETY: read side, under our caller's contract.
+        unsafe { self.inner.read_shared(buf) }.await
+    }
+    async unsafe fn readv_shared<T: IoVecBufMut>(&self, buf: T) -> BufResult<usize, T> {
+        self.stats.reads.set(self.stats.reads.get() + 1);
+        // SAFETY: read side, under our caller's contract.
+        unsafe { self.inner.readv_shared(buf) }.await
+    }
+    async unsafe fn write_shared<T: IoBuf>(&self, buf: T) -> BufResult<usize, T> {
+        self.stats.writes.set(self.stats.writes.get() + 1);
+        // SAFETY: write side, under our caller's contract.
+        unsafe { self.inner.write_shared(buf) }.await
+    }
+    async unsafe fn writev_shared<T: IoVecBuf>(&self, buf: T) -> BufResult<usize, T> {
+        self.stats.writes.set(self.stats.writes.get() + 1);
+        // SAFETY: write side, under our caller's contract.
+        unsafe { self.inner.writev_shared(buf) }.await
+    }
+    async unsafe fn flush_shared(&self) -> std::io::Result<()> {
+        // SAFETY: write side, under our caller's contract.
+        unsafe { self.inner.flush_shared() }.await
+    }
+    async unsafe fn shutdown_shared(&self) -> std::io::Result<()> {
+        // SAFETY: write side, under our caller's contract.
+        unsafe { self.inner.shutdown_shared() }.await
+    }
+}
 
 impl AsyncReadRent for Counting {
     async fn read<T: IoBufMut>(&mut self, buf: T) -> BufResult<usize, T> {

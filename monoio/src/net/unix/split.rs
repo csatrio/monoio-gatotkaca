@@ -22,15 +22,13 @@ impl UnixOwnedReadHalf {
     /// Returns the remote address that this stream is connected to.
     #[inline]
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
-        // SAFETY: the `Rc` keeps the stream alive as long as `self`; `peer_addr` takes `&self`.
-        unsafe { &*self.0.get() }.peer_addr()
+        self.0.peer_addr()
     }
 
     /// Returns the local address that this stream is bound to.
     #[inline]
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        // SAFETY: the `Rc` keeps the stream alive as long as `self`; `local_addr` takes `&self`.
-        unsafe { &*self.0.get() }.local_addr()
+        self.0.local_addr()
     }
 
     /// See [`UnixStream::recv_with_flags`].
@@ -39,8 +37,7 @@ impl UnixOwnedReadHalf {
         buf: T,
         flags: MsgFlags,
     ) -> BufResult<usize, T> {
-        // Safety: halves of one stream share a thread; the op only clones the fd.
-        let stream = unsafe { &*self.0.get() };
+        let stream = &*self.0;
         stream.recv_with_flags(buf, flags).await
     }
 
@@ -50,41 +47,39 @@ impl UnixOwnedReadHalf {
         buf: T,
         flags: MsgFlags,
     ) -> BufResult<usize, T> {
-        let stream = unsafe { &*self.0.get() };
+        let stream = &*self.0;
         stream.recv_poll_first(buf, flags).await
     }
 
     /// See [`UnixStream::recv_op`]. The future does not borrow the half.
     #[inline]
     pub fn recv_op<T: IoBufMut>(&self, buf: T) -> RecvFuture<T> {
-        // Safety: halves of one stream share a thread; the op only clones the fd.
-        unsafe { &*self.0.get() }.recv_op(buf)
+        self.0.recv_op(buf)
     }
 
     /// See [`UnixStream::recv_with_flags_op`].
     #[inline]
     pub fn recv_with_flags_op<T: IoBufMut>(&self, buf: T, flags: MsgFlags) -> RecvFuture<T> {
-        unsafe { &*self.0.get() }.recv_with_flags_op(buf, flags)
+        self.0.recv_with_flags_op(buf, flags)
     }
 
     /// See [`UnixStream::recv_poll_first_op`].
     #[inline]
     pub fn recv_poll_first_op<T: IoBufMut>(&self, buf: T, flags: MsgFlags) -> RecvFuture<T> {
-        unsafe { &*self.0.get() }.recv_poll_first_op(buf, flags)
+        self.0.recv_poll_first_op(buf, flags)
     }
 
     /// See [`UnixStream::readv_op`].
     #[inline]
     pub fn readv_op<T: IoVecBufMut>(&self, buf_vec: T) -> ReadvFuture<T> {
-        unsafe { &*self.0.get() }.readv_op(buf_vec)
+        self.0.readv_op(buf_vec)
     }
 
     /// See [`UnixStream::try_recv`]: one non-blocking `recv(2)`; `WouldBlock` also while a ring
     /// receive of the stream is in flight.
     #[inline]
     pub fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize> {
-        // Safety: halves of one stream share a thread; the call only reads the fd handle.
-        unsafe { &*self.0.get() }.try_recv(buf)
+        self.0.try_recv(buf)
     }
 
     /// See [`UnixStream::poll_read_ready`]. Shares the stream's readiness.
@@ -93,33 +88,25 @@ impl UnixOwnedReadHalf {
         &self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<io::Result<crate::io::Ready>> {
-        // Safety: halves of one stream share a thread; the call only reads the fd handle.
-        unsafe { &*self.0.get() }.poll_read_ready(cx)
+        self.0.poll_read_ready(cx)
     }
 
     /// See [`UnixStream::clear_readiness`].
     #[inline]
     pub fn clear_readiness(&self, ready: crate::io::Ready) {
-        unsafe { &*self.0.get() }.clear_readiness(ready)
+        self.0.clear_readiness(ready)
     }
 
     /// See [`UnixStream::ready`]. Shares the stream's readiness; every waiter is woken.
     #[inline]
     pub async fn ready(&self, interest: crate::io::Interest) -> io::Result<crate::io::Ready> {
-        // SAFETY: the `Rc` keeps the stream alive while this half exists, and `Rc` makes both
-        // halves `!Send`, so they live on one thread. This `&Stream` is held across the await
-        // and may overlap a `&mut Stream` that the other half forms in its `AsyncReadRent` /
-        // `AsyncWriteRent` impls (io/util/split.rs). Neither side writes a field through its
-        // reference (the IO paths only read `fd`), so nothing observes a mutation, but the
-        // overlap is still a Stacked Borrows violation inherited from upstream (issue #114).
-        unsafe { &*self.0.get() }.ready(interest).await
+        self.0.ready(interest).await
     }
 
     /// See [`UnixStream::readable`].
     #[inline]
     pub async fn readable(&self) -> io::Result<()> {
-        // SAFETY: as in `ready` above.
-        unsafe { &*self.0.get() }.readable().await
+        self.0.readable().await
     }
 
     /// See [`UnixStream::try_io`].
@@ -129,14 +116,13 @@ impl UnixOwnedReadHalf {
         interest: crate::io::Interest,
         f: impl FnOnce() -> io::Result<R>,
     ) -> io::Result<R> {
-        // SAFETY: as in `ready` above.
-        unsafe { &*self.0.get() }.try_io(interest, f)
+        self.0.try_io(interest, f)
     }
 
     /// See [`UnixStream::try_recv_uninit`].
     #[inline]
     pub fn try_recv_uninit(&self, buf: &mut [std::mem::MaybeUninit<u8>]) -> io::Result<usize> {
-        unsafe { &*self.0.get() }.try_recv_uninit(buf)
+        self.0.try_recv_uninit(buf)
     }
 }
 
@@ -147,14 +133,13 @@ impl UnixOwnedWriteHalf {
         buf: T,
         flags: MsgFlags,
     ) -> BufResult<usize, T> {
-        // Safety: halves of one stream share a thread; the op only clones the fd.
-        let stream = unsafe { &*self.0.get() };
+        let stream = &*self.0;
         stream.send_with_flags(buf, flags).await
     }
 
     /// See [`UnixStream::send_vectored`].
     pub async fn send_vectored<T: IoVecBuf>(&mut self, buf_vec: T) -> BufResult<usize, T> {
-        let stream = unsafe { &*self.0.get() };
+        let stream = &*self.0;
         stream.send_vectored(buf_vec).await
     }
 
@@ -164,33 +149,32 @@ impl UnixOwnedWriteHalf {
         buf_vec: T,
         flags: MsgFlags,
     ) -> BufResult<usize, T> {
-        let stream = unsafe { &*self.0.get() };
+        let stream = &*self.0;
         stream.send_vectored_with_flags(buf_vec, flags).await
     }
 
     /// See [`UnixStream::send_op`]. The future does not borrow the half.
     #[inline]
     pub fn send_op<T: IoBuf>(&self, buf: T) -> SendFuture<T> {
-        // Safety: halves of one stream share a thread; the op only clones the fd.
-        unsafe { &*self.0.get() }.send_op(buf)
+        self.0.send_op(buf)
     }
 
     /// See [`UnixStream::send_with_flags_op`].
     #[inline]
     pub fn send_with_flags_op<T: IoBuf>(&self, buf: T, flags: MsgFlags) -> SendFuture<T> {
-        unsafe { &*self.0.get() }.send_with_flags_op(buf, flags)
+        self.0.send_with_flags_op(buf, flags)
     }
 
     /// See [`UnixStream::writev_op`].
     #[inline]
     pub fn writev_op<T: IoVecBuf>(&self, buf_vec: T) -> WritevFuture<T> {
-        unsafe { &*self.0.get() }.writev_op(buf_vec)
+        self.0.writev_op(buf_vec)
     }
 
     /// See [`UnixStream::send_vectored_op`]. The future does not borrow the half.
     #[inline]
     pub fn send_vectored_op<T: IoVecBuf>(&self, bufs: T) -> SendVectoredFuture<T> {
-        unsafe { &*self.0.get() }.send_vectored_op(bufs)
+        self.0.send_vectored_op(bufs)
     }
 
     /// See [`UnixStream::send_vectored_with_flags_op`].
@@ -200,15 +184,14 @@ impl UnixOwnedWriteHalf {
         bufs: T,
         flags: MsgFlags,
     ) -> SendVectoredFuture<T> {
-        unsafe { &*self.0.get() }.send_vectored_with_flags_op(bufs, flags)
+        self.0.send_vectored_with_flags_op(bufs, flags)
     }
 
     /// See [`UnixStream::try_send`]: one non-blocking `send(2)`; `WouldBlock` also while a
     /// ring send of the stream is in flight.
     #[inline]
     pub fn try_send(&self, buf: &[u8]) -> io::Result<usize> {
-        // Safety: halves of one stream share a thread; the call only reads the fd handle.
-        unsafe { &*self.0.get() }.try_send(buf)
+        self.0.try_send(buf)
     }
 
     /// See [`UnixStream::poll_write_ready`]. Shares the stream's readiness.
@@ -217,33 +200,25 @@ impl UnixOwnedWriteHalf {
         &self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<io::Result<crate::io::Ready>> {
-        // Safety: halves of one stream share a thread; the call only reads the fd handle.
-        unsafe { &*self.0.get() }.poll_write_ready(cx)
+        self.0.poll_write_ready(cx)
     }
 
     /// See [`UnixStream::clear_readiness`].
     #[inline]
     pub fn clear_readiness(&self, ready: crate::io::Ready) {
-        unsafe { &*self.0.get() }.clear_readiness(ready)
+        self.0.clear_readiness(ready)
     }
 
     /// See [`UnixStream::ready`]. Shares the stream's readiness; every waiter is woken.
     #[inline]
     pub async fn ready(&self, interest: crate::io::Interest) -> io::Result<crate::io::Ready> {
-        // SAFETY: the `Rc` keeps the stream alive while this half exists, and `Rc` makes both
-        // halves `!Send`, so they live on one thread. This `&Stream` is held across the await
-        // and may overlap a `&mut Stream` that the other half forms in its `AsyncReadRent` /
-        // `AsyncWriteRent` impls (io/util/split.rs). Neither side writes a field through its
-        // reference (the IO paths only read `fd`), so nothing observes a mutation, but the
-        // overlap is still a Stacked Borrows violation inherited from upstream (issue #114).
-        unsafe { &*self.0.get() }.ready(interest).await
+        self.0.ready(interest).await
     }
 
     /// See [`UnixStream::writable`].
     #[inline]
     pub async fn writable(&self) -> io::Result<()> {
-        // SAFETY: as in `ready` above.
-        unsafe { &*self.0.get() }.writable().await
+        self.0.writable().await
     }
 
     /// See [`UnixStream::try_io`].
@@ -253,56 +228,51 @@ impl UnixOwnedWriteHalf {
         interest: crate::io::Interest,
         f: impl FnOnce() -> io::Result<R>,
     ) -> io::Result<R> {
-        // SAFETY: as in `ready` above.
-        unsafe { &*self.0.get() }.try_io(interest, f)
+        self.0.try_io(interest, f)
     }
 
     /// See [`UnixStream::try_send_vectored`].
     #[inline]
     pub fn try_send_vectored(&self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
-        unsafe { &*self.0.get() }.try_send_vectored(bufs)
+        self.0.try_send_vectored(bufs)
     }
 
     /// See [`UnixStream::send_eager`]. The future does not borrow the half.
     #[inline]
     pub fn send_eager<T: IoBuf>(&self, buf: T) -> SendFuture<T> {
-        unsafe { &*self.0.get() }.send_eager(buf)
+        self.0.send_eager(buf)
     }
 
     /// See [`UnixStream::send_eager_with_flags`].
     #[inline]
     pub fn send_eager_with_flags<T: IoBuf>(&self, buf: T, flags: MsgFlags) -> SendFuture<T> {
-        unsafe { &*self.0.get() }.send_eager_with_flags(buf, flags)
+        self.0.send_eager_with_flags(buf, flags)
     }
 
     /// See [`UnixStream::set_eager_send`]. The switch belongs to the socket: `write` and
     /// `write_all` of this half follow it.
     #[inline]
     pub fn set_eager_send(&self, on: bool) {
-        unsafe { &*self.0.get() }.set_eager_send(on)
+        self.0.set_eager_send(on)
     }
 
     /// See [`UnixStream::eager_send`].
     #[inline]
     pub fn eager_send(&self) -> bool {
-        unsafe { &*self.0.get() }.eager_send()
+        self.0.eager_send()
     }
 }
 
 impl AsReadFd for UnixOwnedReadHalf {
     #[inline]
     fn as_reader_fd(&mut self) -> &SharedFdWrapper {
-        // SAFETY: the `Rc` keeps the stream alive as long as `self`; this only reads `fd`
-        // through a shared reference, so it forms no `&mut Stream`.
-        SharedFdWrapper::new(&unsafe { &*self.0.get() }.fd)
+        SharedFdWrapper::new(&self.0.fd)
     }
 }
 
 impl AsWriteFd for UnixOwnedWriteHalf {
     #[inline]
     fn as_writer_fd(&mut self) -> &SharedFdWrapper {
-        // SAFETY: the `Rc` keeps the stream alive as long as `self`; this only reads `fd`
-        // through a shared reference, so it forms no `&mut Stream`.
-        SharedFdWrapper::new(&unsafe { &*self.0.get() }.fd)
+        SharedFdWrapper::new(&self.0.fd)
     }
 }

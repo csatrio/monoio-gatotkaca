@@ -40,6 +40,6 @@ pub(crate) use util::operation_canceled;
 #[cfg(feature = "splice")]
 pub use util::zero_copy;
 pub use util::{
-    copy, BufReader, BufWriter, CancelHandle, Canceller, OwnedReadHalf, OwnedWriteHalf,
-    PrefixedReadIo, Split, Splitable,
+    copy, BufReader, BufWriter, CancelHandle, CancelableSplit, Canceller, OwnedReadHalf,
+    OwnedWriteHalf, PrefixedReadIo, Split, Splitable,
 };

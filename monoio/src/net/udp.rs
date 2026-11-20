@@ -11,7 +11,7 @@ use std::{
 use crate::{
     buf::{IoBuf, IoBufMut},
     driver::{op::Op, shared_fd::SharedFd},
-    io::{operation_canceled, CancelHandle, Split},
+    io::{operation_canceled, CancelHandle},
 };
 
 /// A UDP socket.
@@ -27,9 +27,6 @@ use crate::{
 pub struct UdpSocket {
     fd: SharedFd,
 }
-
-/// UdpSocket is safe to split to two parts
-unsafe impl Split for UdpSocket {}
 
 impl UdpSocket {
     pub(crate) fn from_shared_fd(fd: SharedFd) -> Self {

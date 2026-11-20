@@ -16,7 +16,7 @@ use crate::{
         as_fd::{AsReadFd, AsWriteFd, SharedFdWrapper},
         futures::{ReadvFuture, RecvFuture, SendFuture, WritevFuture},
         operation_canceled, AsyncReadRent, AsyncWriteRent, CancelHandle, CancelableAsyncReadRent,
-        CancelableAsyncWriteRent, Split,
+        CancelableAsyncWriteRent, CancelableSplit, Split,
     },
     net::{flags, new_socket, MsgFlags},
     BufResult,
@@ -26,9 +26,6 @@ use crate::{
 pub struct UnixStream {
     pub(super) fd: SharedFd,
 }
-
-/// UnixStream is safe to split to two parts
-unsafe impl Split for UnixStream {}
 
 impl UnixStream {
     pub(crate) fn from_shared_fd(fd: SharedFd) -> Self {
@@ -357,9 +354,27 @@ impl std::fmt::Debug for UnixStream {
     }
 }
 
-impl AsyncWriteRent for UnixStream {
+// SAFETY: every method only reads `self.fd` (an `Arc`-backed handle with interior state) and
+// starts an op or a direct syscall on it; no `&mut` is formed, so a read-side and a write-side
+// future can run interleaved (or on two threads when `UnixStream: Sync`).
+unsafe impl Split for UnixStream {
     #[inline]
-    fn write<T: IoBuf>(&mut self, buf: T) -> impl Future<Output = BufResult<usize, T>> {
+    unsafe fn read_shared<T: IoBufMut>(&self, buf: T) -> impl Future<Output = BufResult<usize, T>> {
+        // Submit the read operation
+        self.recv_op(buf)
+    }
+
+    #[inline]
+    unsafe fn readv_shared<T: IoVecBufMut>(
+        &self,
+        buf: T,
+    ) -> impl Future<Output = BufResult<usize, T>> {
+        // Submit the read operation
+        self.readv_op(buf)
+    }
+
+    #[inline]
+    unsafe fn write_shared<T: IoBuf>(&self, buf: T) -> impl Future<Output = BufResult<usize, T>> {
         // Submit the write operation; with `set_eager_send`, a direct send first.
         if self.fd.eager_send() {
             self.send_eager(buf)
@@ -369,7 +384,10 @@ impl AsyncWriteRent for UnixStream {
     }
 
     #[inline]
-    fn writev<T: IoVecBuf>(&mut self, buf_vec: T) -> impl Future<Output = BufResult<usize, T>> {
+    unsafe fn writev_shared<T: IoVecBuf>(
+        &self,
+        buf_vec: T,
+    ) -> impl Future<Output = BufResult<usize, T>> {
         if self.fd.eager_send() {
             crate::driver::op::write::writev_eager(&self.fd, buf_vec)
         } else {
@@ -378,12 +396,12 @@ impl AsyncWriteRent for UnixStream {
     }
 
     #[inline]
-    async fn flush(&mut self) -> std::io::Result<()> {
+    async unsafe fn flush_shared(&self) -> std::io::Result<()> {
         // Unix stream does not need flush.
         Ok(())
     }
 
-    fn shutdown(&mut self) -> impl Future<Output = std::io::Result<()>> {
+    unsafe fn shutdown_shared(&self) -> impl Future<Output = std::io::Result<()>> {
         // We could use shutdown op here, which requires kernel 5.11+.
         // However, for simplicity, we just close the socket using direct syscall.
         let fd = self.as_raw_fd();
@@ -396,82 +414,11 @@ impl AsyncWriteRent for UnixStream {
     }
 }
 
-impl CancelableAsyncWriteRent for UnixStream {
+// SAFETY: as for `Split`.
+unsafe impl CancelableSplit for UnixStream {
     #[inline]
-    async fn cancelable_write<T: IoBuf>(
-        &mut self,
-        buf: T,
-        c: CancelHandle,
-    ) -> crate::BufResult<usize, T> {
-        let fd = self.fd.clone();
-
-        if c.canceled() {
-            return (Err(operation_canceled()), buf);
-        }
-
-        let op = match Op::send(fd, buf) {
-            Ok(op) => op,
-            Err((e, buf)) => return (Err(e), buf),
-        };
-        let _guard = c.associate_op(op.op_canceller());
-        op.result().await
-    }
-
-    #[inline]
-    async fn cancelable_writev<T: IoVecBuf>(
-        &mut self,
-        buf_vec: T,
-        c: CancelHandle,
-    ) -> crate::BufResult<usize, T> {
-        let fd = self.fd.clone();
-
-        if c.canceled() {
-            return (Err(operation_canceled()), buf_vec);
-        }
-
-        let op = match Op::writev(fd.clone(), buf_vec) {
-            Ok(op) => op,
-            Err((e, buf)) => return (Err(e), buf),
-        };
-        let _guard = c.associate_op(op.op_canceller());
-        op.result().await
-    }
-
-    #[inline]
-    async fn cancelable_flush(&mut self, _c: CancelHandle) -> io::Result<()> {
-        // Unix stream does not need flush.
-        Ok(())
-    }
-
-    async fn cancelable_shutdown(&mut self, _c: CancelHandle) -> io::Result<()> {
-        // We could use shutdown op here, which requires kernel 5.11+.
-        // However, for simplicity, we just close the socket using direct syscall.
-        let fd = self.as_raw_fd();
-        match unsafe { libc::shutdown(fd, libc::SHUT_WR) } {
-            -1 => Err(io::Error::last_os_error()),
-            _ => Ok(()),
-        }
-    }
-}
-
-impl AsyncReadRent for UnixStream {
-    #[inline]
-    fn read<T: IoBufMut>(&mut self, buf: T) -> impl Future<Output = BufResult<usize, T>> {
-        // Submit the read operation
-        self.recv_op(buf)
-    }
-
-    #[inline]
-    fn readv<T: IoVecBufMut>(&mut self, buf: T) -> impl Future<Output = BufResult<usize, T>> {
-        // Submit the read operation
-        self.readv_op(buf)
-    }
-}
-
-impl CancelableAsyncReadRent for UnixStream {
-    #[inline]
-    async fn cancelable_read<T: IoBufMut>(
-        &mut self,
+    async unsafe fn cancelable_read_shared<T: IoBufMut>(
+        &self,
         buf: T,
         c: CancelHandle,
     ) -> crate::BufResult<usize, T> {
@@ -490,8 +437,8 @@ impl CancelableAsyncReadRent for UnixStream {
     }
 
     #[inline]
-    async fn cancelable_readv<T: IoVecBufMut>(
-        &mut self,
+    async unsafe fn cancelable_readv_shared<T: IoVecBufMut>(
+        &self,
         buf: T,
         c: CancelHandle,
     ) -> crate::BufResult<usize, T> {
@@ -507,5 +454,149 @@ impl CancelableAsyncReadRent for UnixStream {
         };
         let _guard = c.associate_op(op.op_canceller());
         op.result().await
+    }
+
+    #[inline]
+    async unsafe fn cancelable_write_shared<T: IoBuf>(
+        &self,
+        buf: T,
+        c: CancelHandle,
+    ) -> crate::BufResult<usize, T> {
+        let fd = self.fd.clone();
+
+        if c.canceled() {
+            return (Err(operation_canceled()), buf);
+        }
+
+        let op = match Op::send(fd, buf) {
+            Ok(op) => op,
+            Err((e, buf)) => return (Err(e), buf),
+        };
+        let _guard = c.associate_op(op.op_canceller());
+        op.result().await
+    }
+
+    #[inline]
+    async unsafe fn cancelable_writev_shared<T: IoVecBuf>(
+        &self,
+        buf_vec: T,
+        c: CancelHandle,
+    ) -> crate::BufResult<usize, T> {
+        let fd = self.fd.clone();
+
+        if c.canceled() {
+            return (Err(operation_canceled()), buf_vec);
+        }
+
+        let op = match Op::writev(fd.clone(), buf_vec) {
+            Ok(op) => op,
+            Err((e, buf)) => return (Err(e), buf),
+        };
+        let _guard = c.associate_op(op.op_canceller());
+        op.result().await
+    }
+
+    #[inline]
+    async unsafe fn cancelable_flush_shared(&self, _c: CancelHandle) -> io::Result<()> {
+        // Unix stream does not need flush.
+        Ok(())
+    }
+
+    async unsafe fn cancelable_shutdown_shared(&self, _c: CancelHandle) -> io::Result<()> {
+        // We could use shutdown op here, which requires kernel 5.11+.
+        // However, for simplicity, we just close the socket using direct syscall.
+        let fd = self.as_raw_fd();
+        match unsafe { libc::shutdown(fd, libc::SHUT_WR) } {
+            -1 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        }
+    }
+}
+
+// The `&mut self` traits forward to the shared methods.
+// SAFETY (every forward below): the methods of `Split`/`CancelableSplit` for UnixStream have no
+// precondition beyond those of the trait, and `&mut self` excludes any other future of this
+// stream for as long as the returned one lives.
+impl AsyncWriteRent for UnixStream {
+    #[inline]
+    fn write<T: IoBuf>(&mut self, buf: T) -> impl Future<Output = BufResult<usize, T>> {
+        unsafe { self.write_shared(buf) }
+    }
+
+    #[inline]
+    fn writev<T: IoVecBuf>(&mut self, buf_vec: T) -> impl Future<Output = BufResult<usize, T>> {
+        unsafe { self.writev_shared(buf_vec) }
+    }
+
+    #[inline]
+    fn flush(&mut self) -> impl Future<Output = std::io::Result<()>> {
+        unsafe { self.flush_shared() }
+    }
+
+    #[inline]
+    fn shutdown(&mut self) -> impl Future<Output = std::io::Result<()>> {
+        unsafe { self.shutdown_shared() }
+    }
+}
+
+impl CancelableAsyncWriteRent for UnixStream {
+    #[inline]
+    fn cancelable_write<T: IoBuf>(
+        &mut self,
+        buf: T,
+        c: CancelHandle,
+    ) -> impl Future<Output = BufResult<usize, T>> {
+        unsafe { self.cancelable_write_shared(buf, c) }
+    }
+
+    #[inline]
+    fn cancelable_writev<T: IoVecBuf>(
+        &mut self,
+        buf_vec: T,
+        c: CancelHandle,
+    ) -> impl Future<Output = BufResult<usize, T>> {
+        unsafe { self.cancelable_writev_shared(buf_vec, c) }
+    }
+
+    #[inline]
+    fn cancelable_flush(&mut self, c: CancelHandle) -> impl Future<Output = io::Result<()>> {
+        unsafe { self.cancelable_flush_shared(c) }
+    }
+
+    #[inline]
+    fn cancelable_shutdown(&mut self, c: CancelHandle) -> impl Future<Output = io::Result<()>> {
+        unsafe { self.cancelable_shutdown_shared(c) }
+    }
+}
+
+impl AsyncReadRent for UnixStream {
+    #[inline]
+    fn read<T: IoBufMut>(&mut self, buf: T) -> impl Future<Output = BufResult<usize, T>> {
+        unsafe { self.read_shared(buf) }
+    }
+
+    #[inline]
+    fn readv<T: IoVecBufMut>(&mut self, buf: T) -> impl Future<Output = BufResult<usize, T>> {
+        unsafe { self.readv_shared(buf) }
+    }
+}
+
+impl CancelableAsyncReadRent for UnixStream {
+    #[inline]
+    fn cancelable_read<T: IoBufMut>(
+        &mut self,
+        buf: T,
+        c: CancelHandle,
+    ) -> impl Future<Output = BufResult<usize, T>> {
+        unsafe { self.cancelable_read_shared(buf, c) }
+    }
+
+    #[inline]
+    fn cancelable_readv<T: IoVecBufMut>(
+        &mut self,
+        buf: T,
+        c: CancelHandle,
+    ) -> impl Future<Output = BufResult<usize, T>> {
+        unsafe { self.cancelable_readv_shared(buf, c) }
     }
 }

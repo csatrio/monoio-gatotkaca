@@ -217,22 +217,20 @@ async fn splice_counts() {
     {
         let mut splice = std::pin::pin!(rx.splice_to(&mut aw, 7));
         assert!(poll_once(splice.as_mut()).is_pending());
-        // SAFETY: one thread; the call only reads the fd handle.
-        assert!(would_block(unsafe { &*a_stream.get() }.try_send(b"x")));
+        assert!(would_block(a_stream.try_send(b"x")));
         assert_eq!(splice.await.unwrap(), 7);
     }
-    assert_eq!(unsafe { &*a_stream.get() }.try_send(b"!").unwrap(), 1);
+    assert_eq!(a_stream.try_send(b"!").unwrap(), 1);
 
     // socket → pipe
     let (rx2, tx2) = new_pipe().unwrap();
     {
         use std::os::fd::AsRawFd;
         // The data is queued; the splice is pushed, not submitted.
-        wait_readable(unsafe { &*b_stream.get() }.as_raw_fd());
+        wait_readable(b_stream.as_raw_fd());
         let mut splice = std::pin::pin!(tx2.splice_from(&mut br, 8));
         assert!(poll_once(splice.as_mut()).is_pending());
-        // SAFETY: as above.
-        assert!(would_block(unsafe { &*b_stream.get() }.try_recv(&mut buf)));
+        assert!(would_block(b_stream.try_recv(&mut buf)));
         // "spliced" and "!" may arrive as one or two segments.
         let n = splice.await.unwrap();
         assert!(n == 7 || n == 8, "{n}");

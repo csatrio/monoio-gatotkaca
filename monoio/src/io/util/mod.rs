@@ -15,4 +15,4 @@ pub use copy::copy;
 #[cfg(feature = "splice")]
 pub use copy::zero_copy;
 pub use prefixed_io::PrefixedReadIo;
-pub use split::{OwnedReadHalf, OwnedWriteHalf, Split, Splitable};
+pub use split::{CancelableSplit, OwnedReadHalf, OwnedWriteHalf, Split, Splitable};

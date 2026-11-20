@@ -1,4 +1,7 @@
 use std::{
+    cell::{Cell, UnsafeCell},
+    fmt,
+    future::Future,
     io::{self, IoSlice, Read, Write},
     mem,
     ops::{Deref, DerefMut},
@@ -29,26 +32,79 @@ pub(crate) struct StreamOptions {
 ///
 /// Data moves through a read and a write staging buffer (64 KiB plus record overhead by default,
 /// see `read_buffer`/`write_buffer` on the acceptor and connector).
-#[derive(Debug)]
+///
+/// The stream can be split ([`Splitable::into_split`](crate::io::Splitable::into_split)) when
+/// `IO` can: the read half and the write half then share the stream through `&Stream` (see
+/// [`Split`]). The read half never writes: records rustls queues while reading (alerts, key
+/// update replies) go out with the write half's next `write`/`flush`/`shutdown`.
+//
+// Aliasing rules (what makes the `&self` split paths sound; `Stream` is `!Sync` through the
+// cells, so all of this is on one thread):
+// - `session` is used by both sides. Every access in the split paths is one `with_session` call:
+//   a `&mut C` that lives for a synchronous closure which neither awaits nor reaches the cell
+//   again. So no `&mut C` exists across an `.await`, i.e. whenever the other side (or user code
+//   calling `alpn_protocol`) runs.
+// - `rd` is only used by the read side, `wr` only by the write side. A side's future holds a
+//   `&mut` to its state across awaits; `Split`'s caller contract allows at most one future per
+//   side at a time and no `&mut Stream` meanwhile, and no `&self` method touches `rd`/`wr`.
+// - `io` is used by the read side only through `Split::read_shared` (`SharedReader`) and by the
+//   write side only through the write-side `*_shared` methods (`SharedWriter`), each side's calls
+//   being sequential: that is `IO`'s own `Split` contract.
+// - `coalesce` is a `Cell`: it is copied out, never borrowed.
+// The `&mut self` paths reach the same state through `get_mut` or a `&UnsafeCell` reborrowed
+// from `&mut self`, so nothing else can alias it there.
 pub struct Stream<IO, C> {
     pub(crate) io: IO,
-    pub(crate) session: C,
-    r_buffer: ReadBuffer,
-    w_buffer: WriteBuffer,
+    session: UnsafeCell<C>,
+    rd: UnsafeCell<ReadState>,
+    wr: UnsafeCell<WriteState>,
     /// Write coalescing: `write` only buffers, `flush`/`shutdown` (or a full buffer) send.
-    coalesce: bool,
-    /// Plaintext gathered by coalesced small writes, encrypted as one record (at most 16 KiB).
-    pending: Vec<u8>,
+    coalesce: Cell<bool>,
+}
+
+/// State used only by the read side.
+struct ReadState {
+    r_buffer: ReadBuffer,
     /// Error found while decrypting already buffered data after some plaintext was returned;
     /// reported by the next read.
     read_err: Option<io::Error>,
+}
+
+/// State used only by the write side.
+struct WriteState {
+    w_buffer: WriteBuffer,
+    /// Plaintext gathered by coalesced small writes, encrypted as one record (at most 16 KiB).
+    pending: Vec<u8>,
+}
+
+/// Run `f` on the session.
+///
+/// # Safety
+///
+/// No other reference to the session is live during the call (see the aliasing rules on
+/// [`Stream`]), and `f` does not reach `session` itself.
+#[inline]
+unsafe fn with_session<C, T>(session: &UnsafeCell<C>, f: impl FnOnce(&mut C) -> T) -> T {
+    // SAFETY: the caller guarantees that this `&mut` is the only reference to the session; it
+    // ends when the synchronous `f` returns.
+    f(unsafe { &mut *session.get() })
+}
+
+impl<IO: fmt::Debug, C: fmt::Debug> fmt::Debug for Stream<IO, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Stream")
+            .field("io", &self.io)
+            .field("session", self.session_ref())
+            .field("coalesce", &self.coalesce.get())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<IO> Stream<IO, ServerConnection> {
     #[inline]
     /// The ALPN protocol negotiated during the handshake, if any.
     pub fn alpn_protocol(&self) -> Option<Vec<u8>> {
-        self.session.alpn_protocol().map(|s| s.to_vec())
+        self.session_ref().alpn_protocol().map(|s| s.to_vec())
     }
 }
 
@@ -56,11 +112,9 @@ impl<IO> Stream<IO, ClientConnection> {
     #[inline]
     /// The ALPN protocol negotiated during the handshake, if any.
     pub fn alpn_protocol(&self) -> Option<Vec<u8>> {
-        self.session.alpn_protocol().map(|s| s.to_vec())
+        self.session_ref().alpn_protocol().map(|s| s.to_vec())
     }
 }
-
-unsafe impl<IO: Split, C> Split for Stream<IO, C> {}
 
 impl<IO, C> Stream<IO, C> {
     /// Wrap `io` with an already created (not yet handshaken) rustls session, using the default
@@ -72,18 +126,22 @@ impl<IO, C> Stream<IO, C> {
     pub(crate) fn with_options(io: IO, session: C, opts: StreamOptions) -> Self {
         Self {
             io,
-            session,
-            r_buffer: ReadBuffer::new(opts.read_buffer),
-            w_buffer: WriteBuffer::new(opts.write_buffer),
-            coalesce: opts.write_coalescing,
-            pending: Vec::new(),
-            read_err: None,
+            session: UnsafeCell::new(session),
+            rd: UnsafeCell::new(ReadState {
+                r_buffer: ReadBuffer::new(opts.read_buffer),
+                read_err: None,
+            }),
+            wr: UnsafeCell::new(WriteState {
+                w_buffer: WriteBuffer::new(opts.write_buffer),
+                pending: Vec::new(),
+            }),
+            coalesce: Cell::new(opts.write_coalescing),
         }
     }
 
     /// Split into the underlying IO and the rustls session. Buffered data is discarded.
     pub fn into_parts(self) -> (IO, C) {
-        (self.io, self.session)
+        (self.io, self.session.into_inner())
     }
 
     /// Enable or disable write coalescing (off by default).
@@ -94,263 +152,258 @@ impl<IO, C> Stream<IO, C> {
     /// **You must call `flush()`** before waiting for the peer, otherwise data may never be
     /// sent. When disabled, data is on the socket when `write` returns.
     pub fn set_write_coalescing(&mut self, enabled: bool) {
-        self.coalesce = enabled;
+        self.coalesce.set(enabled);
     }
 
     /// Whether write coalescing is enabled.
     pub fn write_coalescing(&self) -> bool {
-        self.coalesce
+        self.coalesce.get()
+    }
+
+    /// The session, shared.
+    fn session_ref(&self) -> &C {
+        // SAFETY: a `&mut C` only exists inside a synchronous `with_session` closure or behind
+        // `&mut self` (aliasing rules on `Stream`); neither can be live while this `&self` method
+        // runs on the stream's (only, `!Sync`) thread, and the returned `&C` borrows `self`, so
+        // it is gone before the next `&mut self` access. The split futures hold no `&mut C`
+        // across their awaits, which is the only time user code can run while they are alive.
+        unsafe { &*self.session.get() }
+    }
+
+    /// The read side of the TLS logic over `&mut self.io`.
+    fn reader(&mut self) -> Reader<'_, C, &mut IO> {
+        Reader {
+            st: self.rd.get_mut(),
+            session: &self.session,
+            io: &mut self.io,
+            send_alert: false,
+        }
+    }
+
+    /// The write side of the TLS logic over `&mut self.io`.
+    fn writer(&mut self) -> Writer<'_, C, &mut IO> {
+        Writer {
+            st: self.wr.get_mut(),
+            session: &self.session,
+            io: &mut self.io,
+            coalesce: self.coalesce.get(),
+        }
     }
 }
 
-impl<IO: AsyncReadRent + AsyncWriteRent, C, SD: SideData> Stream<IO, C>
+impl<IO: Split, C> Stream<IO, C> {
+    /// The read side of the TLS logic through `&self`, for [`Split`].
+    ///
+    /// # Safety
+    ///
+    /// Only for the read side of `Split`, under its caller contract: while the returned value
+    /// (and the futures of its methods) lives, no other read-side future of this stream exists
+    /// and no `&mut Self`.
+    unsafe fn shared_reader(&self) -> Reader<'_, C, SharedReader<'_, IO>> {
+        Reader {
+            // SAFETY: `rd` is only touched by the read side (aliasing rules on `Stream`), and the
+            // caller guarantees that this is the only read side alive.
+            st: unsafe { &mut *self.rd.get() },
+            session: &self.session,
+            // SAFETY: same contract, forwarded to `IO`'s read side.
+            io: unsafe { SharedReader::new(&self.io) },
+            send_alert: false,
+        }
+    }
+
+    /// The write side of the TLS logic through `&self`, for [`Split`].
+    ///
+    /// # Safety
+    ///
+    /// Only for the write side of `Split`, under its caller contract: while the returned value
+    /// (and the futures of its methods) lives, no other write-side future of this stream exists
+    /// and no `&mut Self`.
+    unsafe fn shared_writer(&self) -> Writer<'_, C, SharedWriter<'_, IO>> {
+        Writer {
+            // SAFETY: `wr` is only touched by the write side (aliasing rules on `Stream`), and
+            // the caller guarantees that this is the only write side alive.
+            st: unsafe { &mut *self.wr.get() },
+            session: &self.session,
+            // SAFETY: same contract, forwarded to `IO`'s write side.
+            io: unsafe { SharedWriter::new(&self.io) },
+            coalesce: self.coalesce.get(),
+        }
+    }
+}
+
+/// `IO`'s read side through `&IO` ([`Split::read_shared`]), as an [`AsyncReadRent`].
+struct SharedReader<'a, IO>(&'a IO);
+
+impl<'a, IO: Split> SharedReader<'a, IO> {
+    /// # Safety
+    ///
+    /// While the value lives, the owner only uses `io`'s read side through it, and `Split`'s
+    /// caller contract holds for `io`'s read side (no other read-side future, no `&mut IO`).
+    unsafe fn new(io: &'a IO) -> Self {
+        Self(io)
+    }
+}
+
+impl<IO: Split> AsyncReadRent for SharedReader<'_, IO> {
+    #[inline]
+    fn read<T: IoBufMut>(&mut self, buf: T) -> impl Future<Output = BufResult<usize, T>> {
+        // SAFETY: by `new`'s contract this adapter is `io`'s only read side; its futures borrow
+        // it mutably, so they run one at a time, and no `&mut IO` exists meanwhile.
+        unsafe { self.0.read_shared(buf) }
+    }
+
+    #[inline]
+    fn readv<T: IoVecBufMut>(&mut self, buf: T) -> impl Future<Output = BufResult<usize, T>> {
+        // SAFETY: as in `read`.
+        unsafe { self.0.readv_shared(buf) }
+    }
+}
+
+/// `IO`'s write side through `&IO` ([`Split::write_shared`] etc.), as an [`AsyncWriteRent`].
+struct SharedWriter<'a, IO>(&'a IO);
+
+impl<'a, IO: Split> SharedWriter<'a, IO> {
+    /// # Safety
+    ///
+    /// While the value lives, the owner only uses `io`'s write side through it, and `Split`'s
+    /// caller contract holds for `io`'s write side (no other write-side future, no `&mut IO`).
+    unsafe fn new(io: &'a IO) -> Self {
+        Self(io)
+    }
+}
+
+impl<IO: Split> AsyncWriteRent for SharedWriter<'_, IO> {
+    #[inline]
+    fn write<T: IoBuf>(&mut self, buf: T) -> impl Future<Output = BufResult<usize, T>> {
+        // SAFETY: by `new`'s contract this adapter is `io`'s only write side; its futures
+        // borrow it mutably, so they run one at a time, and no `&mut IO` exists meanwhile.
+        unsafe { self.0.write_shared(buf) }
+    }
+
+    #[inline]
+    fn writev<T: IoVecBuf>(&mut self, buf_vec: T) -> impl Future<Output = BufResult<usize, T>> {
+        // SAFETY: as in `write`.
+        unsafe { self.0.writev_shared(buf_vec) }
+    }
+
+    #[inline]
+    fn flush(&mut self) -> impl Future<Output = io::Result<()>> {
+        // SAFETY: as in `write`.
+        unsafe { self.0.flush_shared() }
+    }
+
+    #[inline]
+    fn shutdown(&mut self) -> impl Future<Output = io::Result<()>> {
+        // SAFETY: as in `write`.
+        unsafe { self.0.shutdown_shared() }
+    }
+}
+
+/// The read-side TLS logic: read state, the session (short accesses) and `IO`'s read side `R`
+/// (`&mut IO`, or [`SharedReader`] when split). It never writes.
+struct Reader<'a, C, R> {
+    st: &'a mut ReadState,
+    session: &'a UnsafeCell<C>,
+    io: R,
+    /// Set with an error after which rustls has an alert for the peer: the `&mut` path sends it
+    /// through the write side; the split read side leaves it to the write half.
+    send_alert: bool,
+}
+
+impl<C, SD: SideData, R: AsyncReadRent> Reader<'_, C, R>
 where
     C: DerefMut + Deref<Target = ConnectionCommon<SD>>,
 {
-    pub(crate) async fn read_io(&mut self, splitted: bool) -> io::Result<usize> {
+    async fn read_io(&mut self) -> io::Result<usize> {
         let n = loop {
-            match self.session.read_tls(&mut self.r_buffer) {
+            let r_buffer = &mut self.st.r_buffer;
+            // SAFETY: aliasing rules on `Stream`: a synchronous session access that does not
+            // reach the cell; no other session reference is live.
+            match unsafe { with_session(self.session, |s| s.read_tls(r_buffer)) } {
                 Ok(n) => {
                     break n;
                 }
                 Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    self.r_buffer.do_io(&mut self.io).await?;
+                    self.st.r_buffer.do_io(&mut self.io).await?;
                     continue;
                 }
                 Err(err) => return Err(err),
             }
         };
 
-        let state = match self.session.process_new_packets() {
-            Ok(state) => state,
-            Err(err) => {
-                // When split, the write half may be in use, so do not write from the read
-                // path. The user should manually shut down the stream on error.
-                if !splitted {
-                    let _ = self.write_io().await;
-                }
-                return Err(io::Error::new(io::ErrorKind::InvalidData, err));
-            }
+        // SAFETY: as above.
+        let state = unsafe {
+            with_session(self.session, |s| {
+                s.process_new_packets()
+                    .map(|state| state.peer_has_closed() && s.is_handshaking())
+            })
         };
-
-        if state.peer_has_closed() && self.session.is_handshaking() {
-            return Err(io::Error::new(
+        match state {
+            Ok(true) => Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "tls handshake alert",
-            ));
+            )),
+            Ok(false) => Ok(n),
+            Err(err) => {
+                // Only the `&mut` path sends the alert: when split, the write half may be in use.
+                // The user should manually shut down the stream on error.
+                self.send_alert = true;
+                Err(io::Error::new(io::ErrorKind::InvalidData, err))
+            }
         }
-
-        Ok(n)
     }
 
     /// Feed bytes already in the read staging buffer to rustls (no IO) until some plaintext (or
     /// the peer's close) is available. Returns false if nothing more can be had without IO.
     fn read_buffered(&mut self) -> bool {
-        if self.session.is_handshaking() {
-            return false;
-        }
-        while self.r_buffer.has_buffered() {
-            match self.session.read_tls(&mut self.r_buffer) {
-                Ok(n) if n > 0 => (),
-                _ => return false,
-            }
-            match self.session.process_new_packets() {
-                Ok(state) if state.plaintext_bytes_to_read() > 0 || state.peer_has_closed() => {
-                    return true
-                }
-                Ok(_) => (),
-                Err(err) => {
-                    self.read_err = Some(io::Error::new(io::ErrorKind::InvalidData, err));
+        let ReadState { r_buffer, read_err } = &mut *self.st;
+        // SAFETY: aliasing rules on `Stream`: a synchronous session access that does not reach
+        // the cell; no other session reference is live.
+        unsafe {
+            with_session(self.session, |s| {
+                if s.is_handshaking() {
                     return false;
                 }
-            }
-        }
-        false
-    }
-
-    /// Move queued TLS records from rustls into the write staging buffer, as many as fit.
-    fn fill_w_buffer(&mut self) -> io::Result<usize> {
-        let mut n = 0;
-        while self.session.wants_write() && self.w_buffer.available() > 0 {
-            match self.session.write_tls(&mut self.w_buffer) {
-                Ok(0) => break,
-                Ok(k) => n += k,
-                Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(n)
-    }
-
-    /// Fill the write staging buffer from rustls, then write it out with one `write_all`.
-    /// Returns the number of TLS bytes taken from rustls.
-    pub(crate) async fn write_io(&mut self) -> io::Result<usize> {
-        let n = self.fill_w_buffer()?;
-        self.w_buffer.do_io(&mut self.io).await?;
-        Ok(n)
-    }
-
-    /// Send everything rustls and the staging buffer hold.
-    async fn flush_tls(&mut self) -> io::Result<()> {
-        while self.session.wants_write() || !self.w_buffer.is_empty() {
-            self.write_io().await?;
-        }
-        Ok(())
-    }
-
-    /// How much plaintext can be encrypted so that its records still fit the staging buffer.
-    fn plaintext_budget(&self) -> usize {
-        let avail = self.w_buffer.available();
-        let records = avail.div_ceil(MAX_FRAGMENT_LEN + RECORD_OVERHEAD);
-        avail.saturating_sub(records * RECORD_OVERHEAD)
-    }
-
-    /// Encrypt plaintext from `bufs` into the staging buffer, writing the staging buffer to the
-    /// socket only when it has no room. Does not flush at the end. Returns the bytes accepted
-    /// (at most about one staging buffer).
-    async fn push_plaintext(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
-        let total: usize = bufs.iter().map(|b| b.len()).sum();
-        if total == 0 {
-            return Ok(0);
-        }
-        // Make room for at least one record (or all of `bufs` if smaller) without splitting it.
-        loop {
-            self.fill_w_buffer()?;
-            if self.plaintext_budget() >= total.min(MAX_FRAGMENT_LEN) || self.w_buffer.is_empty() {
-                break;
-            }
-            self.w_buffer.do_io(&mut self.io).await?;
-        }
-
-        let mut done = 0;
-        while done < total {
-            let budget = self.plaintext_budget();
-            // Do not make a short record just to use the last bytes of the buffer.
-            if budget == 0 || (done > 0 && budget < (total - done).min(MAX_FRAGMENT_LEN)) {
-                break;
-            }
-            // Only full records unless this finishes the input.
-            let mut take = (total - done).min(budget);
-            if take < total - done && take >= MAX_FRAGMENT_LEN {
-                take -= take % MAX_FRAGMENT_LEN;
-            }
-            let k = if bufs.len() == 1 {
-                self.session.writer().write(&bufs[0][done..done + take])?
-            } else {
-                let limited = sub_slices(bufs, done, take);
-                self.session.writer().write_vectored(&limited)?
-            };
-            if k == 0 {
-                break;
-            }
-            done += k;
-            self.fill_w_buffer()?;
-        }
-        Ok(done)
-    }
-
-    /// Encrypt the coalesced plaintext, if any.
-    async fn push_pending(&mut self) -> io::Result<()> {
-        if self.pending.is_empty() {
-            return Ok(());
-        }
-        let mut pending = mem::take(&mut self.pending);
-        let mut off = 0;
-        let res = loop {
-            if off == pending.len() {
-                break Ok(());
-            }
-            match self.push_plaintext(&[IoSlice::new(&pending[off..])]).await {
-                Ok(0) => break Err(io::ErrorKind::WriteZero.into()),
-                Ok(n) => off += n,
-                Err(e) => break Err(e),
-            }
-        };
-        pending.clear();
-        self.pending = pending;
-        res
-    }
-
-    async fn write_slices(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
-        let total: usize = bufs.iter().map(|b| b.len()).sum();
-        if self.coalesce {
-            if self.pending.len() + total > MAX_FRAGMENT_LEN {
-                self.push_pending().await?;
-            }
-            if total >= MAX_FRAGMENT_LEN {
-                // Large write: encrypt directly; it is sent once the staging buffer fills up.
-                return self.push_plaintext(bufs).await;
-            }
-            if self.pending.capacity() == 0 {
-                self.pending.reserve_exact(MAX_FRAGMENT_LEN);
-            }
-            for b in bufs {
-                self.pending.extend_from_slice(b);
-            }
-            return Ok(total);
-        }
-
-        self.push_pending().await?;
-        let n = self.push_plaintext(bufs).await?;
-        self.flush_tls().await?;
-        Ok(n)
-    }
-
-    pub(crate) async fn handshake(&mut self) -> io::Result<(usize, usize)> {
-        let mut wrlen = 0;
-        let mut rdlen = 0;
-        let mut eof = false;
-
-        loop {
-            while self.session.wants_write() && self.session.is_handshaking() {
-                wrlen += self.write_io().await?;
-            }
-            while !eof && self.session.wants_read() && self.session.is_handshaking() {
-                let n = self.read_io(false).await?;
-                rdlen += n;
-                if n == 0 {
-                    eof = true;
+                while r_buffer.has_buffered() {
+                    match s.read_tls(r_buffer) {
+                        Ok(n) if n > 0 => (),
+                        _ => return false,
+                    }
+                    match s.process_new_packets() {
+                        Ok(state)
+                            if state.plaintext_bytes_to_read() > 0 || state.peer_has_closed() =>
+                        {
+                            return true
+                        }
+                        Ok(_) => (),
+                        Err(err) => {
+                            *read_err = Some(io::Error::new(io::ErrorKind::InvalidData, err));
+                            return false;
+                        }
+                    }
                 }
-            }
-
-            match (eof, self.session.is_handshaking()) {
-                (true, true) => {
-                    let err = io::Error::new(io::ErrorKind::UnexpectedEof, "tls handshake eof");
-                    return Err(err);
-                }
-                (false, true) => (),
-                (_, false) => {
-                    break;
-                }
-            };
+                false
+            })
         }
-
-        // flush buffer
-        while self.session.wants_write() {
-            wrlen += self.write_io().await?;
-        }
-
-        Ok((rdlen, wrlen))
     }
 
-    pub(crate) async fn read_inner<T: crate::buf::IoBufMut>(
-        &mut self,
-        mut buf: T,
-        splitted: bool,
-    ) -> BufResult<usize, T> {
+    async fn read<T: IoBufMut>(&mut self, mut buf: T) -> BufResult<usize, T> {
+        // SAFETY: `buf` owns `bytes_total` writable bytes at `write_ptr` and is not touched
+        // through any other path until `set_init` below; rustls only writes into the slice.
         let slice = unsafe { std::slice::from_raw_parts_mut(buf.write_ptr(), buf.bytes_total()) };
         let mut filled = 0;
         loop {
             if filled == 0 {
-                if let Some(err) = self.read_err.take() {
-                    if !splitted {
-                        let _ = self.write_io().await;
-                    }
+                if let Some(err) = self.st.read_err.take() {
+                    self.send_alert = true;
                     return (Err(err), buf);
                 }
             }
             // read from rustls to buffer
-            match self.session.reader().read(&mut slice[filled..]) {
+            let dst = &mut slice[filled..];
+            // SAFETY: aliasing rules on `Stream`: a synchronous session access that does not
+            // reach the cell; no other session reference is live.
+            match unsafe { with_session(self.session, |s| s.reader().read(dst)) } {
                 Ok(n) => {
                     filled += n;
                     // Keep filling from records already received, as long as that needs no IO.
@@ -373,40 +426,193 @@ where
             }
 
             // now we need data, read something into rustls
-            if let Err(e) = self.read_io(splitted).await {
+            if let Err(e) = self.read_io().await {
                 return (Err(e), buf);
             }
         }
+        // SAFETY: rustls wrote the first `filled` bytes of the slice.
         unsafe { buf.set_init(filled) };
         (Ok(filled), buf)
     }
-}
-
-impl<IO: AsyncReadRent + AsyncWriteRent, C, SD: SideData + 'static> AsyncReadRent for Stream<IO, C>
-where
-    C: DerefMut + Deref<Target = ConnectionCommon<SD>>,
-{
-    async fn read<T: IoBufMut>(&mut self, buf: T) -> BufResult<usize, T> {
-        self.read_inner(buf, false).await
-    }
 
     async fn readv<T: IoVecBufMut>(&mut self, mut buf: T) -> BufResult<usize, T> {
+        // SAFETY: the raw buffer points into `buf`, which is kept alive (and not otherwise used)
+        // until the read through it has finished.
         let n = match unsafe { RawBuf::new_from_iovec_mut(&mut buf) } {
             Some(raw_buf) => self.read(raw_buf).await.0,
             None => Ok(0),
         };
         if let Ok(n) = n {
+            // SAFETY: the read initialized `n` bytes of the first iovec.
             unsafe { buf.set_init(n) };
         }
         (n, buf)
     }
 }
 
-impl<IO: AsyncReadRent + AsyncWriteRent, C, SD: SideData + 'static> AsyncWriteRent for Stream<IO, C>
+/// The write-side TLS logic: write state, the session (short accesses) and `IO`'s write side
+/// `W` (`&mut IO`, or [`SharedWriter`] when split).
+struct Writer<'a, C, W> {
+    st: &'a mut WriteState,
+    session: &'a UnsafeCell<C>,
+    io: W,
+    coalesce: bool,
+}
+
+impl<C, SD: SideData, W: AsyncWriteRent> Writer<'_, C, W>
 where
     C: DerefMut + Deref<Target = ConnectionCommon<SD>>,
 {
+    /// Whether rustls has records to send.
+    fn wants_write(&self) -> bool {
+        // SAFETY: aliasing rules on `Stream`: a synchronous session access that does not reach
+        // the cell; no other session reference is live.
+        unsafe { with_session(self.session, |s| s.wants_write()) }
+    }
+
+    /// Move queued TLS records from rustls into the write staging buffer, as many as fit.
+    fn fill_w_buffer(&mut self) -> io::Result<usize> {
+        let w_buffer = &mut self.st.w_buffer;
+        // SAFETY: aliasing rules on `Stream`: a synchronous session access that does not reach
+        // the cell; no other session reference is live.
+        unsafe {
+            with_session(self.session, |s| {
+                let mut n = 0;
+                while s.wants_write() && w_buffer.available() > 0 {
+                    match s.write_tls(w_buffer) {
+                        Ok(0) => break,
+                        Ok(k) => n += k,
+                        Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(err) => return Err(err),
+                    }
+                }
+                Ok(n)
+            })
+        }
+    }
+
+    /// Fill the write staging buffer from rustls, then write it out with one `write_all`.
+    /// Returns the number of TLS bytes taken from rustls.
+    async fn write_io(&mut self) -> io::Result<usize> {
+        let n = self.fill_w_buffer()?;
+        self.st.w_buffer.do_io(&mut self.io).await?;
+        Ok(n)
+    }
+
+    /// Send everything rustls and the staging buffer hold.
+    async fn flush_tls(&mut self) -> io::Result<()> {
+        while self.wants_write() || !self.st.w_buffer.is_empty() {
+            self.write_io().await?;
+        }
+        Ok(())
+    }
+
+    /// How much plaintext can be encrypted so that its records still fit the staging buffer.
+    fn plaintext_budget(&self) -> usize {
+        let avail = self.st.w_buffer.available();
+        let records = avail.div_ceil(MAX_FRAGMENT_LEN + RECORD_OVERHEAD);
+        avail.saturating_sub(records * RECORD_OVERHEAD)
+    }
+
+    /// Encrypt plaintext from `bufs` into the staging buffer, writing the staging buffer to the
+    /// socket only when it has no room. Does not flush at the end. Returns the bytes accepted
+    /// (at most about one staging buffer).
+    async fn push_plaintext(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        let total: usize = bufs.iter().map(|b| b.len()).sum();
+        if total == 0 {
+            return Ok(0);
+        }
+        // Make room for at least one record (or all of `bufs` if smaller) without splitting it.
+        loop {
+            self.fill_w_buffer()?;
+            if self.plaintext_budget() >= total.min(MAX_FRAGMENT_LEN) || self.st.w_buffer.is_empty()
+            {
+                break;
+            }
+            self.st.w_buffer.do_io(&mut self.io).await?;
+        }
+
+        let mut done = 0;
+        while done < total {
+            let budget = self.plaintext_budget();
+            // Do not make a short record just to use the last bytes of the buffer.
+            if budget == 0 || (done > 0 && budget < (total - done).min(MAX_FRAGMENT_LEN)) {
+                break;
+            }
+            // Only full records unless this finishes the input.
+            let mut take = (total - done).min(budget);
+            if take < total - done && take >= MAX_FRAGMENT_LEN {
+                take -= take % MAX_FRAGMENT_LEN;
+            }
+            let k = if bufs.len() == 1 {
+                let src = &bufs[0][done..done + take];
+                // SAFETY: aliasing rules on `Stream`: a synchronous session access that does not
+                // reach the cell; no other session reference is live.
+                unsafe { with_session(self.session, |s| s.writer().write(src)) }?
+            } else {
+                let limited = sub_slices(bufs, done, take);
+                // SAFETY: as above.
+                unsafe { with_session(self.session, |s| s.writer().write_vectored(&limited)) }?
+            };
+            if k == 0 {
+                break;
+            }
+            done += k;
+            self.fill_w_buffer()?;
+        }
+        Ok(done)
+    }
+
+    /// Encrypt the coalesced plaintext, if any.
+    async fn push_pending(&mut self) -> io::Result<()> {
+        if self.st.pending.is_empty() {
+            return Ok(());
+        }
+        let mut pending = mem::take(&mut self.st.pending);
+        let mut off = 0;
+        let res = loop {
+            if off == pending.len() {
+                break Ok(());
+            }
+            match self.push_plaintext(&[IoSlice::new(&pending[off..])]).await {
+                Ok(0) => break Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => off += n,
+                Err(e) => break Err(e),
+            }
+        };
+        pending.clear();
+        self.st.pending = pending;
+        res
+    }
+
+    async fn write_slices(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        let total: usize = bufs.iter().map(|b| b.len()).sum();
+        if self.coalesce {
+            if self.st.pending.len() + total > MAX_FRAGMENT_LEN {
+                self.push_pending().await?;
+            }
+            if total >= MAX_FRAGMENT_LEN {
+                // Large write: encrypt directly; it is sent once the staging buffer fills up.
+                return self.push_plaintext(bufs).await;
+            }
+            if self.st.pending.capacity() == 0 {
+                self.st.pending.reserve_exact(MAX_FRAGMENT_LEN);
+            }
+            for b in bufs {
+                self.st.pending.extend_from_slice(b);
+            }
+            return Ok(total);
+        }
+
+        self.push_pending().await?;
+        let n = self.push_plaintext(bufs).await?;
+        self.flush_tls().await?;
+        Ok(n)
+    }
+
     async fn write<T: IoBuf>(&mut self, buf: T) -> BufResult<usize, T> {
+        // SAFETY: `buf` owns `bytes_init` initialized bytes at `read_ptr` and outlives the slice
+        // (it is returned after the last use).
         let slice = unsafe { std::slice::from_raw_parts(buf.read_ptr(), buf.bytes_init()) };
         let res = self.write_slices(&[IoSlice::new(slice)]).await;
         (res, buf)
@@ -421,15 +627,164 @@ where
 
     async fn flush(&mut self) -> io::Result<()> {
         self.push_pending().await?;
-        self.session.writer().flush()?;
+        // SAFETY: aliasing rules on `Stream`: a synchronous session access that does not reach
+        // the cell; no other session reference is live.
+        unsafe { with_session(self.session, |s| s.writer().flush()) }?;
         self.flush_tls().await?;
         self.io.flush().await
     }
 
     async fn shutdown(&mut self) -> io::Result<()> {
         self.push_pending().await?;
-        self.session.send_close_notify();
+        // SAFETY: as in `flush`.
+        unsafe { with_session(self.session, |s| s.send_close_notify()) };
         self.flush_tls().await?;
         self.io.shutdown().await
+    }
+}
+
+impl<IO: AsyncReadRent + AsyncWriteRent, C, SD: SideData> Stream<IO, C>
+where
+    C: DerefMut + Deref<Target = ConnectionCommon<SD>>,
+{
+    /// Read TLS bytes into rustls; on a TLS error, send rustls' alert first.
+    async fn read_io(&mut self) -> io::Result<usize> {
+        let mut reader = self.reader();
+        let res = reader.read_io().await;
+        if reader.send_alert {
+            let _ = self.writer().write_io().await;
+        }
+        res
+    }
+
+    pub(crate) async fn handshake(&mut self) -> io::Result<(usize, usize)> {
+        let mut wrlen = 0;
+        let mut rdlen = 0;
+        let mut eof = false;
+
+        loop {
+            while self.session.get_mut().wants_write() && self.session.get_mut().is_handshaking() {
+                wrlen += self.writer().write_io().await?;
+            }
+            while !eof
+                && self.session.get_mut().wants_read()
+                && self.session.get_mut().is_handshaking()
+            {
+                let n = self.read_io().await?;
+                rdlen += n;
+                if n == 0 {
+                    eof = true;
+                }
+            }
+
+            match (eof, self.session.get_mut().is_handshaking()) {
+                (true, true) => {
+                    let err = io::Error::new(io::ErrorKind::UnexpectedEof, "tls handshake eof");
+                    return Err(err);
+                }
+                (false, true) => (),
+                (_, false) => {
+                    break;
+                }
+            };
+        }
+
+        // flush buffer
+        while self.session.get_mut().wants_write() {
+            wrlen += self.writer().write_io().await?;
+        }
+
+        Ok((rdlen, wrlen))
+    }
+}
+
+impl<IO: AsyncReadRent + AsyncWriteRent, C, SD: SideData + 'static> AsyncReadRent for Stream<IO, C>
+where
+    C: DerefMut + Deref<Target = ConnectionCommon<SD>>,
+{
+    async fn read<T: IoBufMut>(&mut self, buf: T) -> BufResult<usize, T> {
+        let mut reader = self.reader();
+        let (res, buf) = reader.read(buf).await;
+        if reader.send_alert {
+            let _ = self.writer().write_io().await;
+        }
+        (res, buf)
+    }
+
+    async fn readv<T: IoVecBufMut>(&mut self, mut buf: T) -> BufResult<usize, T> {
+        // SAFETY: the raw buffer points into `buf`, which is kept alive (and not otherwise used)
+        // until the read through it has finished.
+        let n = match unsafe { RawBuf::new_from_iovec_mut(&mut buf) } {
+            Some(raw_buf) => self.read(raw_buf).await.0,
+            None => Ok(0),
+        };
+        if let Ok(n) = n {
+            // SAFETY: the read initialized `n` bytes of the first iovec.
+            unsafe { buf.set_init(n) };
+        }
+        (n, buf)
+    }
+}
+
+impl<IO: AsyncReadRent + AsyncWriteRent, C, SD: SideData + 'static> AsyncWriteRent for Stream<IO, C>
+where
+    C: DerefMut + Deref<Target = ConnectionCommon<SD>>,
+{
+    async fn write<T: IoBuf>(&mut self, buf: T) -> BufResult<usize, T> {
+        self.writer().write(buf).await
+    }
+
+    async fn writev<T: IoVecBuf>(&mut self, buf_vec: T) -> BufResult<usize, T> {
+        self.writer().writev(buf_vec).await
+    }
+
+    async fn flush(&mut self) -> io::Result<()> {
+        self.writer().flush().await
+    }
+
+    async fn shutdown(&mut self) -> io::Result<()> {
+        self.writer().shutdown().await
+    }
+}
+
+// SAFETY: the aliasing rules on `Stream`. The session, used by both sides, is behind an
+// `UnsafeCell` and only borrowed in synchronous `with_session` scopes, never across an await;
+// the read side's future touches only `rd`, the session and `IO`'s read side (`SharedReader`);
+// the write side's future only `wr`, the session and `IO`'s write side (`SharedWriter`), so one
+// future per side may be polled interleaved. `Stream` is `!Sync` (`UnsafeCell`), so that only
+// happens on one thread. The read side never writes: a TLS error's alert is left to the write
+// half (`send_alert` is ignored here).
+unsafe impl<IO: Split, C, SD: SideData + 'static> Split for Stream<IO, C>
+where
+    C: DerefMut + Deref<Target = ConnectionCommon<SD>>,
+{
+    async unsafe fn read_shared<T: IoBufMut>(&self, buf: T) -> BufResult<usize, T> {
+        // SAFETY: read side, under `Split`'s caller contract (forwarded by this method's).
+        unsafe { self.shared_reader() }.read(buf).await
+    }
+
+    async unsafe fn readv_shared<T: IoVecBufMut>(&self, buf: T) -> BufResult<usize, T> {
+        // SAFETY: as in `read_shared`.
+        unsafe { self.shared_reader() }.readv(buf).await
+    }
+
+    async unsafe fn write_shared<T: IoBuf>(&self, buf: T) -> BufResult<usize, T> {
+        // SAFETY: write side, under `Split`'s caller contract (forwarded by this method's).
+        unsafe { self.shared_writer() }.write(buf).await
+    }
+
+    async unsafe fn writev_shared<T: IoVecBuf>(&self, buf_vec: T) -> BufResult<usize, T> {
+        // SAFETY: as in `write_shared`.
+        unsafe { self.shared_writer() }.writev(buf_vec).await
+    }
+
+    async unsafe fn flush_shared(&self) -> io::Result<()> {
+        // SAFETY: as in `write_shared`.
+        unsafe { self.shared_writer() }.flush().await
+    }
+
+    async unsafe fn shutdown_shared(&self) -> io::Result<()> {
+        // SAFETY: as in `write_shared`.
+        unsafe { self.shared_writer() }.shutdown().await
     }
 }
