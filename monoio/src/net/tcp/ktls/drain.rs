@@ -160,9 +160,12 @@ impl DrainTarget {
         }
     }
 
-    /// TCP has every record, or can't deliver anything anymore, or can't be asked.
+    /// TCP has every record, or can't deliver anything anymore (closed, reset, or an error
+    /// pending that fails the kernel's later pushes), or can't be asked. The count is a lower
+    /// bound ([`sys::tcp_tx_at_most`]): ACKs arriving meanwhile only delay the answer to the next
+    /// check, never make it early.
     pub(super) fn reached(&self, fd: RawFd) -> bool {
-        match sys::tcp_tx(fd) {
+        match sys::tcp_tx_at_most(fd) {
             Ok(tcp) => !tcp.open || tcp.queued.wrapping_sub(self.tcp_base) >= self.wire,
             Err(_) => true,
         }

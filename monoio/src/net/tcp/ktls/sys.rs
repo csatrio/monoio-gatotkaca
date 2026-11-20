@@ -485,6 +485,33 @@ pub(crate) fn tcp_tx(fd: RawFd) -> io::Result<TcpTx> {
     ))
 }
 
+/// A lower bound of [`TcpTx::queued`], from one `TCP_INFO` and one `SIOCOUTQ` (in that order):
+/// an ACK in between makes the sum smaller than the true count, never larger, so a drain check
+/// built on it can only wait longer. `open` is false also while the socket has an error pending
+/// (`sk_err`): then the kernel's later pushes fail and what it holds never reaches TCP.
+pub(crate) fn tcp_tx_at_most(fd: RawFd) -> io::Result<TcpTx> {
+    let info = tcp_info(fd)?;
+    let mut unacked: c_int = 0;
+    // SAFETY: `SIOCOUTQ` (`TIOCOUTQ` on Linux) writes one c_int through the pointer, which
+    // points to a live c_int on the stack.
+    cvt(unsafe { libc::ioctl(fd, libc::TIOCOUTQ, &mut unacked as *mut c_int) })?;
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd on the stack for the duration of the call; timeout 0, so it
+    // never blocks. Unlike `SO_ERROR` it does not clear a pending error.
+    cvt(unsafe { libc::poll(&mut pfd, 1, 0) })?;
+    let error = pfd.revents & libc::POLLERR != 0;
+    Ok(TcpTx {
+        queued: info
+            .tcpi_bytes_acked
+            .wrapping_add(u64::try_from(unacked).unwrap_or(0)),
+        open: !error && matches!(info.tcpi_state, TCP_ESTABLISHED | TCP_CLOSE_WAIT),
+    })
+}
+
 /// `SO_LINGER`: `None` when off, `Some(seconds)` when on.
 pub(crate) fn linger(fd: RawFd) -> io::Result<Option<u32>> {
     let mut l = libc::linger {

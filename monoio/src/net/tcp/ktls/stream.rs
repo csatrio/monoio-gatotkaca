@@ -78,6 +78,13 @@ const LIMIT_MARGIN: u64 = 1 << 16;
 /// Reads and writes plaintext with direct non-blocking syscalls after the socket's readiness
 /// (`poll_read`, `poll_write`, `poll_write_vectored`, `poll_shutdown`); the `tokio` shim gives it
 /// `AsyncRead`/`AsyncWrite`. Must be polled inside a runtime.
+///
+/// Closing: while TCP's send buffer is full the kernel holds already-written records outside
+/// TCP, and a close or `SHUT_WR` would lose them. So [`poll_shutdown`](Self::poll_shutdown)
+/// waits until TCP has every record, and dropping the stream keeps the socket open in a task
+/// until then (at most `SO_LINGER` seconds, or 30 s; `SO_LINGER` 0 closes at once). Both
+/// re-check on the runtime's timer: in a runtime built without `enable_timer`, or when dropped
+/// outside a runtime, the socket is closed at once and those records can be lost.
 pub struct KtlsStream {
     /// Taken in `Drop` (`drain::close_when_drained`), never used after.
     io: ManuallyDrop<TcpStream>,
