@@ -668,3 +668,169 @@ fn two_runtimes_wait_same_direction_bounded_poll_adds() {
          {stats:?}"
     );
 }
+
+/// Issue #1338: two runtimes loop `try_send`/`try_recv` on ONE shared socket (an
+/// `Arc<AsyncFd>`) and never await readiness. Each `WouldBlock` folds and arms a poll on the
+/// caller's ring with no waiter (#1317); that arm must not let the other ring's poll go, or the
+/// two rings take turns arming (a `POLL_ADD` and a cancel per call). Each ring keeps its own
+/// poll: the datagrams still flow both ways after `WouldBlock`s, and the totals stay bounded.
+#[cfg(feature = "metrics")]
+#[test]
+fn two_runtimes_try_io_same_socket_bounded_poll_adds() {
+    use std::{
+        os::unix::net::UnixDatagram,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Barrier,
+        },
+    };
+
+    use monoio::{
+        io::{AsyncFd, Interest},
+        io_uring::opcode,
+    };
+
+    const CALLS: usize = 2000;
+
+    #[derive(Debug, Default)]
+    struct Counts {
+        poll_add: u64,
+        cancel: u64,
+        would_block: usize,
+        sent_after_would_block: usize,
+        recvd_after_would_block: usize,
+    }
+
+    let (a, peer) = UnixDatagram::pair().unwrap();
+    a.set_nonblocking(true).unwrap();
+    // A small send buffer: a few datagrams in the peer's queue make `send` block, so both
+    // runtimes see `WouldBlock` on the write direction again and again.
+    let small: libc::c_int = 4096;
+    // SAFETY: `a` is an open socket for the whole call; the option value is a valid `c_int`
+    // of the given length.
+    let rc = unsafe {
+        libc::setsockopt(
+            a.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            (&small as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+
+    // Every 5 ms the peer drains what the runtimes sent and sends one datagram back: in
+    // between, the runtimes fill the send buffer and see `WouldBlock`.
+    let stop = Arc::new(AtomicBool::new(false));
+    let peer_thread = {
+        let stop = stop.clone();
+        thread::spawn(move || {
+            peer.set_nonblocking(true).unwrap();
+            let mut buf = [0u8; 1024];
+            let mut drained = 0usize;
+            while !stop.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(5));
+                while peer.recv(&mut buf).is_ok() {
+                    drained += 1;
+                }
+                let _ = peer.send(b"back");
+            }
+            drained
+        })
+    };
+
+    let (fd_tx, fd_rx) = mpsc::channel::<Arc<AsyncFd<UnixDatagram>>>();
+    let start = Arc::new(Barrier::new(2));
+    let done = Arc::new(Barrier::new(2));
+    let mut fd_rx = Some(fd_rx);
+    let mut a = Some(a);
+    let handles: Vec<_> = (0..2usize)
+        .map(|id| {
+            let fd_tx = fd_tx.clone();
+            let (a, fd_rx) = if id == 0 {
+                (a.take(), None)
+            } else {
+                (None, fd_rx.take())
+            };
+            let (start, done) = (start.clone(), done.clone());
+            thread::spawn(move || {
+                build().block_on(async move {
+                    // Runtime 0 wraps the socket and shares it with runtime 1.
+                    let s = match a {
+                        Some(a) => {
+                            let s = Arc::new(AsyncFd::new(a).unwrap());
+                            fd_tx.send(s.clone()).unwrap();
+                            s
+                        }
+                        None => fd_rx.unwrap().recv_timeout(T5).unwrap(),
+                    };
+                    drop(fd_tx);
+                    start.wait();
+                    monoio::reset_driver_stats();
+                    let mut c = Counts::default();
+                    let mut buf = [0u8; 64];
+                    let mut blocked = (false, false);
+                    for _ in 0..CALLS {
+                        match s.try_io(Interest::WRITABLE, |s| s.send(&[id as u8; 512])) {
+                            Ok(_) => c.sent_after_would_block += usize::from(blocked.0),
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                c.would_block += 1;
+                                blocked.0 = true;
+                            }
+                            Err(e) => panic!("rt {id}: send: {e}"),
+                        }
+                        match s.try_io(Interest::READABLE, |s| s.recv(&mut buf)) {
+                            Ok(_) => c.recvd_after_would_block += usize::from(blocked.1),
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                c.would_block += 1;
+                                blocked.1 = true;
+                            }
+                            Err(e) => panic!("rt {id}: recv: {e}"),
+                        }
+                        // Lets this ring run (reap the polls' CQEs, run posted releases).
+                        sleep(Duration::from_micros(100)).await;
+                    }
+                    // Let releases posted by the other runtime run on this ring before counting.
+                    sleep(Duration::from_millis(50)).await;
+                    let st = monoio::driver_stats();
+                    c.poll_add = st.ops_by_opcode[opcode::PollAdd::CODE as usize];
+                    // The driver's own cancels (a released poll) are pushed straight to the SQ
+                    // and counted in `cancels_pushed`, not per opcode.
+                    c.cancel =
+                        st.ops_by_opcode[opcode::AsyncCancel::CODE as usize] + st.cancels_pushed;
+                    // Both counted before either drops its handle (the last drop releases all).
+                    done.wait();
+                    drop(s);
+                    c
+                })
+            })
+        })
+        .collect();
+    drop(fd_tx);
+    let counts: Vec<Counts> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    stop.store(true, Ordering::Relaxed);
+    let drained = peer_thread.join().unwrap();
+    eprintln!("per runtime: {counts:?}; the peer received {drained}");
+
+    for (id, c) in counts.iter().enumerate() {
+        assert!(
+            c.sent_after_would_block > 0 && c.recvd_after_would_block > 0,
+            "rt {id}: try_io must see the kernel's events after a WouldBlock without a waiter: \
+             {c:?}"
+        );
+    }
+    let poll_adds: u64 = counts.iter().map(|c| c.poll_add).sum();
+    let cancels: u64 = counts.iter().map(|c| c.cancel).sum();
+    let would_blocks: usize = counts.iter().map(|c| c.would_block).sum();
+    // One poll per direction per ring; a margin for a multishot poll the kernel ended.
+    assert!(
+        poll_adds <= 8,
+        "{poll_adds} POLL_ADDs over {would_blocks} WouldBlocks: the polls ping-pong between \
+         the rings {counts:?}"
+    );
+    assert!(
+        cancels <= 4,
+        "{cancels} cancels over {would_blocks} WouldBlocks: the polls ping-pong between the \
+         rings {counts:?}"
+    );
+}
