@@ -1,7 +1,7 @@
 //! Adapted from tokio 1.54.1 tests/net_unix_pipe.rs (MIT, Copyright (c) Tokio Contributors).
 //!
 //! Changes: `nix` and `tempfile` are the local stand-ins `support/gk_nix.rs` and `support/gk_tempfile.rs`.
-//! Skipped: `anon_pipe_spawn_echo` (`#[cfg(any())]`: TRIAGE `tokio::process::Command` missing, `process` is a stub). Ignored: `try_io_writable`, `try_io_readable` (known difference: lazy registration).
+//! Skipped: `anon_pipe_spawn_echo` (`#[cfg(any())]`: not provided: `tokio::process::Command`, `process` is a stub). Ignored: `try_io_writable`, `try_io_readable` (known difference: lazy registration).
 #![cfg(feature = "full")]
 #![cfg(unix)]
 
@@ -477,7 +477,7 @@ async fn anon_pipe_simple_send() -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(any())] // gk: TRIAGE missing tokio::process::Command (process is a stub)
+#[cfg(any())] // gk: not provided: tokio::process::Command (`process` is a stub, tokio-shim/README.md)
 #[tokio::test]
 #[cfg_attr(miri, ignore)] // No `pidfd_spawnp` in miri.
 async fn anon_pipe_spawn_echo() -> std::io::Result<()> {
