@@ -195,7 +195,9 @@ impl<T: 'static> JoinSet<T> {
     /// [`try_join_next`](Self::try_join_next), with the id of the task.
     pub fn try_join_next_with_id(&mut self) -> Option<Result<(Id, T), JoinError>> {
         self.take_ready();
-        match self.poll_local() {
+        // Not async, so it cannot yield: the `JoinHandle` polls ignore the coop budget (as
+        // tokio's `try_join_next`), or a spent budget would read as "nothing finished".
+        match crate::task::coop::with_unconstrained(|| self.poll_local()) {
             Poll::Ready(res) => Some(res),
             Poll::Pending => None,
         }
