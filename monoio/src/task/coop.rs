@@ -21,6 +21,7 @@
 use std::{
     cell::Cell,
     future::Future,
+    marker::PhantomData,
     pin::Pin,
     task::{Context, Poll},
 };
@@ -148,15 +149,15 @@ pub fn poll_proceed(cx: &mut Context<'_>) -> Poll<RestoreOnPending> {
     if b != UNCONSTRAINED {
         BUDGET.set(b - 1);
     }
-    Poll::Ready(RestoreOnPending(Cell::new(b)))
+    Poll::Ready(RestoreOnPending(Cell::new(b), PhantomData))
 }
 
 /// Returned by [`poll_proceed`]: gives the unit back to the task's budget when dropped, unless
 /// [`made_progress`](Self::made_progress) was called. Not `Send`: it belongs to the poll that
-/// created it.
+/// created it, and restores the budget of its thread's current task (`!Send + !Sync`, as tokio's).
 #[derive(Debug)]
 #[must_use = "dropping it at once gives the budget unit back"]
-pub struct RestoreOnPending(Cell<u32>);
+pub struct RestoreOnPending(Cell<u32>, PhantomData<*const ()>);
 
 impl RestoreOnPending {
     /// The poll produced a result: keep the unit consumed.
