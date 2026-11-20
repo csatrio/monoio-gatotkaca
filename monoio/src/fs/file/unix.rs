@@ -32,12 +32,15 @@ impl File {
 
     /// Creates a new `File` on the same open file (`dup(2)`): both share the kernel cursor
     /// and flags. Waits for a staged op in flight first, and gives unread staged bytes back to
-    /// the cursor, so the clone starts at this file's logical position.
+    /// the cursor, so the clone starts at this file's logical position. The clone keeps
+    /// [`max_buf_size`](File::max_buf_size), as tokio's.
     pub async fn try_clone(&self) -> io::Result<File> {
         self.complete_inflight().await;
         self.discard_staged_shared()?;
         let std = self.dup_std()?;
-        File::from_std(std)
+        let mut clone = File::from_std(std)?;
+        clone.set_max_buf_size(self.max_buf_size());
+        Ok(clone)
     }
 
     /// Converts into a [`std::fs::File`] after waiting for a staged op in flight; unread staged
