@@ -1035,6 +1035,141 @@ fn shutdown_linger_after_full_send_buffer_loses_nothing() {
     }
 }
 
+// ---- close with TCP's send queue full mid-record (issue #1390) ----
+
+/// Suites for the full-TCP-queue close: TLS 1.2 and TLS 1.3 (AES-GCM and ChaCha20).
+const FULL_TCP_SUITES: [SupportedCipherSuite; 3] = [
+    cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+    cs::TLS13_AES_128_GCM_SHA256,
+    cs::TLS13_CHACHA20_POLY1305_SHA256,
+];
+/// (peer `SO_RCVBUF`, server `SO_SNDBUF`), one round (a fresh connection) each per suite.
+/// Where the queue fills relative to the record boundaries depends on both and on the record
+/// overhead (measured on loopback, kernel 7.0, without the fix: the first two lose a record in
+/// every suite, the others in TLS 1.3 only; with 64 KiB each the queue fills on a boundary).
+const FULL_TCP_BUFFERS: [(usize, i32); 4] = [
+    (4 << 10, 4 << 10),
+    (8 << 10, 16 << 10),
+    (4 << 10, 16 << 10),
+    (16 << 10, 16 << 10),
+];
+
+/// One round: the peer reads nothing until the server has filled the path (a 64 KiB write
+/// stays pending for 200 ms) and closed. A record TCP took only part of when its queue filled
+/// stays in kTLS; the close must not lose it.
+///
+/// The peer's small receive buffer (set before connect: small window scale) bounds TCP's size
+/// goal to half its window, so a 16 KiB record spans many skbs and TCP's memory check (at
+/// each new skb) runs inside records; the server's small send buffer makes it trip early.
+fn full_tcp_buffer_close(suite: SupportedCipherSuite, shutdown: bool, round: usize) {
+    use std::os::fd::AsRawFd;
+    use std::sync::mpsc;
+    const CHUNK: usize = 64 << 10;
+    const LEN: usize = 4 << 20;
+    let (rcvbuf, sndbuf) = FULL_TCP_BUFFERS[round];
+    let data = xorshift(0x9e37_79b9_7f4a_7c15 ^ round as u64, LEN);
+    let ccfg = client_config(suite);
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let (total, (got, end)) = run(async {
+        let (tcp, client) = accept_with(move |addr| {
+            let sock =
+                socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+            sock.set_recv_buffer_size(rcvbuf).unwrap();
+            sock.connect(&addr.into()).unwrap();
+            let sock: std::net::TcpStream = sock.into();
+            sock.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+            sock.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+            let conn = ClientConnection::new(ccfg, ServerName::try_from(DOMAIN).unwrap()).unwrap();
+            let mut c = Client { conn, sock };
+            c.handshake().unwrap();
+            go_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("server never closed");
+            let mut got = Vec::new();
+            let mut buf = vec![0u8; 64 << 10];
+            let end = loop {
+                match c.read_some(&mut buf) {
+                    Ok(0) => break Ok(()),
+                    Ok(k) => got.extend_from_slice(&buf[..k]),
+                    Err(e) => break Err(e),
+                }
+            };
+            (got, end)
+        })
+        .await;
+        setsockopt_int(tcp.as_raw_fd(), monoio::uring::libc::SO_SNDBUF, sndbuf);
+        let mut s = tcp.into_ktls(Arc::new(server_config(suite))).await.unwrap();
+        let mut total = 0;
+        loop {
+            assert!(total + CHUNK <= LEN, "the send path never filled up");
+            let chunk = &data[total..total + CHUNK];
+            // A cancelled write wrote nothing (readiness, then one nonblocking send).
+            match monoio::time::timeout(Duration::from_millis(200), s.write(chunk)).await {
+                Ok(n) => total += n.unwrap(),
+                Err(_) => break,
+            }
+        }
+        if shutdown {
+            // close_notify fits only once the peer reads.
+            go_tx.send(()).unwrap();
+            monoio::time::timeout(Duration::from_secs(10), s.shutdown())
+                .await
+                .expect("shutdown hung")
+                .unwrap();
+            drop(s);
+        } else {
+            drop(s);
+            go_tx.send(()).unwrap();
+        }
+        (total, join(client).await)
+    });
+    let diff = got.iter().zip(&data[..total]).position(|(a, b)| a != b);
+    let what = if shutdown { "shutdown" } else { "drop" };
+    assert!(
+        got.len() == total && diff.is_none(),
+        "{what}, round {}/{}, {:?}, rcvbuf {rcvbuf}, sndbuf {sndbuf}: server wrote {total} \
+         bytes, peer got {} (lost {}), first difference at {diff:?}, then {end:?}",
+        round + 1,
+        FULL_TCP_BUFFERS.len(),
+        suite.suite(),
+        got.len(),
+        total as i64 - got.len() as i64,
+    );
+    if shutdown {
+        assert!(
+            end.is_ok(),
+            "{what}, round {}/{}, {:?}, rcvbuf {rcvbuf}, sndbuf {sndbuf}: no clean close_notify \
+             EOF: {end:?}",
+            round + 1,
+            FULL_TCP_BUFFERS.len(),
+            suite.suite(),
+        );
+    }
+}
+
+/// Fill TCP's send queue (the peer reads nothing), drop without `shutdown()`, then let the
+/// peer read: every byte written must arrive.
+#[test]
+fn drop_with_full_tcp_buffer_delivers_every_record() {
+    for suite in FULL_TCP_SUITES {
+        for round in 0..FULL_TCP_BUFFERS.len() {
+            full_tcp_buffer_close(suite, false, round);
+        }
+    }
+}
+
+/// As above with `shutdown()` (it finishes once the peer reads): every byte, then a clean
+/// close_notify EOF. Without the fix this lost a record only now and then (about 1 run in 10:
+/// a race with the peer's first reads).
+#[test]
+fn shutdown_with_full_tcp_buffer_delivers_every_record() {
+    for suite in FULL_TCP_SUITES {
+        for round in 0..FULL_TCP_BUFFERS.len() {
+            full_tcp_buffer_close(suite, true, round);
+        }
+    }
+}
+
 // ---- KeyUpdate and the record limit (KTLS-KEYS) ----
 
 const TLS13_SUITES: [SupportedCipherSuite; 3] = [
