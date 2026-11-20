@@ -17,12 +17,13 @@
 //! - The CQE mask is the socket's wakeup key, not a fresh `poll(2)`: every data wakeup carries
 //!   `POLLPRI` too (`sock_def_readable`), so there is no `PRIORITY` readiness (it would be set
 //!   on every read).
-//! - One multishot poll per direction, armed lazily: only when a direction is polled while
-//!   its bits are clear, or when [`try_io`](ScheduledIo::try_io) finds them clear or gets a
-//!   `WouldBlock` (no waiter then; tokio's edge-triggered registration reports the next edge
-//!   to a later `try_io` the same way, issue #1317). It then stays armed for the life of the file; each wakeup of the
-//!   socket posts a CQE with the `poll(2)` mask, which the driver queues in the op slot,
-//!   merged into one (`MultishotOp::set_coalesce`), and wakes the op's waker.
+//! - One multishot poll per direction (per ring, see "Threads"), armed lazily: only when a
+//!   direction is polled while its bits are clear, or when [`try_io`](ScheduledIo::try_io)
+//!   finds them clear or gets a `WouldBlock` (no waiter then; tokio's edge-triggered
+//!   registration reports the next edge to a later `try_io` the same way, issue #1317). It
+//!   then stays armed for the life of the file; each wakeup of the socket posts a CQE with
+//!   the `poll(2)` mask, which the driver queues in the op slot, merged into one
+//!   (`MultishotOp::set_coalesce`), and wakes the op's waker.
 //! - `poll_ready` folds the queued masks into the cached set and returns the bits of its
 //!   direction; [`clear`](ScheduledIo::clear) drops bits after the caller saw `WouldBlock`.
 //!   A CQE that arrives between the fold and the clear stays queued and is folded on the next
@@ -89,6 +90,15 @@
 //! (#54). Every poll's CQE wakes all waiters of the direction; a waiter woken by another ring's
 //! CQE folds its own ring's (the kernel posts the event to every poll). Shutdown releases all
 //! polls the same way, from whichever thread drops the file.
+//!
+//! Only an arm made for a registered waiter lets other rings' polls go. The arms made with no
+//! waiter (a cached hit, and [`try_io`](ScheduledIo::try_io), `Waiter::Nobody`) keep them, and
+//! `Nobody` never counts as a waiter of its ring: two runtimes that only `try_send`/`try_recv`
+//! on one socket (neither registers a waiter) would otherwise each let the other's poll go on
+//! every `WouldBlock`, a `POLL_ADD` and a cancel per call (#1338). Each ring that uses the
+//! direction keeps one poll instead, so a direction has at most one poll per ring that ever
+//! used it; one left on a ring the file moved away from is let go by the next arm for a waiter,
+//! or at shutdown.
 
 use std::{
     future::Future,
@@ -228,8 +238,12 @@ impl Waiters {
         }
     }
 
-    /// Register `waker` for `waiter`, polled on `ring`.
+    /// Register `waker` for `waiter`, polled on `ring`. `Nobody` registers nothing (and so
+    /// never counts in [`waits_on`](Self::waits_on)).
     fn register(&self, waiter: &mut Waiter<'_>, waker: &Waker, ring: RingId) {
+        if let Waiter::Nobody = waiter {
+            return;
+        }
         let mut w = self.inner.lock();
         match waiter {
             Waiter::Nobody => {}
@@ -646,8 +660,8 @@ impl ScheduledIo {
     /// `Err` if the poll could not be armed (SQ full) or the kernel ended it with an error
     /// other than `ECANCELED`; the next call arms a new one.
     ///
-    /// Must be called inside a runtime: a poll is armed on the current ring (and one armed on
-    /// another ring is moved here).
+    /// Must be called inside a runtime: the wait is on a poll of the current ring (armed if it
+    /// has none; see the module docs, "Threads").
     pub(crate) fn poll_ready(
         &self,
         fd: FdRef,
@@ -749,6 +763,10 @@ impl ScheduledIo {
     ) -> Poll<io::Result<Ready>> {
         let d = self.dir(dir);
         let (waiters, fan_out) = d.waiters();
+        // Only an arm for a registered waiter lets other rings' polls go (module docs,
+        // "Threads"): `Nobody` (`try_io`) pruning would ping-pong between two rings that only
+        // `try_io` (#1338).
+        let prune = !matches!(waiter, Waiter::Nobody);
         // Register first: from here on, any event (folded by us below, or by another poller)
         // either shows in the check below or wakes this waker.
         waiters.register(&mut waiter, waker, ops.ring());
@@ -771,7 +789,7 @@ impl ScheduledIo {
             // Arm on this ring, then drain it once to register the fan-out waker (its CQE
             // cannot be there yet). A poll of another ring is kept while a task of that ring
             // waits too: each ring that waits keeps its own (no back and forth per wake).
-            ops.arm(dir, &mut polls, waiters, true)?;
+            ops.arm(dir, &mut polls, waiters, prune)?;
         }
     }
 
@@ -815,7 +833,7 @@ impl ScheduledIo {
     ) -> io::Result<R> {
         let mut ev = self.ready_now(interest);
         if ev.is_empty() {
-            self.refresh(fd, interest);
+            self.poll_without_waiter(fd, interest);
             ev = self.ready_now(interest);
             if ev.is_empty() {
                 return Err(io::ErrorKind::WouldBlock.into());
@@ -824,19 +842,21 @@ impl ScheduledIo {
         match f() {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 self.clear(ev);
-                self.refresh(fd, interest);
+                self.poll_without_waiter(fd, interest);
                 Err(e)
             }
             res => res,
         }
     }
 
-    /// For each direction of `interest` whose bits are clear: fold the events its poll
-    /// queued, and arm the poll if it has none (or moves it to this ring). No waiter is
-    /// registered. A no-op outside a runtime; errors (SQ full, a poll ended with an error)
-    /// are dropped: the next wait or `try_io` arms again.
+    /// For each direction of `interest`: [`poll_dir`](Self::poll_dir) with `Waiter::Nobody`,
+    /// the same skeleton as a wait, so the events this ring's poll queued are folded and, if the
+    /// bits are clear and this ring has no poll, one is armed. Nothing is registered, and the
+    /// arm keeps other rings' polls (module docs, "Threads"; #1338). A no-op outside a runtime;
+    /// errors (SQ full, a poll ended with an error) are dropped: the next wait or `try_io` arms
+    /// again.
     #[cold]
-    fn refresh<S: FdSource + ?Sized>(&self, fd: &S, interest: Interest) {
+    fn poll_without_waiter<S: FdSource + ?Sized>(&self, fd: &S, interest: Interest) {
         if !crate::driver::CURRENT.is_set() {
             return;
         }
