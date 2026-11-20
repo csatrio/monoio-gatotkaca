@@ -1184,14 +1184,14 @@ impl UringInner {
     /// registered ring fd, GETEVENTS for a DEFER_TASKRUN ring without the TASKRUN flag, and the
     /// batching wait. Returns the number of SQEs the kernel consumed.
     #[inline]
+    fn enter(&mut self, want: u32, ts: Option<&Timespec>) -> io::Result<usize> {
+        self.enter_with(want, ts, false)
+    }
+
     /// A drain enter that submits the SQ and runs deferred task work, never waiting (see
     /// [`enter_with`](Self::enter_with)); the CQEs it produces are reaped by the next tick.
     pub(crate) fn drain_enter(&mut self) -> io::Result<usize> {
         self.enter_with(0, None, true)
-    }
-
-    fn enter(&mut self, want: u32, ts: Option<&Timespec>) -> io::Result<usize> {
-        self.enter_with(want, ts, false)
     }
 
     /// [`enter`](Self::enter), or with `drain` a drain enter of `drain_taskrun`: GETEVENTS, so
