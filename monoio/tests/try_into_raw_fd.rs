@@ -251,3 +251,78 @@ async fn unix_listener() {
     let _c = std::os::unix::net::UnixStream::connect(&path).unwrap();
     std_l.accept().unwrap();
 }
+
+/// A readiness poll armed (and submitted) on the ring holds its own reference to the socket
+/// until its cancel has run in the kernel. `try_into_raw_fd` must make that cancel take effect
+/// before it returns: then the caller's `close` really closes the socket, and the peer sees EOF
+/// at once, with no ring round in between (the read below blocks the runtime's thread). Before
+/// the fix the cancel only sat in the SQ and the peer saw nothing until the next park (and a
+/// still-queued POLL_ADD could watch a reused fd number). Issue #141.
+///
+/// `fixed`: the stream is in the fixed file table (the poll names the slot; the slot's close
+/// is ordered behind the cancel). `outside`: the hand-over happens outside of `block_on` (the
+/// ring is idle; its queue is submitted by `ring::run_on`).
+fn handover_cancels_armed_poll_at_once(fixed: bool, outside: bool) {
+    let _serial = serial();
+    let mut builder = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new().enable_timer();
+    if fixed {
+        builder = builder.with_fixed_files(8);
+    }
+    let mut rt = builder.build().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handover = |stream: TcpStream, peer: &mut std::net::TcpStream| {
+        let fd = stream
+            .try_into_raw_fd()
+            .unwrap_or_else(|_| panic!("polls hold no handle"));
+        // SAFETY: handed over by `try_into_raw_fd`: ours alone to close.
+        assert_eq!(unsafe { libc::close(fd) }, 0);
+        // No ring round from here on: this blocks the runtime's thread.
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let res = peer.read(&mut [0u8; 8]);
+        assert_eq!(
+            res.expect("peer must see EOF at once, not a timeout (the poll kept the socket)"),
+            0,
+            "fixed={fixed} outside={outside}"
+        );
+    };
+    let (stream, mut peer) = rt.block_on(async {
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        if fixed {
+            stream.register_fixed().unwrap();
+            assert!(stream.fixed_slot().is_some());
+        }
+        // Arm the read poll and let the ring submit it: no data, so `readable` waits.
+        monoio::select! {
+            _ = stream.readable() => panic!("no data was sent"),
+            _ = monoio::time::sleep(Duration::from_millis(10)) => {}
+        }
+        (stream, peer)
+    });
+    if outside {
+        handover(stream, &mut peer);
+    } else {
+        rt.block_on(async move { handover(stream, &mut peer) });
+    }
+}
+
+#[test]
+fn handover_cancels_armed_poll_in_block_on() {
+    handover_cancels_armed_poll_at_once(false, false);
+}
+
+#[test]
+fn handover_cancels_armed_poll_in_block_on_fixed() {
+    handover_cancels_armed_poll_at_once(true, false);
+}
+
+#[test]
+fn handover_cancels_armed_poll_outside_block_on() {
+    handover_cancels_armed_poll_at_once(false, true);
+}
+
+#[test]
+fn handover_cancels_armed_poll_outside_block_on_fixed() {
+    handover_cancels_armed_poll_at_once(true, true);
+}
