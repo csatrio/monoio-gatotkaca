@@ -298,6 +298,18 @@ impl Lent {
         drop(removed);
     }
 
+    /// Drops the lent buffer that holds `[ptr, ptr + len)` (its bytes go out through `writev`
+    /// from now on).
+    pub(crate) fn remove_containing(&self, ptr: usize, len: usize) {
+        let removed = {
+            let mut e = self.lock();
+            let removed = Self::find_in(&e, ptr, len).and_then(|(i, _, _)| e.remove(i));
+            self.count.store(e.len(), Ordering::Release);
+            removed
+        };
+        drop(removed);
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.lock().len()
@@ -443,10 +455,14 @@ impl ZcState {
                 // A send that fails sent nothing (a partial send reports its count instead), so
                 // the same bytes go through the plain path, which gives the real error if the
                 // socket is broken. A socket that cannot do zero-copy stops lending.
+                // The range leaves the registry, so a `Pending` from `writev` is not followed by
+                // a second `SEND_ZC` of it on the retry.
                 Err(e) => {
-                    if matches!(e.raw_os_error(), Some(libc::EOPNOTSUPP | libc::EINVAL)) {
-                        if let Some(shared) = self.shared.get() {
+                    if let Some(shared) = self.shared.get() {
+                        if matches!(e.raw_os_error(), Some(libc::EOPNOTSUPP | libc::EINVAL)) {
                             shared.lent.disable();
+                        } else {
+                            shared.lent.remove_containing(f.ptr, f.len);
                         }
                     }
                     return plain(cx, bufs);
