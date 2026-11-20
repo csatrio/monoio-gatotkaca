@@ -10,7 +10,8 @@
 //!   retried write (never resubmitted), an error for other bytes, `poll_flush`/`poll_shutdown`
 //!   wait for the result (no FIN before the bytes), a dropped write future is completed by the
 //!   next write;
-//! - a bounded registry whose entries go once sent, and lenders that outlive their stream.
+//! - a bounded registry whose entries go once sent (or when withdrawn with `unlend` before any
+//!   write used them), and lenders that outlive their stream.
 //!
 //! The peer is a blocking std socket on a thread; the stream and the counter checks run on one
 //! current-thread runtime (the counters are the current thread's ring's). Every wait is bounded.
@@ -661,6 +662,102 @@ fn lender_of_a_converted_stream() {
         // The registry's clone went with the stream.
         assert!(big.is_unique());
         drop(std);
+    });
+}
+
+/// 10a. `unlend` before any write used the lend (the writer refused the message): the entry is
+///      gone (the registry's clone released, a second `unlend` finds nothing), a write of those
+///      bytes takes the plain path, and another lent buffer still goes zero-copy.
+#[test]
+fn unlend_before_use_removes_the_entry() {
+    run(async {
+        let (mut s, peer) = pair();
+        let rx = read_to_eof_on_thread(peer, Duration::ZERO);
+        let lender = s.zc_lender();
+        let a = Bytes::from(pattern(64 * KIB, 31));
+        let b = Bytes::from(pattern(64 * KIB, 32));
+        assert!(lender.lend(&a));
+        assert!(lender.lend(&b));
+        assert!(lender.unlend(&a));
+        assert!(
+            a.is_unique(),
+            "the registry still holds the withdrawn buffer"
+        );
+        assert!(!lender.unlend(&a), "withdrawn twice");
+        let base = stats();
+
+        s.write_all(&a).await.unwrap();
+        assert_eq!(
+            stats().sends,
+            base.sends,
+            "a withdrawn buffer went zero-copy"
+        );
+        s.write_all(&b).await.unwrap();
+        assert_eq!(
+            stats().sends,
+            base.sends + 1,
+            "the other lent buffer went plain"
+        );
+
+        let got = finish(s, rx).await;
+        let mut want = a.to_vec();
+        want.extend_from_slice(&b);
+        assert!(got == want, "peer data differs ({} bytes)", got.len());
+    });
+}
+
+/// 10b. `unlend` while a zero-copy send of the lent buffer is in flight: it withdraws nothing,
+///      and the buffer stays alive after the caller, the registry and the stream dropped it, until
+///      the peer read and the notification came.
+#[test]
+fn unlend_during_in_flight_send_keeps_the_buffer() {
+    run(async {
+        let (client, peer) = std_pair(Some(8 * MIB), true);
+        let mut s = TcpStream::from_std(client).unwrap();
+        let lender = s.zc_lender();
+        let data = pattern(MIB, 33);
+        let (bytes, dropped) = tracked(data.clone());
+        assert!(lender.lend(&bytes));
+        let base = stats();
+
+        let bufs = [IoSlice::new(&bytes)];
+        let p = poll_once(|cx| Pin::new(&mut s).poll_write_vectored(cx, &bufs)).await;
+        assert!(p.is_pending(), "first poll of a zc send: {p:?}");
+        assert_eq!(stats().sends, base.sends + 1);
+        assert!(
+            !lender.unlend(&bytes),
+            "unlend withdrew a buffer with a send in flight"
+        );
+        let n = write_vectored_ready(&mut s, &bufs).await.unwrap();
+        assert!(n > 0 && n <= data.len(), "n = {n}");
+        assert_eq!(stats().sends, base.sends + 1, "the send was resubmitted");
+
+        drop(bytes);
+        drop(s);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(100) {
+            assert!(
+                !dropped.load(Ordering::SeqCst),
+                "owner dropped while the kernel holds its pages (n = {n})"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let rx = read_to_eof_on_thread(peer, Duration::ZERO);
+        let ok = wait_until(Duration::from_secs(5), || {
+            dropped.load(Ordering::SeqCst) && stats().notifs == base.notifs + 1
+        })
+        .await;
+        assert!(
+            ok,
+            "after the peer read: dropped={} base {base:?} now {:?}",
+            dropped.load(Ordering::SeqCst),
+            stats()
+        );
+        let (got, eof) = recv(&rx, Duration::from_secs(15)).await;
+        assert!(eof, "the socket was not closed after the op ended");
+        assert_eq!(got.len(), n);
+        assert!(got[..] == data[..n], "peer data differs");
     });
 }
 

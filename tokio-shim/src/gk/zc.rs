@@ -38,7 +38,9 @@
 //! 4. **Bounded registry.** At most [`MAX_LENT`] entries; the oldest is evicted. An entry is removed
 //!    once its last byte was sent zero-copy, or once its tail is too short for zero-copy (it then goes
 //!    out through `writev`), and all of them when the stream is dropped. A lender whose stream is gone
-//!    does nothing.
+//!    does nothing. [`ZcLender::unlend`] withdraws a lent buffer that no write has used yet (its
+//!    writer refused the message before writing any of it); an entry a write has looked up stays,
+//!    and in any case a send in flight owns its own clone of the bytes (invariant 2).
 //! 5. **Hot path.** Without lent entries and with nothing in flight a write costs one check of a
 //!    plain field and, if a lender was ever made, one atomic load: no lock, no allocation.
 //!
@@ -138,6 +140,23 @@ impl ZcLender {
         }
     }
 
+    /// Withdraws a lend of `buf` (the same memory and length as lent) that no write of the stream
+    /// has used yet; returns whether it did. Call it when the writer refused `buf` without writing
+    /// any of it (tungstenite's `start_send` returning an error), so the registry does not hold
+    /// the buffer until it is evicted. An entry a write already looked up is left alone: the rest of
+    /// that message still goes out from it, and a zero-copy send in flight keeps its own clone of
+    /// the bytes until the kernel released them, whatever the registry does. Of several equal
+    /// lends, the newest unused one is withdrawn.
+    pub fn unlend(&self, buf: &Bytes) -> bool {
+        if buf.len() < ZC_MIN_LEN {
+            return false;
+        }
+        match self.0.upgrade() {
+            Some(shared) => shared.lent.unlend(buf.as_ptr() as usize, buf.len()),
+            None => false,
+        }
+    }
+
     /// Whether the stream still exists.
     pub fn is_alive(&self) -> bool {
         self.0.strong_count() > 0
@@ -181,10 +200,17 @@ pub fn zc_stats() -> Option<ZcStats> {
 /// zero-copy), never a soundness condition: the entries themselves are only read under the lock.
 pub(crate) struct Lent {
     count: AtomicUsize,
-    entries: Mutex<VecDeque<Bytes>>,
+    entries: Mutex<VecDeque<Entry>>,
     /// Zero-copy does not work on this socket (`EOPNOTSUPP`/`EINVAL` from `SEND_ZC`, or no
     /// duplicate fd): lending is refused from now on.
     disabled: AtomicBool,
+}
+
+/// One lent buffer.
+struct Entry {
+    bytes: Bytes,
+    /// A write found a range in it (it may be in flight or partly sent): `unlend` leaves it.
+    used: bool,
 }
 
 /// Where a run of bytes lies in the lent buffers.
@@ -206,7 +232,7 @@ impl Lent {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, VecDeque<Bytes>> {
+    fn lock(&self) -> MutexGuard<'_, VecDeque<Entry>> {
         // Nothing panics under the lock; the deque stays consistent.
         self.entries.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -239,11 +265,14 @@ impl Lent {
                 return;
             }
             let evicted = if e.len() >= MAX_LENT {
-                e.pop_front()
+                e.pop_front().map(|e| e.bytes)
             } else {
                 None
             };
-            e.push_back(buf);
+            e.push_back(Entry {
+                bytes: buf,
+                used: false,
+            });
             self.count.store(e.len(), Ordering::Release);
             evicted
         };
@@ -252,9 +281,10 @@ impl Lent {
     }
 
     /// The owned clone of `[ptr, ptr + len)` if a lent buffer holds all of it. `len > 0`.
-    fn find_in(entries: &VecDeque<Bytes>, ptr: usize, len: usize) -> Option<(usize, Bytes, bool)> {
+    fn find_in(entries: &VecDeque<Entry>, ptr: usize, len: usize) -> Option<(usize, Bytes, bool)> {
         let end = ptr.checked_add(len)?;
         entries.iter().enumerate().find_map(|(i, e)| {
+            let e = &e.bytes;
             let start = e.as_ptr() as usize;
             let e_end = start + e.len();
             (start <= ptr && end <= e_end).then(|| {
@@ -282,8 +312,9 @@ impl Lent {
                     drop(bytes);
                     Found::None
                 }
-                Some((_, bytes, to_end)) => {
+                Some((i, bytes, to_end)) => {
                     removed = None;
+                    e[i].used = true;
                     Found::Owned { bytes, to_end }
                 }
             }
@@ -296,9 +327,9 @@ impl Lent {
     pub(crate) fn remove_ending_at(&self, end: usize) {
         let removed = {
             let mut e = self.lock();
-            let i = e
-                .iter()
-                .position(|b| b.as_ptr() as usize + b.len() == end && !b.is_empty());
+            let i = e.iter().position(|e| {
+                e.bytes.as_ptr() as usize + e.bytes.len() == end && !e.bytes.is_empty()
+            });
             let removed = i.and_then(|i| e.remove(i));
             self.count.store(e.len(), Ordering::Release);
             removed
@@ -316,6 +347,24 @@ impl Lent {
             removed
         };
         drop(removed);
+    }
+
+    /// Drops the newest lent buffer that is exactly `[ptr, ptr + len)` and that no write has used;
+    /// whether there was one.
+    pub(crate) fn unlend(&self, ptr: usize, len: usize) -> bool {
+        let removed = {
+            let mut e = self.lock();
+            let i = e
+                .iter()
+                .rposition(|e| !e.used && e.bytes.as_ptr() as usize == ptr && e.bytes.len() == len);
+            let removed = i.and_then(|i| e.remove(i));
+            self.count.store(e.len(), Ordering::Release);
+            removed
+        };
+        let did = removed.is_some();
+        // Dropped outside the lock (it may free a large buffer).
+        drop(removed);
+        did
     }
 
     #[cfg(test)]
@@ -674,6 +723,70 @@ mod tests {
         assert!(!lender.lend(&b));
         assert!(!lender.is_alive());
         // the dropped registry released its clone
+        assert!(b.is_unique());
+    }
+
+    #[test]
+    fn unlend_removes_only_an_unused_exact_entry() {
+        let l = Lent::new();
+        let a = big(64 * 1024, 1);
+        let b = big(64 * 1024, 2);
+        l.lend(a.clone());
+        l.lend(b.clone());
+        let (pa, pb) = (a.as_ptr() as usize, b.as_ptr() as usize);
+        // not the exact lent range: nothing withdrawn
+        assert!(!l.unlend(pa, a.len() - 1));
+        assert!(!l.unlend(pa + 1, a.len() - 1));
+        assert_eq!(l.len(), 2);
+        // unused: withdrawn, the registry's clone is released, the other entry stays
+        assert!(l.unlend(pa, a.len()));
+        assert!(a.is_unique());
+        assert!(!l.unlend(pa, a.len()));
+        assert_eq!(l.len(), 1);
+        assert_eq!(l.find(pa, a.len()), Found::None);
+        // used by a write (a send may be in flight on it): left alone
+        assert!(matches!(l.find(pb, ZC_MIN_LEN), Found::Owned { .. }));
+        assert!(!l.unlend(pb, b.len()));
+        assert_eq!(l.len(), 1);
+        assert!(!b.is_unique());
+        l.remove_ending_at(pb + b.len());
+        assert!(!l.any());
+        assert!(b.is_unique());
+    }
+
+    #[test]
+    fn unlend_of_a_duplicate_keeps_the_used_one() {
+        let l = Lent::new();
+        let a = big(64 * 1024, 4);
+        let p = a.as_ptr() as usize;
+        l.lend(a.clone());
+        // a write uses the first lend, then the same bytes are lent again and refused
+        assert!(matches!(l.find(p, a.len()), Found::Owned { .. }));
+        l.lend(a.clone());
+        assert!(l.unlend(p, a.len()));
+        assert_eq!(l.len(), 1);
+        assert!(!l.unlend(p, a.len()), "the used entry was withdrawn");
+        assert!(matches!(l.find(p, a.len()), Found::Owned { .. }));
+    }
+
+    #[test]
+    fn unlend_through_the_lender() {
+        let shared = Arc::new(Shared {
+            lent: Lent::new(),
+            engine: OnceLock::new(),
+        });
+        let lender = ZcLender(Arc::downgrade(&shared));
+        let b = big(ZC_MIN_LEN, 5);
+        assert!(lender.lend(&b));
+        assert_eq!(shared.lent.len(), 1);
+        assert!(lender.unlend(&b));
+        assert!(!shared.lent.any());
+        assert!(b.is_unique());
+        // short buffers are never lent, so never withdrawn
+        assert!(!lender.unlend(&big(ZC_MIN_LEN - 1, 5)));
+        assert!(lender.lend(&b));
+        drop(shared);
+        assert!(!lender.unlend(&b));
         assert!(b.is_unique());
     }
 
