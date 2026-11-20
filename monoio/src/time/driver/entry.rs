@@ -84,7 +84,6 @@ use std::sync::atomic::AtomicU64;
 
 use super::{coarse, wheel::Wheel, Handle};
 use crate::{
-    driver::ring,
     time::Instant,
     utils::{cell, linked_list},
 };
@@ -489,7 +488,7 @@ impl TimerEntry {
     /// owner may use the state without its lock.
     #[inline]
     fn is_local(&self) -> bool {
-        self.driver.ring() == ring::current_ring()
+        self.driver.ring() == Handle::current_ring()
     }
 
     /// Prepares an owner operation: `true` when the entry is local (moved to the current
@@ -503,7 +502,7 @@ impl TimerEntry {
     /// Moves the entry to the current runtime's wheel. `false` if there is none.
     #[cold]
     fn relocate(self: Pin<&mut Self>) -> bool {
-        let Some(current) = Handle::try_current() else {
+        let Some(current) = Handle::current_for_entry() else {
             return false;
         };
         // SAFETY: nothing is moved out; the entry stays where it is pinned.
@@ -725,7 +724,7 @@ impl TimerEntry {
 
     /// The ring of the wheel the entry is registered with (or was last).
     #[cfg(all(test, feature = "sync"))]
-    pub(crate) fn wheel_ring(&self) -> ring::RingId {
+    pub(crate) fn wheel_ring(&self) -> crate::driver::ring::RingId {
         self.driver.ring()
     }
 }

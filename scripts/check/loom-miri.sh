@@ -30,7 +30,7 @@ LOOM_GROUPS=(
   "task::loom_tests 3 15"
   "blocking::loom_tests 2 4"
   "utils::spin_lock::loom_tests 2 2"
-  "time::driver::loom_tests 3 8"
+  "time::driver::loom_tests 3 11"
   "driver::readiness::loom_tests 3 6"
   "driver::shared_fd::loom_tests 3 4"
 )

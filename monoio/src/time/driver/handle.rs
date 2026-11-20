@@ -3,6 +3,14 @@ use std::{fmt, sync::Arc};
 use super::wheel::Wheel;
 use crate::{driver::ring::RingId, utils::spin_lock::SpinGuard};
 
+// The current runtime's timer as `TimerEntry` sees it, for the loom models (`loom_tests`): a model
+// thread acts as runtime B by setting its wheel here, so `TimerEntry::localize` moves entries to
+// it. The runtime's own thread-locals are plain ones, which loom does not model per thread.
+#[cfg(loom)]
+loom::thread_local! {
+    static MODEL_CURRENT: std::cell::RefCell<Option<Handle>> = std::cell::RefCell::new(None);
+}
+
 /// Handle to time driver instance: one reference to its shared state.
 #[derive(Clone)]
 pub(crate) struct Handle {
@@ -103,8 +111,47 @@ impl Handle {
     }
 
     /// The current runtime's timer, if there is a runtime and it has one.
+    // Under loom `TimerEntry` asks `current_for_entry` instead.
+    #[cfg_attr(loom, allow(dead_code))]
     pub(crate) fn try_current() -> Option<Self> {
         crate::runtime::CURRENT.try_with(|c| c.and_then(|c| c.time_handle.clone()))
+    }
+
+    /// The ring of the current thread's runtime, as `TimerEntry::is_local` compares it.
+    #[cfg(not(loom))]
+    #[inline]
+    pub(super) fn current_ring() -> RingId {
+        crate::driver::ring::current_ring()
+    }
+
+    /// The current runtime's timer, as `TimerEntry::relocate` moves entries to it.
+    #[cfg(not(loom))]
+    #[inline]
+    pub(super) fn current_for_entry() -> Option<Self> {
+        Self::try_current()
+    }
+
+    /// Under loom: the ring of the model thread's wheel (`set_model_current`), `NO_RING` without.
+    #[cfg(loom)]
+    pub(super) fn current_ring() -> RingId {
+        MODEL_CURRENT.with(|c| {
+            c.borrow()
+                .as_ref()
+                .map_or(crate::driver::ring::NO_RING, Handle::ring)
+        })
+    }
+
+    /// Under loom: the model thread's wheel (`set_model_current`).
+    #[cfg(loom)]
+    pub(super) fn current_for_entry() -> Option<Self> {
+        MODEL_CURRENT.with(|c| c.borrow().clone())
+    }
+
+    /// Makes `handle` the current timer of this model thread (runtime B of a loom model), or
+    /// none. The model clears it before it ends: the thread local outlives the model's objects.
+    #[cfg(loom)]
+    pub(super) fn set_model_current(handle: Option<Handle>) {
+        MODEL_CURRENT.with(|c| *c.borrow_mut() = handle);
     }
 }
 

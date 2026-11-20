@@ -10,9 +10,14 @@
 //! RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=3 CARGO_TARGET_DIR=target/loom \
 //!     cargo test -p adaptif-gatotkaca-monoio --features sync --lib --release time::driver::loom_tests
 //!
-//! Not modelled: `TimerEntry::localize` (moving an entry to the current runtime's wheel needs a
-//! runtime context, `Handle::try_current`), and the owner on the wheel's own thread (no race by
-//! construction: it is the same thread).
+//! Models 9 to 11 cover `TimerEntry::localize`: the owner's thread acts as runtime B (its wheel
+//! is the thread's current timer, `Handle::set_model_current`), so polling an entry registered on
+//! wheel A moves it to B (unlink from A under A's lock, register on B) while A's thread fires or
+//! sweeps (`Handle::shutdown`). After the move the owner is local to B and works on the entry
+//! without a lock, as on a runtime's thread; B is run by the owner's thread itself.
+//!
+//! Not modelled: the owner on the wheel's own thread without a move (no race by construction: it
+//! is the same thread).
 
 use std::{
     mem::ManuallyDrop,
@@ -31,6 +36,8 @@ use crate::time::Instant;
 
 /// The ring id of the models' wheels: no thread runs it, so no owner is ever local.
 const RING: usize = 0x7157;
+/// The ring id of wheel B in the `localize` models: the owner's thread runs it.
+const RING_B: usize = 0x7158;
 /// The wheel's time when a model starts.
 const START: u64 = 100;
 /// The tick the entry is registered at.
@@ -441,6 +448,165 @@ fn shutdown_races_poll() {
         assert_eq!(entry.scheduled_tick(), Some(DUE));
         drop(entry);
         assert!(wheel_is_empty(&handle));
+        check_last_waker(&counts, own);
+    });
+}
+
+/// Runtime B on the model's (owner's) thread: a wheel at `START`, the thread's current timer
+/// until dropped, so an owner operation on an entry of another wheel moves it here.
+struct RuntimeB(Handle);
+
+impl RuntimeB {
+    fn enter() -> Self {
+        let handle = Handle::for_model(RING_B, START);
+        Handle::set_model_current(Some(handle.clone()));
+        RuntimeB(handle)
+    }
+}
+
+impl Drop for RuntimeB {
+    fn drop(&mut self) {
+        Handle::set_model_current(None);
+    }
+}
+
+/// 9. The owner polls its entry, registered and polled on wheel A, on runtime B's thread while
+///    A's thread fires it: the poll moves it to B unless A fired it first. Either the poll sees
+///    `Ready` (A fired and woke the waker, once) or the entry is on B at its tick, untouched by
+///    A, and B's fire wakes it once. Exactly one wake either way; A never uses the entry after
+///    the move unlinked it (a waker taken or woken twice), and both wheels end empty.
+#[test]
+fn localize_races_fire() {
+    loom::model(|| {
+        let (a, mut entry) = registered_entry();
+        let counts = Arc::new(Counts::default());
+        let own = counting_waker(&counts);
+        assert!(poll(entry.as_mut(), &own).is_pending());
+        let b = RuntimeB::enter();
+
+        let wheel = {
+            let a = a.clone();
+            thread::spawn(move || a.process_at_time(NOW))
+        };
+        let first = poll(entry.as_mut(), &own);
+        wheel.join().unwrap();
+
+        assert_eq!(
+            entry.wheel_ring(),
+            RING_B,
+            "the poll did not move the entry"
+        );
+        match first {
+            Poll::Ready(()) => {
+                assert_eq!(counts.wakes.load(SeqCst), 1, "A's fire did not wake");
+                assert!(entry.is_elapsed());
+                assert!(!entry.is_registered());
+            }
+            Poll::Pending => {
+                assert_eq!(counts.wakes.load(SeqCst), 0, "A woke a moved entry");
+                assert!(entry.is_registered(), "the moved entry left the wheels");
+                assert_eq!(entry.scheduled_tick(), Some(DUE));
+                assert_eq!(b.0.lock().poll_at(), Some(DUE));
+            }
+        }
+        assert!(wheel_is_empty(&a));
+        assert_eq!(a.get().next_wake.load(SeqCst), 0);
+
+        b.0.process_at_time(NOW);
+        assert_eq!(counts.wakes.load(SeqCst), 1, "not exactly one wake");
+        assert!(poll(entry.as_mut(), &own).is_ready());
+        assert!(wheel_is_empty(&b.0));
+        drop(entry);
+        assert_eq!(counts.wakes.load(SeqCst), 1, "woken again");
+        drop(b);
+        check_last_waker(&counts, own);
+    });
+}
+
+/// 10. Runtime A is dropped (`Handle::shutdown`) while the owner polls its entry, registered and
+///     polled on A, on runtime B's thread: the poll moves it to B (A's sweep leaves entries
+///     registered, so it is still due at its tick). The sweep wakes the old waker at most once,
+///     only if it came before the move; either way the entry ends on B, with a waker, and B's
+///     fire wakes it exactly once. Nothing stays on A, and A never touches the moved entry.
+#[test]
+fn localize_races_shutdown() {
+    loom::model(|| {
+        let (a, mut entry) = registered_entry();
+        let counts = Arc::new(Counts::default());
+        let own = counting_waker(&counts);
+        assert!(poll(entry.as_mut(), &own).is_pending());
+        let b = RuntimeB::enter();
+
+        let wheel = {
+            let a = a.clone();
+            thread::spawn(move || a.shutdown())
+        };
+        assert!(
+            poll(entry.as_mut(), &own).is_pending(),
+            "fired without a fire"
+        );
+        wheel.join().unwrap();
+
+        let swept = counts.wakes.load(SeqCst);
+        assert!(swept <= 1, "the sweep woke twice");
+        assert_eq!(
+            entry.wheel_ring(),
+            RING_B,
+            "the poll did not move the entry"
+        );
+        assert!(entry.is_registered(), "the moved entry left the wheels");
+        assert_eq!(entry.scheduled_tick(), Some(DUE));
+        assert!(entry.has_waker(), "the moved entry lost its waker");
+        assert!(wheel_is_empty(&a));
+
+        b.0.process_at_time(NOW);
+        assert_eq!(
+            counts.wakes.load(SeqCst),
+            swept + 1,
+            "B's fire did not wake once"
+        );
+        assert!(poll(entry.as_mut(), &own).is_ready());
+        assert!(wheel_is_empty(&b.0));
+        drop(entry);
+        drop(b);
+        check_last_waker(&counts, own);
+    });
+}
+
+/// 11. Runtime A is dropped while the owner moves its polled entry to runtime B (a poll) and
+///     drops it there: the sweep never uses the entry after the move unlinked it from A (that
+///     would take or wake a waker the drop already dropped: a double release), the waker is
+///     woken at most once, and both wheels end empty. The entry's memory stays allocated until
+///     the end, so such a use is caught by the count instead of being a use after free.
+#[test]
+fn localized_drop_races_shutdown() {
+    loom::model(|| {
+        let a = Handle::for_model(RING, START);
+        let mut slot = Box::new(ManuallyDrop::new(TimerEntry::new(a.clone())));
+        // SAFETY: the entry stays in the box, which is neither moved nor freed before the end
+        // of the model, after its drop.
+        let mut entry = unsafe { Pin::new_unchecked(&mut **slot) };
+        entry.as_mut().set_tick_for_test(DUE);
+        let counts = Arc::new(Counts::default());
+        let own = counting_waker(&counts);
+        assert!(poll(entry.as_mut(), &own).is_pending());
+        let b = RuntimeB::enter();
+
+        let wheel = {
+            let a = a.clone();
+            thread::spawn(move || a.shutdown())
+        };
+        assert!(poll(entry.as_mut(), &own).is_pending());
+        assert_eq!(entry.wheel_ring(), RING_B);
+        // SAFETY: dropped once; not used again (the box only keeps the memory).
+        unsafe { ManuallyDrop::drop(&mut *slot) };
+        wheel.join().unwrap();
+
+        assert!(wheel_is_empty(&a));
+        assert!(wheel_is_empty(&b.0));
+        assert!(counts.wakes.load(SeqCst) <= 1);
+        drop(slot);
+        drop(b);
         check_last_waker(&counts, own);
     });
 }
