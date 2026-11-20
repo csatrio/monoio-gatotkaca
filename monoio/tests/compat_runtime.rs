@@ -674,3 +674,31 @@ fn current_thread_shutdown_leaves_tasks_of_an_idle_thread_until_it_exits() {
     );
     assert!(resolves_cancelled(jh));
 }
+
+/// #60: the shutdown runs on B itself, inside B's `block_on` (the runtime dropped by the
+/// `block_on`'s future), and the `block_on` returns at once: B's task is cancelled before the
+/// `block_on` returns (its lease sweeps the ring the shutdown took off B's list).
+#[test]
+fn current_thread_shutdown_inside_block_on_cancels_before_it_returns() {
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    let h = rt.handle().clone();
+    let (dropped, fut) = probed_pending();
+    let (gone, jh) = thread::spawn(move || {
+        let jh = h.block_on(async move {
+            let jh = spawn(fut);
+            // The task runs (and parks) before the shutdown.
+            monoio::time::sleep(Duration::from_millis(10)).await;
+            drop(rt);
+            jh
+        });
+        let gone = *dropped.lock().unwrap_or_else(|e| e.into_inner());
+        (gone == Some(thread::current().id()), jh)
+    })
+    .join()
+    .unwrap();
+    assert!(
+        gone,
+        "B's task was not cancelled before its block_on returned"
+    );
+    assert!(resolves_cancelled(jh));
+}

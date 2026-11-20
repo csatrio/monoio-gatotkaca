@@ -829,27 +829,14 @@ impl LocalRing {
 
 impl Drop for LocalRing {
     fn drop(&mut self) {
-        let tracked = std::mem::take(&mut self.tracked);
-        // A ring dropped without a sweep, such as at thread exit (with `RINGS`): the tasks of
-        // its runtime, if that shut down, are cancelled on it first (#60); dropping the ring
-        // alone would leave a task parked on nothing alive, uncancelled. A live runtime's tasks
-        // are only dropped with the ring, as before.
-        let dead = !tracked.is_empty()
-            && self
-                .shared
-                .upgrade()
-                .is_none_or(|s| s.closed.load(Ordering::Acquire));
-        if let Some(mut ring) = self.ring.take() {
+        // A ring dropped without a sweep, such as at thread exit (with `RINGS`): the engine
+        // runtime's drop cancels every task on it (its futures dropped on this thread, their
+        // `JoinHandle`s cancelled), the tasks of a shut-down runtime included (#60). It also
+        // handles thread-local storage being torn down; no `block_on` is run here, so nothing
+        // of the sweep can panic in a TLS destructor.
+        if let Some(ring) = self.ring.take() {
             // May run in this thread's TLS destructors, where the ring's own thread-locals can
-            // be gone already: a failed sweep or drop leaks what is left of the ring. The ring
-            // stays outside the sweep's unwind, so a sweep that panics never drops it there.
-            if dead && !CURRENT.is_set() {
-                let swept = catch_unwind(AssertUnwindSafe(|| ring.block_on(abort_all(tracked))));
-                if swept.is_err() {
-                    std::mem::forget(ring);
-                    return;
-                }
-            }
+            // be gone already: a failed drop leaks what is left of the ring.
             let _ = catch_unwind(AssertUnwindSafe(move || drop(ring)));
         }
     }
@@ -1259,6 +1246,10 @@ impl Handle {
                     if !aborted && self.inner.closed.load(Ordering::Acquire) {
                         aborted = true;
                         abort_tracked();
+                        // The shutdown's wake, which this `block_on` missed if the shutdown took
+                        // the wakers before `drain` registered it: the future is polled again
+                        // after the shutdown either way.
+                        cx.waker().wake_by_ref();
                     }
                     Poll::Pending
                 }))
