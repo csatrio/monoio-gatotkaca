@@ -503,6 +503,12 @@ impl<D> Runtime<D> {
                             }
                             // check if ready
                             if let std::task::Poll::Ready(t) = join.as_mut().poll(cx) {
+                                // Cold (once per `block_on`): nothing may drive this ring after
+                                // the return, so push out the SQ and run the kernel's deferred
+                                // task work now. A socket dropped in this round queued the cancel
+                                // of its armed readiness poll, and the kernel keeps the file (no
+                                // FIN) until that cancel's task work runs.
+                                crate::driver::drain_task_work();
                                 return main_output(t);
                             }
                         }

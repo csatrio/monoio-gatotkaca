@@ -117,6 +117,26 @@ pub fn reset_driver_stats() {
     CURRENT.with(|inner| unsafe { (*inner.0.get()).reset_stats() })
 }
 
+/// Run the kernel's deferred task work of this thread's ring now (a GETEVENTS enter that never
+/// waits), after pushing out the SQ. On a `DEFER_TASKRUN` ring the completion of an op submitted
+/// by a plain submit, such as the cancel of a dropped socket's readiness poll (whose file
+/// reference keeps the socket from closing), runs only inside such an enter. Cold: the runtime
+/// calls it once when a `block_on` returns, since nothing may drive the ring afterwards. A no-op
+/// outside a runtime and on rings without `DEFER_TASKRUN`.
+pub(crate) fn drain_task_work() {
+    if !CURRENT.is_set() {
+        return;
+    }
+    CURRENT.with(|inner| {
+        // SAFETY: called by the runtime between task polls (`block_on`'s return path), on the
+        // ring's own thread (`CURRENT`); no borrow of the driver state is live there.
+        let uring = unsafe { &mut *inner.0.get() };
+        if uring.is_defer_taskrun() {
+            let _ = uring.drain_enter();
+        }
+    })
+}
+
 #[derive(Clone)]
 pub(crate) struct Inner(std::rc::Rc<std::cell::UnsafeCell<UringInner>>);
 
