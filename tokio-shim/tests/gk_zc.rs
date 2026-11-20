@@ -663,3 +663,228 @@ fn lender_of_a_converted_stream() {
         drop(std);
     });
 }
+
+/// The `/proc/self/fd` link target of the socket behind `fd`: `socket:[<inode of fstat(fd)>]`.
+fn socket_link(fd: std::os::fd::RawFd) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let ino = std::fs::metadata(format!("/proc/self/fd/{fd}"))
+        .unwrap()
+        .ino();
+    let link = format!("socket:[{ino}]");
+    assert_eq!(
+        std::fs::read_link(format!("/proc/self/fd/{fd}"))
+            .unwrap()
+            .to_string_lossy(),
+        link
+    );
+    link
+}
+
+/// How many of this process's fds point at the socket `link`.
+fn fds_of(link: &str) -> usize {
+    std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| std::fs::read_link(e.path()).is_ok_and(|l| l.to_string_lossy() == link))
+        .count()
+}
+
+/// 11. Dropping the stream cancels a zc send that waits for socket buffer space: with the send
+///     queue full (peer with a 4 KiB window, not reading), a lent write stays `Pending`; once the
+///     stream is dropped no fd (neither the stream's nor the ring's duplicate) points at the socket
+///     within 3 s. The peer then reads what was queued (the filler, then at most a prefix of the
+///     payload) and EOF, and the lent buffer's owner is dropped.
+#[test]
+fn drop_cancels_send_waiting_for_space() {
+    run(async {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        let (mut client, peer) = std_pair(Some(16 * KIB), true);
+        let filler = pattern(64 * KIB, 40);
+        let mut filled = Vec::new();
+        // Fill until `WouldBlock`, twice (window probes may take a little more after a pause).
+        for _ in 0..2 {
+            loop {
+                match client.write(&filler) {
+                    Ok(n) => filled.extend_from_slice(&filler[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("filling: {e}"),
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let mut s = TcpStream::from_std(client).unwrap();
+        let link = socket_link(s.as_raw_fd());
+        assert_eq!(fds_of(&link), 1);
+
+        let data = pattern(256 * KIB, 41);
+        let (bytes, dropped) = tracked(data.clone());
+        assert!(s.zc_lender().lend(&bytes));
+        let base = stats();
+        let bufs = [IoSlice::new(&bytes)];
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(200) {
+            let p = poll_once(|cx| Pin::new(&mut s).poll_write_vectored(cx, &bufs)).await;
+            assert!(
+                p.is_pending(),
+                "a send into a full socket completed: {p:?} after {:?}",
+                start.elapsed()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(stats().sends, base.sends + 1);
+        assert_eq!(fds_of(&link), 2, "the stream's fd and the ring's duplicate");
+
+        drop(bytes);
+        drop(s);
+        let closed = wait_until(Duration::from_secs(3), || fds_of(&link) == 0).await;
+        assert!(
+            closed,
+            "the socket is still open 3 s after the stream was dropped ({} fds; owner dropped: {})",
+            fds_of(&link),
+            dropped.load(Ordering::SeqCst)
+        );
+
+        let rx = read_to_eof_on_thread(peer, Duration::ZERO);
+        let (got, eof) = recv(&rx, Duration::from_secs(15)).await;
+        assert!(eof, "no EOF after the drop ({} bytes read)", got.len());
+        assert!(
+            got.len() >= filled.len(),
+            "{} < {}",
+            got.len(),
+            filled.len()
+        );
+        assert!(
+            got[..filled.len()] == filled[..],
+            "the queued filler differs"
+        );
+        let rest = &got[filled.len()..];
+        assert!(
+            rest == &data[..rest.len()],
+            "after the filler: not a prefix of the payload"
+        );
+        let ok = wait_until(Duration::from_secs(5), || {
+            dropped.load(Ordering::SeqCst) && stats().notifs == base.notifs + 1
+        })
+        .await;
+        assert!(
+            ok,
+            "owner dropped: {}, base {base:?} now {:?}",
+            dropped.load(Ordering::SeqCst),
+            stats()
+        );
+        eprintln!(
+            "drop_cancels_send_waiting_for_space: filler {}, payload bytes sent {}",
+            filled.len(),
+            rest.len()
+        );
+    });
+}
+
+/// 12. An empty write while a zc send is in flight returns `Ok(0)` at once (`poll_write_vectored`
+///     with no slices or only empty ones, `poll_write` of `&[]`) and leaves the send recorded: the
+///     retry with the same bytes gets its count, with no second submission.
+#[test]
+fn empty_write_while_in_flight() {
+    run(async {
+        let (mut s, peer) = pair();
+        let rx = read_to_eof_on_thread(peer, Duration::ZERO);
+        let a = Bytes::from(pattern(64 * KIB, 42));
+        assert!(s.zc_lender().lend(&a));
+        let base = stats();
+
+        let bufs = [IoSlice::new(&a)];
+        let p = poll_once(|cx| Pin::new(&mut s).poll_write_vectored(cx, &bufs)).await;
+        assert!(p.is_pending(), "{p:?}");
+        assert_eq!(stats().sends, base.sends + 1);
+
+        let p = poll_once(|cx| Pin::new(&mut s).poll_write_vectored(cx, &[])).await;
+        assert!(matches!(p, Poll::Ready(Ok(0))), "no slices: {p:?}");
+        let empty = [IoSlice::new(&[]), IoSlice::new(&[])];
+        let p = poll_once(|cx| Pin::new(&mut s).poll_write_vectored(cx, &empty)).await;
+        assert!(matches!(p, Poll::Ready(Ok(0))), "empty slices: {p:?}");
+        let p = poll_once(|cx| Pin::new(&mut s).poll_write(cx, &[])).await;
+        assert!(matches!(p, Poll::Ready(Ok(0))), "poll_write(&[]): {p:?}");
+
+        let n = write_vectored_ready(&mut s, &bufs).await.unwrap();
+        assert!(n > 0 && n <= a.len(), "n = {n}");
+        assert_eq!(stats().sends, base.sends + 1, "resubmitted");
+        s.write_all(&a[n..]).await.unwrap();
+
+        let got = finish(s, rx).await;
+        assert!(got[..] == a[..], "peer data differs ({} bytes)", got.len());
+    });
+}
+
+/// 13. A zc send on a socket the peer reset (`SO_LINGER(0)`) fails; the write then goes through
+///     the plain path and the caller gets its error (`ECONNRESET`/`EPIPE`): not `Ok`, no hang, at
+///     most one submission. Later writes (lent or not) keep failing the same way, without panics.
+///     A plain write before the reset makes the stream known writable, so the fallback `writev`
+///     runs at once (see `failed_zc_send_then_plain_pending_is_not_resubmitted` for the other case).
+#[test]
+fn failed_zc_send_reports_the_plain_error() {
+    run(async {
+        let (mut s, peer) = pair();
+        s.write_all(b"x").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let peer = Socket::from(peer);
+        peer.set_linger(Some(Duration::ZERO)).unwrap();
+        drop(peer);
+        // Let the RST arrive.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let a = Bytes::from(pattern(64 * KIB, 43));
+        let lender = s.zc_lender();
+        assert!(lender.lend(&a));
+        let base = stats();
+        let r = write_vectored_ready(&mut s, &[IoSlice::new(&a)]).await;
+        let broken = |r: &io::Result<usize>| {
+            matches!(r, Err(e) if matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+            ))
+        };
+        assert!(broken(&r), "write to a reset socket: {r:?}");
+        assert!(stats().sends - base.sends <= 1, "{:?}", stats());
+
+        // Again, lent and plain: the same kind of error.
+        let b = Bytes::from(pattern(64 * KIB, 44));
+        lender.lend(&b);
+        let r = write_vectored_ready(&mut s, &[IoSlice::new(&b)]).await;
+        assert!(broken(&r), "second lent write: {r:?}");
+        let r = write_vectored_ready(&mut s, &[IoSlice::new(b"plain")]).await;
+        assert!(broken(&r), "plain write: {r:?}");
+        assert!(stats().sends - base.sends <= 2, "{:?}", stats());
+        eprintln!(
+            "failed_zc_send_reports_the_plain_error: sends +{}",
+            stats().sends - base.sends
+        );
+    });
+}
+
+/// 13b. As 13, but the stream's write readiness is not known yet (a fresh `from_std` stream), so
+///      the fallback `writev` after the failed zc send is `Pending`. The retry that follows must
+///      stay on the plain path ("a send that fails sent nothing, so the retry goes through
+///      `writev`"): one submission in total. Currently the entry is still lent and the retry
+///      submits `SEND_ZC` again (sends +2), see the report of 2026-11-20.
+#[test]
+fn failed_zc_send_then_plain_pending_is_not_resubmitted() {
+    run(async {
+        let (mut s, peer) = pair();
+        let peer = Socket::from(peer);
+        peer.set_linger(Some(Duration::ZERO)).unwrap();
+        drop(peer);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let a = Bytes::from(pattern(64 * KIB, 45));
+        assert!(s.zc_lender().lend(&a));
+        let base = stats();
+        let r = write_vectored_ready(&mut s, &[IoSlice::new(&a)]).await;
+        assert!(r.is_err(), "write to a reset socket: {r:?}");
+        assert_eq!(
+            stats().sends,
+            base.sends + 1,
+            "the failed send was resubmitted"
+        );
+    });
+}
