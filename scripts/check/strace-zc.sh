@@ -30,11 +30,11 @@ if [ "${1:-}" = "--list" ]; then
 fi
 gk_need cargo "install rustup + stable toolchain" || exit 1
 
-gk_step "build shim_zc_server (release, features ktls)"
-zc_build_example . --release -p tokio-shim-tests --example shim_zc_server --features ktls \
+gk_step "build shim_zc_server (debug, features ktls)"
+zc_build_example . -p tokio-shim-tests --example shim_zc_server --features ktls \
   || { gk_fail "build shim_zc_server"; exit 1; }
 bin="$(cargo metadata --format-version 1 --no-deps 2>/dev/null \
-  | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/release/examples/shim_zc_server"
+  | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/debug/examples/shim_zc_server"
 [ -x "$bin" ] || { gk_fail "missing $bin"; exit 1; }
 
 rc=0
