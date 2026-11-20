@@ -1882,10 +1882,18 @@ impl UringInner {
     /// CQ; the kernel keeps the overflowed CQEs (`IORING_FEAT_NODROP`, every supported kernel)
     /// and the next tick reaps them. An error (e.g. `EBUSY`) leaves the SQEs queued for that
     /// tick, as before.
+    ///
+    /// Also used on the current ring, from task code (`ring::flush_current`), where an SQE
+    /// must take effect before the caller goes on (`SharedFd::try_unwrap`). Observed on Linux
+    /// 7.0 (issue #141): on a `DEFER_TASKRUN` ring a submit alone posts the `AsyncCancel`'s own
+    /// CQE but leaves the cancelled poll armed, holding its file, until task work runs; the
+    /// GETEVENTS of this enter runs it, and the poll's final CQE is in the CQ when it returns.
     pub(crate) fn flush_idle(this: &Rc<UnsafeCell<UringInner>>) {
-        // SAFETY: only called on a ring that is not the current one, from code that runs on
-        // its thread (`ring::with_ring`): nobody holds a borrow of its state, and the enter is a
-        // plain syscall (no tick, no waker, no drop of op data, so no re-entry).
+        // SAFETY: called from code that runs on the ring's thread (`ring::with_ring`) and not
+        // inside the driver: on a ring that is not the current one (its runtime is not
+        // driving it), or on the current one from a task (`ring::flush_current`), never from
+        // park/tick/reap. So nobody holds a borrow of its state, and the enter is a plain
+        // syscall (no tick, no waker, no drop of op data, so no re-entry).
         let inner = unsafe { &mut *this.get() };
         let sq = inner.uring.submission();
         let idle = sq.is_empty() && !sq.taskrun();

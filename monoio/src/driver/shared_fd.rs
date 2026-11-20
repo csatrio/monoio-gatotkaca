@@ -470,11 +470,32 @@ impl SharedFd {
     /// The fd handed out is never closed by the engine: `released` stops the close of
     /// `Inner`'s drop, no op data holds a handle (it would keep the count above 1), and what the
     /// readiness polls keep names the file by fd/slot only and is cancelled by `user_data`,
-    /// never closed. A poll's POLL_ADD that is still queued (on this ring until its next park,
-    /// or on another thread's ring until its next round) names the fd number until its
-    /// `AsyncCancel`, right behind it, ends it: if the caller closes the fd meanwhile and the
-    /// number is reused, that poll briefly watches the new file (a poll has no side effect; its
-    /// CQEs are discarded).
+    /// never closed.
+    ///
+    /// An armed poll is gone from the kernel when this returns, where the poll's ring can be
+    /// entered from here (issue #141). Until then its POLL_ADD, if still queued, would look the
+    /// fd number up only when submitted (a reused number: the new file), and once submitted it
+    /// holds its own reference to the file (the caller's `close` would not close the socket:
+    /// no FIN). Where the poll's ring is:
+    /// - the current ring (inside `block_on`): the queued POLL_ADD, its `AsyncCancel` and the
+    ///   slot's close are submitted here (`ring::flush_current`), with GETEVENTS so that the
+    ///   kernel also runs the task work that ends the cancelled poll (a submit alone does not
+    ///   on a `DEFER_TASKRUN` ring, see `UringInner::flush_idle`). On return the poll has
+    ///   dropped its file and its final CQE is in the CQ (reaped at the next tick);
+    /// - another ring of this thread (the hand-over runs outside of its `block_on`): the same,
+    ///   done by `ring::run_on` when the poll is released (`shutdown`);
+    /// - another thread's ring: the release is posted there and the cancel is pushed and
+    ///   submitted at that runtime's next round; nothing waits for it (that thread may be
+    ///   blocked on this one). Until then the queued POLL_ADD names the fd number and an armed
+    ///   poll keeps the socket open;
+    /// - a ring that is gone: its unsubmitted SQEs never reach the kernel; the kernel ends
+    ///   its armed polls when the ring's fd is closed (a stray reference to the ring can
+    ///   delay that, see `DetachedMulti`).
+    ///
+    /// Not guaranteed on this thread's rings either when: the enter fails (e.g. `EBUSY`: the
+    /// SQEs then wait for the next park); the cancel could not be pushed at all (SQ still full
+    /// after flushing, counted in `cancels_lost`: the poll stays armed); the ring uses
+    /// `SQPOLL` (the SQEs are handed to the SQ thread, which submits them on its own time).
     ///
     /// With `sync` the check and the take are one atomic step, `Arc::try_unwrap`: a
     /// compare-exchange of the count from 1 to 0, then an acquire fence, so every other
@@ -512,6 +533,11 @@ impl SharedFd {
                     } else {
                         fixed.release(true);
                     }
+                }
+                if armed {
+                    // The poll's cancel (and the slot's close) take effect now, not at the next
+                    // park: see the doc comment (issue #141).
+                    ring::flush_current();
                 }
                 inner.released = true;
                 Ok(inner.fd)

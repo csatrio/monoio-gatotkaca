@@ -53,7 +53,9 @@
 //! holds its own file reference until each poll has ended. On a ring of this thread that is
 //! not being driven (the file is dropped outside of `block_on`) the cancel is submitted at
 //! once (`ring::run_on`), else it would wait for that runtime's next `block_on` with the socket
-//! kept open. A poll armed on another thread's
+//! kept open. When the fd is handed out (`try_unwrap`, issue #141) the current ring is
+//! submitted too, before the fd is returned, so the caller's close really closes the socket. A
+//! poll armed on another thread's
 //! ring is cancelled when that runtime runs the release posted to it; until then the kernel
 //! keeps the socket open (no FIN to the peer), although its fd is already closed. A ring can
 //! only cancel its own ops, so this cannot be done from the closing thread.

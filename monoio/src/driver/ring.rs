@@ -138,6 +138,21 @@ pub(crate) fn flush_idle(id: RingId) {
     }
 }
 
+/// Submit what the current ring has queued now, from task code, instead of at its next park,
+/// and let the kernel run the task work that finishes it (`UringInner::flush_idle`: one enter
+/// with GETEVENTS, nothing reaped). For an SQE that must have taken effect before the caller
+/// goes on: `SharedFd::try_unwrap` hands out an fd whose readiness poll was just cancelled.
+/// Nothing outside of a runtime.
+///
+/// Only from code that does not run inside the driver (a task, or `block_on`'s future), like
+/// every op submission: the driver's state is not borrowed there.
+pub(crate) fn flush_current() {
+    let id = current_ring();
+    if id != NO_RING {
+        with_ring(id, |inner| UringInner::flush_idle(&inner.0));
+    }
+}
+
 /// Run `f` on ring `id`: at once if the ring is alive on this thread, else on its own thread
 /// (posted, see the module docs), with `None` if the ring is gone. `f` must cope with running
 /// later and anywhere; with `None` it runs on any thread, and if the ring goes away after `f`
