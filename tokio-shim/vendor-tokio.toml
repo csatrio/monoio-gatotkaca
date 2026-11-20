@@ -918,8 +918,8 @@ own = ["src/fs.rs", "src/gk/ktls.rs", "src/gk/udp_zc.rs", "src/gk/zc.rs", "src/g
 #   src/net/tcp/stream.rs    also `connect_mio` waits with `readiness(WRITABLE)` instead of
 #                            `poll_write_ready` (a fresh engine registration is optimistically
 #                            writable); `poll_fn` import dropped.
-#   src/net/addr.rs          `spawn_blocking`/`JoinHandle` come from src/net/sys/resolve.rs (a short-lived
-#                            std thread + one-shot) (lookup_host still runs on a short-lived std thread; moving it to the engine blocking pool is a follow-up).
+#   src/net/addr.rs          `spawn_blocking`/`JoinHandle` are the engine's `monoio::task::compat` ones
+#                            (the runtime's blocking pool, as tokio; directly, so `net` builds without `rt`).
 #   src/util/rand.rs         `RngSeedGenerator` (runtime-seeded determinism) removed.
 #   src/util/trace.rs        `SpawnMeta` and the `tracing` instrumentation removed (need the tokio
 #                            scheduler or `tokio_unstable` + `tracing`; the shim has neither).
