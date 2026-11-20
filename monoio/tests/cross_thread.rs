@@ -152,6 +152,10 @@ async fn until(rx: &mpsc::Receiver<()>) {
     }
 }
 
+fn poll_noop_fn<T>(f: impl FnOnce(&mut Context<'_>) -> Poll<T>) -> Poll<T> {
+    f(&mut Context::from_waker(Waker::noop()))
+}
+
 fn poll_noop<F: Future + ?Sized>(f: Pin<&mut F>) -> Poll<F::Output> {
     f.poll(&mut Context::from_waker(Waker::noop()))
 }
@@ -679,6 +683,8 @@ fn tcp_ring_recv_orphan_dropped_on_runtime_thread() {
 /// first), moved to B: each gives its result there, on time.
 #[test]
 fn timeout_moves() {
+    const INNER: Duration = Duration::from_millis(500);
+    const ELAPSES: Duration = Duration::from_millis(1000);
     case("timeout_moves", || {
         type Pair = (
             Pin<Box<Timeout<std::future::Pending<()>>>>,
@@ -689,23 +695,35 @@ fn timeout_moves() {
         let (done_tx, done_rx) = mpsc::channel::<()>();
         let a = on_rt(move || async move {
             let start = Instant::now();
-            let mut elapses = Box::pin(timeout(Duration::from_millis(80), pending::<()>()));
-            let mut inner_first = Box::pin(timeout(T5, sleep(Duration::from_millis(40))));
+            let mut elapses = Box::pin(timeout(ELAPSES, pending::<()>()));
+            let mut inner_first = Box::pin(timeout(T5, sleep(INNER)));
             assert!(poll_noop(elapses.as_mut()).is_pending());
             assert!(poll_noop(inner_first.as_mut()).is_pending());
             to_b.send((elapses, inner_first, start)).unwrap();
             until(&done_rx).await;
         });
         let b = on_rt(move || async move {
-            let (elapses, inner_first, start) = from_a.recv_timeout(T5).unwrap();
+            let (mut elapses, mut inner_first, start) = from_a.recv_timeout(T5).unwrap();
+            // Both are still in flight at the move: neither is done when B first polls them
+            // (the deadlines are long enough that a stalled machine does not get here late).
+            assert!(
+                start.elapsed() < INNER,
+                "B got the timeouts after {:?}: too late to prove they were in flight",
+                start.elapsed()
+            );
+            assert!(
+                poll_noop(elapses.as_mut()).is_pending(),
+                "elapsed before the move"
+            );
+            assert!(
+                poll_noop(inner_first.as_mut()).is_pending(),
+                "finished before the move"
+            );
             assert_eq!(inner_first.await, Ok(()));
-            assert!(start.elapsed() >= Duration::from_millis(40));
+            assert!(start.elapsed() >= INNER);
             assert!(elapses.await.is_err(), "must elapse");
             let t = start.elapsed();
-            assert!(
-                t >= Duration::from_millis(80) && t < Duration::from_secs(2),
-                "{t:?}"
-            );
+            assert!(t >= ELAPSES && t < Duration::from_secs(5), "{t:?}");
         });
         b.join().unwrap();
         done_tx.send(()).unwrap();
@@ -822,6 +840,7 @@ fn file_staged_read_moves() {
         let path = t.path().to_owned();
         let (to_b, from_a) = mpsc::channel::<File>();
         let (done_tx, done_rx) = mpsc::channel::<()>();
+        let (polled_tx, polled_rx) = mpsc::channel::<()>();
         let a = on_rt(move || async move {
             let mut file = open_rw(&path).await;
             // A hot file would be read inline by the `RWF_NOWAIT` path, without a ring op.
@@ -836,11 +855,21 @@ fn file_staged_read_moves() {
             })
             .await;
             to_b.send(file).unwrap();
+            // A does not run (it cannot reap the read) until B has polled the file once.
+            polled_rx.recv_timeout(T5).unwrap();
             until(&done_rx).await;
         });
         let expect = data.clone();
         let b = on_rt(move || async move {
             let mut file = from_a.recv_timeout(T5).unwrap();
+            // The staged read is still in flight at the move: A has not run since starting it,
+            // so B's first read finds nothing yet.
+            let mut first = vec![MaybeUninit::<u8>::uninit(); 50_000];
+            assert!(
+                poll_noop_fn(|cx| file.poll_read(cx, &mut first)).is_pending(),
+                "staged read finished before the move"
+            );
+            polled_tx.send(()).unwrap();
             let mut got = Vec::new();
             loop {
                 let mut dst = vec![MaybeUninit::<u8>::uninit(); 50_000];
@@ -935,6 +964,7 @@ fn owned_futures_move() {
         let path = t.path().to_owned();
         let (to_b, from_a) = mpsc::channel::<(Fut<Bytes>, Fut<()>, Arc<File>)>();
         let (done_tx, done_rx) = mpsc::channel::<()>();
+        let (polled_tx, polled_rx) = mpsc::channel::<()>();
         let a = on_rt(move || async move {
             let file = Arc::new(open_rw(&path).await);
             let f = file.clone();
@@ -950,11 +980,23 @@ fn owned_futures_move() {
             assert!(poll_noop(rd.as_mut()).is_pending());
             assert!(poll_noop(wr.as_mut()).is_pending());
             to_b.send((rd, wr, file)).unwrap();
+            // A does not run (its tasks cannot finish the ops) until B has polled both once.
+            polled_rx.recv_timeout(T5).unwrap();
             until(&done_rx).await;
         });
         let expect = data.clone();
         let b = on_rt(move || async move {
-            let (rd, wr, file) = from_a.recv_timeout(T5).unwrap();
+            let (mut rd, mut wr, file) = from_a.recv_timeout(T5).unwrap();
+            // Still in flight at the move: A has not run since it polled them.
+            assert!(
+                poll_noop(rd.as_mut()).is_pending(),
+                "read done before the move"
+            );
+            assert!(
+                poll_noop(wr.as_mut()).is_pending(),
+                "write done before the move"
+            );
+            polled_tx.send(()).unwrap();
             let got = timeout(T5, rd).await.expect("read_bytes_at hung");
             assert!(got[..] == expect[..]);
             timeout(T5, wr).await.expect("write_all_at_owned hung");

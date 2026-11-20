@@ -62,6 +62,16 @@ async fn send_after_receiver_dropped() {
     assert_eq!(tx.send(1), Err(uring::SendError::Disconnected(1)));
 }
 
+/// Polls one `recv` to pending and drops it: the receiver is now waiting on the ring.
+async fn arm_wait(rx: &mut uring::EventReceiver<u32>) {
+    let mut fut = std::pin::pin!(rx.recv());
+    std::future::poll_fn(|cx| {
+        assert!(std::future::Future::poll(fut.as_mut(), cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+}
+
 /// Sends cost no wakeup unless the receiver waits; a batch sent while it waits costs one.
 #[monoio::test]
 async fn batch_wakes_once() {
@@ -87,20 +97,34 @@ async fn batch_wakes_once() {
     assert_eq!(rx.wakeups(), 0);
     assert_eq!(rx.recv().await, Some(100));
     assert_eq!(rx.recv().await, Some(101));
-    // Now the receiver really waits on the ring: a burst of 50 costs one wakeup.
+    // Now the receiver really waits on the ring: a burst of 50 costs one wakeup. No sleeps: the
+    // runtime thread arms the wait (one poll, then the future is dropped; the armed read stays,
+    // see `recv_is_cancel_safe`), then blocks until the whole burst is sent, so it cannot wake
+    // and drain between two sends however loaded the machine is.
+    let (armed_tx, armed_rx) = std::sync::mpsc::channel::<()>();
+    let (sent_tx, sent_rx) = std::sync::mpsc::channel::<()>();
+    let (drop_tx, drop_rx) = std::sync::mpsc::channel::<()>();
     let t = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(20));
+        armed_rx.recv().unwrap();
         for i in 0..50 {
             tx.send(i).unwrap();
         }
-        thread::sleep(Duration::from_millis(20));
+        sent_tx.send(()).unwrap();
+        drop_rx.recv().unwrap();
+        drop(tx);
     });
+    arm_wait(&mut rx).await;
+    armed_tx.send(()).unwrap();
+    sent_rx.recv().unwrap();
     assert_eq!(rx.recv().await, Some(0));
     #[cfg(feature = "metrics")]
     assert_eq!(rx.wakeups(), 1);
     for i in 1..50 {
         assert_eq!(rx.recv().await, Some(i));
     }
+    // Armed again; dropping the last sender wakes it once more.
+    arm_wait(&mut rx).await;
+    drop_tx.send(()).unwrap();
     assert_eq!(rx.recv().await, None);
     #[cfg(feature = "metrics")]
     assert_eq!(rx.wakeups(), 2);

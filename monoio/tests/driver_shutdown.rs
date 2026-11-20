@@ -56,6 +56,26 @@ fn fd_counts() -> (usize, usize) {
     (fds - 1, rings)
 }
 
+/// The open fds of the process as (fd, what it names). Unlike the counts, a set tells fds the
+/// test opened (new in `after`) from fds that merely closed meanwhile (gone from `after`): only
+/// the former are leaks. Sockets and rings name unique inodes, so a reused fd number still differs.
+fn fd_set() -> std::collections::BTreeSet<(String, String)> {
+    let mut set = std::collections::BTreeSet::new();
+    for entry in std::fs::read_dir("/proc/self/fd").unwrap().flatten() {
+        // The fd of the `read_dir` itself fails to resolve once closed, or names /proc/self/fd.
+        if let Ok(target) = std::fs::read_link(entry.path()) {
+            let target = target.to_string_lossy().into_owned();
+            if target.starts_with("/proc/") && target.ends_with("/fd") {
+                continue;
+            }
+            set.insert((entry.file_name().to_string_lossy().into_owned(), target));
+        }
+    }
+    set
+}
+
+type FdSet = std::collections::BTreeSet<(String, String)>;
+
 fn build() -> Runtime<TimeDriver<IoUringDriver>> {
     RuntimeBuilder::<IoUringDriver>::new()
         .enable_timer()
@@ -576,10 +596,10 @@ fn close_waiter_woken_by_drained_read() {
 /// multishot recv on the ring (in flight) and the eight buffers it took. The holder is parked
 /// on its recv (`queued == false`) or sits in the run queue (`queued`, woken right before
 /// `block_on` returns, so `Context` drops it). Returns (baseline, after, drop time).
-fn buf_ring_waiters_case(queued: bool) -> ((usize, usize), (usize, usize), Duration) {
+fn buf_ring_waiters_case(queued: bool) -> (FdSet, FdSet, Duration) {
     use std::io::Write;
     on_thread(move || {
-        let base = fd_counts();
+        let base = fd_set();
         let mut rt = build();
         let clients = rt.block_on(async move {
             let Some(ring) = buf_ring(9) else {
@@ -627,7 +647,7 @@ fn buf_ring_waiters_case(queued: bool) -> ((usize, usize), (usize, usize), Durat
         });
         let took = timed_drop(rt);
         drop(clients);
-        (base, fd_counts(), took)
+        (base, fd_set(), took)
     })
 }
 
@@ -642,12 +662,18 @@ fn buf_ring_waiters_woken_during_drop() {
     for queued in [false, true] {
         let (base, after, took) = buf_ring_waiters_case(queued);
         eprintln!(
-            "buf_ring_waiters_woken_during_drop: queued={queued} drop took {took:?}, base \
-             {base:?}, after {after:?}"
+            "buf_ring_waiters_woken_during_drop: queued={queued} drop took {took:?}, fds \
+             base {} after {}",
+            base.len(),
+            after.len()
         );
-        assert_eq!(
-            after, base,
-            "queued={queued}: (fds, io_uring fds) after the runtime drop != baseline"
+        // Only fds opened by this case count: one that was open at the baseline and closed
+        // meanwhile (another thread's) is not ours.
+        let leaked: Vec<_> = after.difference(&base).collect();
+        assert!(
+            leaked.is_empty(),
+            "queued={queued}: fds opened by the case are still open after the runtime drop: \
+             {leaked:?}"
         );
         assert!(
             took < Duration::from_secs(1),
