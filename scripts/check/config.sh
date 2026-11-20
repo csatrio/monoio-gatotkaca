@@ -25,3 +25,8 @@ GK_TREE_KNOWN_FILE="${GK_TREE_KNOWN_FILE:-$GK_SCRIPTS_DIR/check/tree-guard.known
 # Features for the `tokio` shim's own test run (scripts/check/test.sh runs it after the workspace tests).
 # gk-ktls: tests/gk_ktls.rs (`tokio::gk::ktls`).
 GK_SHIM_TEST_FEATURES="${GK_SHIM_TEST_FEATURES:-full,test-util,gk,gk-ktls}"
+
+# tokio test subset (scripts/check/tokio-subset.sh): upstream files listed in tokio-shim-tests/SKIPPED.md and
+# `#[ignore]`d tests in the ported files. Both may only shrink: lower them when you port or un-ignore.
+GK_TOKIO_SKIPPED_MAX="${GK_TOKIO_SKIPPED_MAX:-58}"
+GK_TOKIO_IGNORED_MAX="${GK_TOKIO_IGNORED_MAX:-96}"
