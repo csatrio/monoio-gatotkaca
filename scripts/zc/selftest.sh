@@ -29,6 +29,8 @@ zc_selftest() {
   expect pass "vectored send is not flattened"         zc_assert_no_flatten "$tmp/vectored.txt" "$port" 16384
   expect pass "writev is not flattened"                zc_assert_no_flatten "$tmp/plain.txt" "$port" 16384
   expect fail "single 20 KiB send is flattened"        zc_assert_no_flatten "$tmp/flat.txt" "$port" 16384
+  expect fail "20 KiB of plain writes is not below 16 KiB" zc_assert_plain_bytes_below "$tmp/flat.txt" "$port" 16384
+  expect pass "plain bytes ignore other ports"          zc_assert_plain_bytes_below "$tmp/flat.txt" 1 16384
   expect pass "SO_ZEROCOPY + MSG_ZEROCOPY send"        zc_assert_msg_zerocopy "$tmp/zerocopy.txt"
   expect fail "plain send is not zero-copy"            zc_assert_msg_zerocopy "$tmp/flat.txt"
   expect pass "kTLS fixture (ULP + TLS_TX + TLS_RX)"   zc_assert_ktls "$fx/ktls_ok.trace"

@@ -5,7 +5,9 @@
 # shim's `#[tokio::main]` runtime, the way salvo uses it), each with --require:
 #   h1-writev   HTTP/1 64 KiB body = writev [head, body], no flattened write;
 #   h2c-writev  h2c 64 KiB body = writev [frame head, payload] per DATA frame, no flattened write;
-#   https-ktls  `--tls`: TCP_ULP tls + SOL_TLS TX/RX (tokio::gk::ktls), vectored sendmsg (curl negotiates h2).
+#   https-ktls  `--tls`: TCP_ULP tls + SOL_TLS TX/RX (tokio::gk::ktls), vectored sendmsg (curl negotiates h2);
+#   send-zc     `--zc` (feature zc, built by the case, so it runs last): a 256 KiB owned body lent to the
+#               stream leaves with io_uring SEND_ZC (ring counters, notifications, no plain body bytes).
 # Plan cases that need code from later tasks are listed as PENDING with their owner; they never count
 # as passed. Takes /tmp/test.lock through zc-check.sh.
 set -uo pipefail
@@ -20,11 +22,10 @@ PENDING=(
   "ktls-keyupdate | KTLS-KEYS (todo #99) | openssl s_client 'k'/'K' KeyUpdate interop on a shim kTLS connection"
   "memcpy-probe | T11 (needs bpftrace, not installed) | no payload-size __memmove_avx* (>= 4 KiB) in the server during H1/h2 64 KiB responses"
   "no-user-aead | T11 | perf shows no aes_gcm/chacha symbols in the kTLS server process"
-  "send-zc | Z1 | owned TCP send_zc for large writes (scripts/zc/cases/send-zc.sh, needs ZC_ZC_SERVER)"
 )
 
 if [ "${1:-}" = "--list" ]; then
-  printf '  %s\n' h1-writev h2c-writev https-ktls
+  printf '  %s\n' h1-writev h2c-writev https-ktls send-zc
   for p in "${PENDING[@]}"; do printf '  PENDING %s\n' "$p"; done
   exit 0
 fi
@@ -45,8 +46,10 @@ run_case() { # <case> <env assignments...>
 run_case h1-writev  "ZC_H1_SERVER=$bin --port \$ZC_PORT"
 run_case h2c-writev "ZC_H2C_SERVER=$bin --port \$ZC_PORT"
 run_case https-ktls "ZC_HTTPS_SERVER=$bin --port \$ZC_PORT --tls"
+# Builds the same example with feature `zc` (replaces $bin), so last.
+run_case send-zc
 
 gk_step "pending strace-zc cases (not run; owners in brackets)"
 for p in "${PENDING[@]}"; do gk_warn "PENDING ${p%% |*} [$(printf '%s' "$p" | cut -d'|' -f2 | sed 's/^ *//;s/ *$//')]"; done
-[ $rc = 0 ] && gk_ok "strace-zc: h1-writev, h2c-writev, https-ktls passed on the shim"
+[ $rc = 0 ] && gk_ok "strace-zc: h1-writev, h2c-writev, https-ktls, send-zc passed on the shim"
 exit $rc

@@ -7,7 +7,13 @@
 //! (ALPN h2 and http/1.1). A connection that can't use kTLS is closed with a warning (this example has
 //! no userspace TLS fallback, so the proof can't silently pass through rustls).
 //!
-//! `cargo run --release -p tokio-shim-tests --example shim_zc_server [--features ktls] -- --port 8080 [--tls]`
+//! `--zc` (feature `zc`, Z1; `scripts/zc/cases/send-zc.sh`) serves plain HTTP/1 by hand instead: the
+//! response head goes out through the stream's vectored write, the 256 KiB body is lent to the stream
+//! (`tokio::gk::zc::ZcLender`) and written with `write_all`, so it leaves with `SEND_ZC`. When the
+//! connection ends it prints `ZC send_zc_ops=N` and `ZC zc_notifs=N` (this thread's ring counters
+//! over the connection, after waiting up to 2 s for the notifications).
+//!
+//! `cargo run -p tokio-shim-tests --example shim_zc_server [--features ktls|zc] -- --port 8080 [--tls|--zc]`
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -34,18 +40,21 @@ async fn handle(req: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infalli
 struct Args {
     port: u16,
     tls: bool,
+    zc: bool,
 }
 
 fn args() -> Args {
     let mut out = Args {
         port: 8080,
         tls: false,
+        zc: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--port" => out.port = args.next().and_then(|p| p.parse().ok()).expect("--port N"),
             "--tls" => out.tls = true,
+            "--zc" => out.zc = true,
             other => panic!("unknown argument {other}"),
         }
     }
@@ -73,6 +82,8 @@ async fn main() {
     let tls_cfg = args.tls.then(ktls::config);
     #[cfg(not(feature = "ktls"))]
     assert!(!args.tls, "--tls needs the `ktls` feature");
+    #[cfg(not(feature = "zc"))]
+    assert!(!args.zc, "--zc needs the `zc` feature");
 
     let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
     eprintln!(
@@ -104,7 +115,60 @@ async fn main() {
             });
             continue;
         }
+        #[cfg(feature = "zc")]
+        if args.zc {
+            tokio::spawn(zc::serve(stream));
+            continue;
+        }
         tokio::spawn(serve(stream));
+    }
+}
+
+#[cfg(feature = "zc")]
+mod zc {
+    use std::time::{Duration, Instant};
+
+    use bytes::Bytes;
+    use tokio::gk::zc::{zc_stats, TcpStreamZcExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const BODY_LEN: usize = 256 * 1024;
+
+    /// One request per connection: read the head, answer `BODY_LEN` bytes, close.
+    pub async fn serve(mut stream: tokio::net::TcpStream) {
+        let before = zc_stats().expect("in a runtime");
+        let mut req = Vec::with_capacity(1024);
+        let mut buf = [0u8; 1024];
+        while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => req.extend_from_slice(&buf[..n]),
+            }
+        }
+        let head =
+            format!("HTTP/1.1 200 OK\r\ncontent-length: {BODY_LEN}\r\nconnection: close\r\n\r\n");
+        // An owned body, as a WebSocket payload or a file chunk would be.
+        let body = Bytes::from(vec![b'z'; BODY_LEN]);
+        stream.zc_lender().lend(&body);
+        let res = async {
+            stream.write_all(head.as_bytes()).await?;
+            stream.write_all(&body).await?;
+            stream.shutdown().await
+        }
+        .await;
+        if let Err(e) = res {
+            eprintln!("shim_zc_server: zc connection: {e}");
+        }
+        drop(stream);
+        let sends = zc_stats().expect("in a runtime").sends - before.sends;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut notifs = zc_stats().expect("in a runtime").notifs - before.notifs;
+        while notifs < sends && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            notifs = zc_stats().expect("in a runtime").notifs - before.notifs;
+        }
+        println!("ZC send_zc_ops={sends}");
+        println!("ZC zc_notifs={notifs}");
     }
 }
 

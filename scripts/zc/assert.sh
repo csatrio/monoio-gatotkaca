@@ -41,6 +41,20 @@ zc_assert_no_flatten() {
   echo "FLATTENED: single write/send >= $3 bytes on port $2:" >&2; printf '%s\n' "$bad" | head -n 5 | cut -c1-200 >&2; return 1
 }
 
+# zc_assert_plain_bytes_below <trace> <port> <max_bytes>
+# Fewer than max_bytes left the connection socket through plain (strace-visible) write syscalls,
+# summed over write/send/sendto/pwrite64/writev/pwritev/sendmsg results. With io_uring SEND_ZC the
+# body is invisible to strace, so a large body must NOT show up here.
+zc_assert_plain_bytes_below() {
+  local n
+  n="$(grep -E "$(_zc_conn_re "$2")" "$1" | awk '
+    /^([0-9]+ +)?(write|send|sendto|pwrite64|writev|pwritev|pwritev2|sendmsg)\(/ {
+      if (match($0, /\) += [0-9]+/)) t += substr($0, RSTART + 4, RLENGTH - 4) + 0 }
+    END { print t + 0 }')"
+  if [ "$n" -lt "$3" ]; then echo "plain bytes: $n on port $2 (< $3)" >&2; return 0; fi
+  echo "plain bytes: $n on port $2, want < $3 (the body went out through plain writes)" >&2; return 1
+}
+
 # zc_assert_ktls <trace> [dir=tx|rx|both]
 # kTLS was enabled: TCP_ULP "tls" accepted, and the TLS_TX / TLS_RX crypto_info set with SOL_TLS.
 zc_assert_ktls() {
