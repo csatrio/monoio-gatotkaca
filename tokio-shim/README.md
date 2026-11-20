@@ -37,7 +37,7 @@ tokio-macros = { git = "ssh://git@github.com/csatrio/monoio-gatotkaca-zc.git", t
 | `task::coop` | done: the engine's budget (`monoio::task::coop`, 128 per task poll, reset by the engine before each task poll); `poll_proceed`, `RestoreOnPending`, `has_budget_remaining`, `consume_budget`, `unconstrained`/`Unconstrained` re-exported, `cooperative`/`Coop` and `poll_budget_available` built on them. Outside an engine runtime (`runtime::park` `block_on` on a plain thread) there is no budget | shim over engine |
 | `net` (`TcpListener`, `TcpStream`, `TcpSocket`, `UdpSocket`, `UnixListener`, `UnixStream`, `UnixDatagram`, `UnixSocket`, `unix::pipe`, splits, `lookup_host`, `ToSocketAddrs`) | done, readiness mode: one direct non-blocking syscall per read/write into the caller's memory (`writev` for vectored writes, `is_write_vectored()` true), readiness from `PollEvented` over the engine (`src/io/poll_evented.rs`), mio replaced by `src/net/sys/` (std sockets, `NONBLOCK|CLOEXEC`); lazy registration (readiness starts empty as in tokio; only accepted/connected sockets and `pair()` `assume_ready`, and UDP/Unix datagram sockets start WRITABLE; `try_io` sees only what a wait folded), no `PRIORITY`, host names resolved on a std thread until SH-RT; no `windows` | vendored tokio 1.54.1 + shim |
 | `io::unix::AsyncFd` (+ guards, `TryIoError`, `AsyncFdRegisterError`) | done: tokio's signatures over `monoio::io::AsyncFd` (`src/io/async_fd.rs`); nothing registered until the first wait (no panic outside a runtime at construction); `Interest::PRIORITY` is `ErrorKind::Unsupported` (io_uring poll CQEs carry the wakeup key and every data wakeup has `POLLPRI`, so priority cannot be told apart) | shim |
-| `task` (`spawn`, `spawn_blocking`, `spawn_local`, `block_in_place`, `yield_now`, `JoinHandle`, `AbortHandle`, `JoinError`, `Id`, `JoinSet`, `LocalSet`, `task_local!`) | done: handles from the engine, `JoinSet` and `task_local!` vendored, `LocalSet` a shim newtype (also a `Future`); `block_in_place` runs in place and never panics | engine + vendored + shim |
+| `task` (`spawn`, `spawn_blocking`, `spawn_local`, `block_in_place`, `yield_now`, `JoinHandle`, `AbortHandle`, `JoinError`, `Id`, `JoinSet`, `LocalSet`, `task_local!`) | done: handles from the engine, `JoinSet` and `task_local!` vendored, `LocalSet` a shim newtype (also a `Future`); `block_in_place` runs in place and never panics (see Known differences) | engine + vendored + shim |
 | `runtime` (`Builder`, `Runtime`, `Handle`, `EnterGuard`, `RuntimeFlavor`, `TryCurrentError`) | done: the engine's compat launcher (`monoio::multi_thread::compat`, spawn-time placement, no migration); `Builder` is a shim newtype (`start_paused` forwards to the engine builder; current-thread only) | engine + shim |
 | `signal` (`ctrl_c`, `unix::{signal, Signal, SignalKind}`) | done: vendored tokio 1.54.1 registry/`SignalKind`/`Signal` (signal-hook-registry handler + `watch`); tokio's signal driver is replaced by one process-global std thread `tokio-shim-signal` that blocks on the self-pipe and broadcasts, so `signal()` works from any thread, inside or outside a runtime (tokio panics without a signal driver); no `windows` | vendored tokio 1.54.1 + shim |
 | `io::{stdin, stdout, stderr}` (`io-std`) | done: tokio's `Blocking<T>` over the engine's `spawn_blocking` (stdio is not zero-copy) | vendored tokio 1.54.1 |
@@ -79,6 +79,37 @@ Every feature any crate in the tree requests exists (`full`, `fs`, `io-util`, `i
 `process`, `rt`, `rt-multi-thread`, `signal`, `sync`, `test-util`, `time`, `parking_lot`, `tracing`,
 `stats`, `taskdump`), even when it has no content yet: Cargo fails resolution otherwise. Shim-only:
 `gk`, `gk-udp-zc`.
+
+## Known differences (ignored tokio tests)
+
+Each one is a ported tokio 1.54.1 test marked `#[ignore = "known difference: …"]` (issue #105). None
+of them is reachable from what salvo, hyper, h2, tokio-util, tokio-rustls, tokio-tungstenite and quinn
+call (checked in their sources, SH-RT-PARITY): none of them calls `block_in_place`, `task::id`/`try_id`
+or nests a `block_on`. tokio-util's `SyncIoBridge` calls `Handle::block_on` only from `spawn_blocking`,
+as its docs require. hyper's and tokio-util's `spawn_local` users run inside a `LocalSet` or local
+executor, where both behave the same. Where the shim differs, it allows what tokio forbids, or the
+difference is only in a panic message.
+
+| Test(s) | tokio | shim | Why it stays |
+|---|---|---|---|
+| `task_blocking`: `no_block_in_current_thread_scheduler`, `no_block_in_current_thread_block_on`; `task_local_set`: `local_threadpool_blocking_in_place`, `block_in_place_in_{run_until,spawn_local,spawn_local_drop}_{mt,ct}` (9) | `block_in_place` panics on a current-thread runtime and inside a `LocalSet` | runs the closure in place, never panics | the engine never moves tasks off a thread, so running in place is its only mode; panicking would only reject code that works |
+| `task_blocking::can_enter_current_thread_rt_from_within_block_in_place`, `task_id::task_id_block_in_place_block_on_spawn` (2) | a `block_on` inside `block_in_place` (multi-thread) works | panics "Cannot start a runtime from within a runtime" | the closure runs on the thread that drives the ring, which stays current; nesting a second ring there would block the first one's tasks and IO |
+| `task_blocking::useful_panic_message_when_dropping_rt_in_rt` (1) | dropping a runtime inside a runtime panics "Cannot drop a runtime …" | no panic: the inner runtime is dropped | dropping a compat runtime inside another runtime works (its tasks are cancelled or dropped there); the panic would only reject code that works |
+| `task_id::task_try_id_inside_block_on`, `task_id_inside_block_on_panic_caller` (2) | `task::try_id()` is `None` and `task::id()` panics inside `block_on` | `Some`: the engine runs the `block_on` future as a task | only observable through `try_id`/`id` |
+| `task_id::task_id_output_destructor_handle_dropped_{before,after}_completion` (2) | a task output dropped with its `JoinHandle` sees the task's id | `task::try_id()` is not the task's id there | only observable through `try_id`/`id` in an output's `Drop` |
+| `rt_local::test_spawn_local_in_{current,multi}_thread_runtime`, `task_join_set::spawn_local::panic_in_multi_thread_runtime` (3) | `spawn_local` outside a `LocalSet`/`LocalRuntime` panics | allowed on any thread that drives a runtime (every engine task is local) | allows more than tokio; no correct program sees it |
+| `rt_local::test_spawn_local_from_guard_other_thread` (1) | panics "Local tasks can only be spawned on a LocalRuntime from the thread …" | panics, with the "`spawn_local` called from outside …" message | only the message differs |
+
+Not test-ignored, documented where they live:
+- **First poll of a due timer** (issue #106): on tokio's paused clock, `sleep(0)`, `sleep_until(now)`,
+  a fresh `Interval`'s first tick and `timeout(0, …)` are `Ready` on their first poll, and in the shim
+  too. On a real clock both tokio 1.54.1 and the shim return `Pending` (the deadline is rounded up to
+  the next 1 ms tick). A deadline already passed is `Ready` in both, although on a busy runtime both
+  can return `Pending` for one wheel tick. `tests/time_shim.rs` (`first_poll_*`) pins this.
+- **Current-thread task placement** (issue #60): a task stays on the thread that first ran it. A
+  shutdown cancels it on that thread: at once if the thread is inside a `block_on` of the runtime,
+  otherwise at its next compat `block_on` or when it exits. tokio cancels it in the shutdown. See
+  `monoio::multi_thread::compat` (module docs) and `monoio/tests/compat_runtime.rs`.
 
 ## Vendoring and licence
 
