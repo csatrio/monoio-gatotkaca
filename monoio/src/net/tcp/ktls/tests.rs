@@ -1124,6 +1124,18 @@ impl Drop for LingerMax {
     }
 }
 
+/// Both linger budgets of this thread are back to 0: every slot taken was given back, to the
+/// budget it was counted in (review #946 comment 528). Call it once nothing can linger any more
+/// (after the runtime's drop).
+fn assert_no_linger_slots() {
+    use super::drain::{lingering_held, lingering_shut};
+    assert_eq!(
+        (lingering_held(), lingering_shut()),
+        (0, 0),
+        "linger slots not given back (records held, after SHUT_WR)"
+    );
+}
+
 /// A runtime keeps at most its cap of sockets lingering: the next dropped stream closes at once
 /// (FIN), the lingering ones stay open; once they end, their slots are free again.
 #[cfg(feature = "test-util")]
@@ -1442,6 +1454,8 @@ fn drop_linger_discards_past_an_empty_record() {
             other => panic!("expected FIN, got {other:?}"),
         }
     });
+    drop(rt);
+    assert_no_linger_slots();
 }
 
 // ---- closing with peer data in flight (#1394) ----
@@ -2122,6 +2136,8 @@ fn held_records_with_the_cap_full(
         );
         drop((peer_a, peer_b));
     });
+    drop(rt);
+    assert_no_linger_slots();
 }
 
 /// Issue #1390, KTLS-LINGER-BUDGET: the runtime's linger cap is full of sockets lingering after
@@ -2178,7 +2194,7 @@ fn drop_linger_budgets_are_separate() {
         (peer_shut, peer_held)
     });
     drop(rt);
-    assert_eq!(lingering(), 0);
+    assert_no_linger_slots();
     let (mut peer_shut, mut peer_held) = peers;
     closed_within_1s(&mut peer_held);
     closed_within_1s(&mut peer_shut);
@@ -2256,6 +2272,8 @@ fn held_linger_moves_to_the_shut_budget_or_closes() {
             }
         }
     });
+    drop(rt);
+    assert_no_linger_slots();
 }
 
 /// A socket that moved from the held budget to the one after `SHUT_WR`: the runtime's drop
@@ -2305,7 +2323,7 @@ fn runtime_drop_after_the_move_to_the_shut_budget() {
         peer
     });
     drop(rt);
-    assert_eq!((lingering(), lingering_held()), (0, 0));
+    assert_no_linger_slots();
     closed_within_1s(&mut peer);
     thread::sleep(Duration::from_millis(20));
     assert!(peer.take_error().unwrap().is_none(), "the close sent RST");

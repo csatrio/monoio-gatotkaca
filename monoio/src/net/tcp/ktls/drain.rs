@@ -198,6 +198,12 @@ pub(super) fn lingering_held() -> usize {
     LINGERING_HELD.with(Cell::get)
 }
 
+/// Sockets lingering on this thread's runtime after `SHUT_WR` (tests).
+#[cfg(test)]
+pub(super) fn lingering_shut() -> usize {
+    LINGERING_SHUT.with(Cell::get)
+}
+
 /// Sets this thread's cap of lingering sockets, the same for both phases (tests;
 /// [`DROP_LINGER_MAX`] and [`DROP_LINGER_SHUT_MAX`] by default).
 #[cfg(test)]
