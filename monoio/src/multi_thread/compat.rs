@@ -1017,6 +1017,14 @@ async fn abort_all(tasks: Vec<AbortHandle>) {
     for t in &tasks {
         t.abort();
     }
+    // Remote spawns not taken yet wait in the ring's inject queue, which is taken from once per
+    // interval only while local tasks (this one) are ready: queue them with the local ones, so
+    // the rounds below reach them and they are cancelled here, with the runtime current.
+    CURRENT.try_with(|ctx| {
+        if let Some(ctx) = ctx {
+            ctx.tasks.flush_inject();
+        }
+    });
     let mut rounds = 0;
     poll_fn(|cx| {
         if rounds >= SWEEP_ROUNDS || tasks.iter().all(|t| t.is_finished()) {

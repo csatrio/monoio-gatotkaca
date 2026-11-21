@@ -249,6 +249,17 @@ impl TaskQueue {
         );
     }
 
+    /// Move the inject queue to the back of the local queue, in order: a shutdown sweep that
+    /// waits behind its aborted tasks (compat `abort_all`) reaches them all within its rounds.
+    #[cfg_attr(not(feature = "sync"), allow(dead_code))]
+    pub(crate) fn flush_inject(&self) {
+        // SAFETY: `!Sync`, and nothing here re-enters the queue: moving tasks drops none (and
+        // `inject` is taken out of its cell before `queue` is borrowed).
+        let mut inject = std::mem::take(unsafe { &mut *self.inject.get() });
+        // SAFETY: as above; the reference ends with the append.
+        unsafe { (*self.queue.get()).append(&mut inject) };
+    }
+
     /// Whether the runtime should time its rounds for [`note_round`](Self::note_round): the
     /// inject queue was used.
     #[inline]

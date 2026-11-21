@@ -169,6 +169,65 @@ fn shutdown_cancels_per_core_tasks() {
     });
 }
 
+/// Records whether its drop ran with the compat runtime current (as a cancellation by the
+/// shutdown does, on the worker).
+struct DropInContext {
+    with: Arc<AtomicUsize>,
+    without: Arc<AtomicUsize>,
+}
+impl Drop for DropInContext {
+    fn drop(&mut self) {
+        let n = if Handle::try_current().is_ok() {
+            &self.with
+        } else {
+            &self.without
+        };
+        n.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Tasks spawned from outside that still wait in the worker's inject queue (a local task keeps
+/// it busy, so they are taken one per interval) are cancelled by the shutdown's sweep, with the
+/// runtime current, not dropped later with the worker's ring.
+#[test]
+fn shutdown_cancels_remote_spawns_still_queued() {
+    const N: usize = 2_000;
+    let rt = multi(1);
+    let with = Arc::new(AtomicUsize::new(0));
+    let without = Arc::new(AtomicUsize::new(0));
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let (started_tx, started_rx) = mpsc::channel::<()>();
+    // Holds the worker until every spawn is queued, then keeps its local queue busy.
+    rt.spawn(async move {
+        started_tx.send(()).unwrap();
+        go_rx.recv().unwrap();
+        loop {
+            monoio::task::yield_now().await;
+        }
+    });
+    started_rx.recv().unwrap();
+    for _ in 0..N {
+        let d = DropInContext {
+            with: with.clone(),
+            without: without.clone(),
+        };
+        rt.spawn(async move {
+            let _d = d;
+            std::future::pending::<()>().await;
+        });
+    }
+    go_tx.send(()).unwrap();
+    // Let the worker take the spawns into its inject queue.
+    thread::sleep(Duration::from_millis(50));
+    drop(rt);
+    assert_eq!(
+        without.load(Ordering::SeqCst),
+        0,
+        "dropped without the runtime current"
+    );
+    assert_eq!(with.load(Ordering::SeqCst), N);
+}
+
 #[test]
 fn spawn_after_shutdown_is_cancelled() {
     let rt = multi(2);
