@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Self-test of the check tooling itself: zero-copy assertions (zc-check.sh --selftest) and the
-# tree guard against throw-away workspaces that do / do not violate it (offline: path crates).
+# tree guard against throw-away workspaces that do / do not violate it (offline: path crates), the test lock
+# and the per-binary timeout runner of the shim tests (check/test-timeout.sh).
 set -uo pipefail
 . "$(dirname "$0")/lib/common.sh"
 gk_need cargo "install rustup + stable toolchain" || exit 1
@@ -122,6 +123,28 @@ if gk_need strace "apt install strace" >/dev/null 2>&1; then
     else gk_fail "zc_serve_and_fetch ($zkind child) left children or hung (rc=$rc)"; pkill -KILL -fx "sleep $zn"; fails=$((fails + 1)); fi
   done
 else gk_warn "strace missing: zc_serve_and_fetch kill case not exercised"; fi
+
+# --- check/test-timeout.sh (cargo test runner of the shim run): a hung binary is killed and named, others pass through
+tb="$tmp/bin dir"; mkdir -p "$tb"
+printf '#!/bin/sh\nsleep 30\n' > "$tb/hang-1"
+printf '#!/bin/sh\ntrap "" TERM\nsleep 30\n' > "$tb/hang-noterm"   # needs the SIGKILL (rc 137 path)
+printf '#!/bin/sh\necho "args:$*"\nexit 0\n' > "$tb/fast-ok"
+printf '#!/bin/sh\nexit 3\n' > "$tb/fast-fail"
+chmod +x "$tb"/*
+tt() { # <want rc> <want marker: yes|no> <desc> <binary> [args...]
+  local want="$1" mk="$2" desc="$3" rc=0 out; shift 3
+  out="$(GK_SHIM_TEST_TIMEOUT=1 GK_SHIM_TEST_KILL_AFTER=1 timeout 20 "$GK_SCRIPTS_DIR/check/test-timeout.sh" "$@" 2>&1)" || rc=$?
+  local has=no; printf '%s\n' "$out" | grep -qx "GK-TEST-TIMEOUT: $(basename -- "$1") timed out after 1 s" && has=yes
+  if [ "$rc" = "$want" ] && [ "$has" = "$mk" ]; then gk_ok "test-timeout: $desc (rc=$rc)"
+  else gk_fail "test-timeout: $desc: rc=$rc (want $want) marker=$has (want $mk) out=$out"; fails=$((fails + 1)); fi
+  TT_OUT="$out"
+}
+tt 124 yes "hung binary is killed after 1 s and named" "$tb/hang-1"
+tt 124 yes "binary ignoring SIGTERM is SIGKILLed and named" "$tb/hang-noterm"
+tt 0 no "fast binary passes with rc 0" "$tb/fast-ok" --test-threads 1 "a b"
+if [ "$TT_OUT" = "args:--test-threads 1 a b" ]; then gk_ok "test-timeout: arguments are passed through"
+else gk_fail "test-timeout: arguments not passed through: '$TT_OUT'"; fails=$((fails + 1)); fi
+tt 3 no "failing binary keeps its rc" "$tb/fast-fail"
 
 "$GK_SCRIPTS_DIR/zc-check.sh" --selftest || fails=$((fails + 1))
 [ $fails = 0 ] && gk_info "selftest: all good" || gk_info "selftest: $fails failure(s)"

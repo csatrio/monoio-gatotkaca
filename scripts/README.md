@@ -7,7 +7,7 @@ scripts/check.sh                 # kernel fmt clippy test loom-miri tree shim  (
 scripts/check.sh --zc            # + the zero-copy proof (required for socket/TLS/file/body/codec/QUIC changes)
 scripts/check.sh --tag           # before a release tag: --zc
 scripts/check.sh --only tree     # one step; --skip a,b; --fail-fast; extra cargo test args after `--`
-scripts/selftest.sh              # tests the tooling itself (tree guard + zero-copy assertions)
+scripts/selftest.sh              # tests the tooling itself (tree guard, test lock, test timeout runner, zero-copy assertions)
 ```
 
 | Step | Script | What |
@@ -28,6 +28,12 @@ ignores the list).
 **Test lock.** The test step (and the zc cases) take `/tmp/test.lock` with the protocol in
 `PROJECT_MANAGEMENT/AGENTS.md` (wait while a live process holds it, remove a stale one). When the caller already holds it
 (`harness with-test-lock -- scripts/check.sh`) the script recognises its ancestor's lock and does not deadlock.
+
+**Per-binary timeout of the shim tests.** The test step runs the `tokio` shim's tests with
+`check/test-timeout.sh` as the cargo runner (`--config target.<host>.runner=[...]`, host triple from `rustc -vV`):
+each test binary (and each doctest) gets `GK_SHIM_TEST_TIMEOUT` seconds (default 900, `0` = no limit; SIGKILL
+`GK_SHIM_TEST_KILL_AFTER`=30 s after the SIGTERM). A hung binary prints `GK-TEST-TIMEOUT: <binary> timed out after <n> s`
+and the step FAILs naming it (`tokio shim: tests/<file>.rs (<binary>) timed out after <n> s`).
 
 **Escape hatch for development only:** `GK_ALLOW_NO_KTLS=1` turns a missing `tls` module into a warning. A run with it
 is not valid for a merge.
