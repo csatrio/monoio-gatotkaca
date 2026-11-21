@@ -82,14 +82,18 @@ const LIMIT_MARGIN: u64 = 1 << 16;
 /// Closing: while TCP's send buffer is full the kernel holds already-written records outside
 /// TCP, and a close or `SHUT_WR` would lose them. So [`poll_shutdown`](Self::poll_shutdown)
 /// waits until TCP has every record, and dropping the stream keeps the socket open in a task
-/// until then (at most `SO_LINGER` seconds, or 30 s; `SO_LINGER` 0 closes at once), reading and
-/// discarding what the peer sends meanwhile so that the close sends FIN, not RST (except after a
-/// TLS 1.3 KeyUpdate from the peer: then the kernel decrypts nothing more). Both re-check
-/// on the runtime's timer: in a runtime built without `enable_timer`, or when dropped outside a
-/// runtime, the socket is closed at once and those records can be lost; the same with 256
-/// sockets of this runtime lingering already.
+/// until then. A close with unread receive data, or one that later data from the peer reaches,
+/// sends RST and drops what TCP still had to send; so the dropped stream then shuts its write
+/// side and keeps the socket open, reading and discarding what the peer sends (setting the next
+/// receive key after a TLS 1.3 KeyUpdate from the peer), until the peer's end of stream. Both
+/// waits together last at most `SO_LINGER` seconds, or 30 s; `SO_LINGER` 0 closes at once (an
+/// abortive close). Without a wait when the peer's close_notify or end of stream was read
+/// already. Both re-check on the runtime's timer: in a runtime built without `enable_timer`, or
+/// when dropped outside a runtime, the socket is closed at once (after discarding what is
+/// readable) and those records can be lost; the same with 256 sockets of this runtime lingering
+/// already.
 pub struct KtlsStream {
-    /// Taken in `Drop` (`drain::close_when_drained`), never used after.
+    /// Taken in `Drop` (`drain::close`), never used after.
     io: ManuallyDrop<TcpStream>,
     /// Plaintext decrypted during the handshake, served before the socket.
     prefix: Vec<u8>,
@@ -98,8 +102,9 @@ pub struct KtlsStream {
     /// buffer is small).
     control: Vec<u8>,
     control_type: Option<RecordType>,
-    /// rustls' key schedule: derives the next traffic secrets on KeyUpdate.
-    kconn: KernelConnection<ServerConnectionData>,
+    /// rustls' key schedule: derives the next traffic secrets on KeyUpdate. Always `Some` until
+    /// `Drop` hands it to the drop linger (`drain::RxRekey`).
+    kconn: Option<KernelConnection<ServerConnectionData>>,
     info: HandshakeInfo,
     /// close_notify received: reads return 0.
     read_closed: bool,
@@ -171,7 +176,7 @@ impl KtlsStream {
             prefix_pos: 0,
             control: Vec::new(),
             control_type: None,
-            kconn,
+            kconn: Some(kconn),
             info,
             read_closed: peer_closed,
             read_error: None,
@@ -506,16 +511,15 @@ impl KtlsStream {
     /// Next receive key: called with the kernel's receive side paused right after the KeyUpdate
     /// record, so no record of the new epoch has been read with the old key.
     fn update_rx_key(&mut self) -> io::Result<()> {
-        let (seq, secrets) = self.kconn.update_rx_secret().map_err(tls_err)?;
-        let info = sys::CryptoInfo::new(self.info.version, &secrets, seq)?;
-        sys::set_crypto(self.io.as_raw_fd(), super::Direction::Rx, &info)?;
+        let (version, fd) = (self.info.version, self.io.as_raw_fd());
+        drain::set_next_rx_key(self.kconn_mut()?, version, fd)?;
         self.rx_key_updates += 1;
         Ok(())
     }
 
     /// Next transmit key, after the KeyUpdate went out under the current one.
     fn update_tx_key(&mut self) -> io::Result<()> {
-        let (seq, secrets) = self.kconn.update_tx_secret().map_err(tls_err)?;
+        let (seq, secrets) = self.kconn_mut()?.update_tx_secret().map_err(tls_err)?;
         let info = sys::CryptoInfo::new(self.info.version, &secrets, seq)?;
         let fd = self.io.as_raw_fd();
         // The records of the old key, for the ledger; unreadable: stop accounting (nothing waits).
@@ -532,6 +536,13 @@ impl KtlsStream {
         self.tx_records = 0;
         self.tx_key_updates += 1;
         Ok(())
+    }
+
+    /// The key schedule (taken only by `Drop`).
+    fn kconn_mut(&mut self) -> io::Result<&mut KernelConnection<ServerConnectionData>> {
+        self.kconn
+            .as_mut()
+            .ok_or_else(|| io::Error::other("kTLS: key schedule gone"))
     }
 
     /// Before application data: fail a closed write side, act on the record limit, send a
@@ -846,20 +857,35 @@ impl KtlsStream {
     }
 }
 
-/// Closes the socket, but not while the kernel still holds records of it outside TCP: then a
-/// task keeps it open until TCP has them, for at most `SO_LINGER` seconds or 30 s (`drain.rs`).
-/// Without a runtime or its timer, with `SO_LINGER` 0, or with `drain::DROP_LINGER_MAX` sockets
-/// of this runtime lingering already, the socket is closed at once.
+/// Closes the socket so that the peer gets every record and a FIN, not an RST: a task keeps it
+/// open while the kernel still holds records outside TCP and then, write side shut, until the
+/// peer ends its side, discarding what it sends; for at most `SO_LINGER` seconds or 30 s
+/// (`drain.rs`). Without a runtime or its timer, or with `drain::DROP_LINGER_MAX` sockets of
+/// this runtime lingering already, the socket is closed at once after discarding what is
+/// readable; with `SO_LINGER` 0 at once.
 impl Drop for KtlsStream {
     fn drop(&mut self) {
         // SAFETY: `io` is taken exactly once, here in `drop`, and no other code touches it
         // after this point (the remaining fields drop without using it).
         let io = unsafe { ManuallyDrop::take(&mut self.io) };
-        if self.shutdown_done {
-            // `poll_shutdown` waited for TCP to take everything; nothing was sent after it.
-            return;
-        }
-        drain::close_when_drained(io, self.tx_ledger.as_ref());
+        // After `poll_shutdown` (which waited for TCP to take everything) nothing was sent.
+        let target = if self.shutdown_done {
+            None
+        } else {
+            self.tx_ledger
+                .as_ref()
+                .and_then(|l| l.target(io.as_raw_fd()))
+        };
+        let closing = drain::Closing {
+            target,
+            shut: self.shutdown_done,
+            peer_done: self.read_closed,
+            rekey: self
+                .kconn
+                .take()
+                .map(|k| drain::RxRekey::new(k, self.info.version)),
+        };
+        drain::close(io, closing);
     }
 }
 
