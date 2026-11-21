@@ -317,6 +317,15 @@ impl DrainTarget {
         }
     }
 
+    /// `bytes` past what TCP has taken on `fd` so far (tests of the phases).
+    #[cfg(test)]
+    pub(super) fn ahead(fd: RawFd, bytes: u64) -> Self {
+        Self {
+            tcp_base: sys::tcp_tx(fd).unwrap().queued,
+            wire: bytes,
+        }
+    }
+
     /// TCP has every record, or can't deliver anything anymore (closed, reset, or an error
     /// pending that fails the kernel's later pushes), or can't be asked. The count is a lower
     /// bound ([`sys::tcp_tx_at_most`]): ACKs arriving meanwhile only delay the answer to the next

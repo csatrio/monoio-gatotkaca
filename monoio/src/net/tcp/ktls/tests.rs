@@ -1953,3 +1953,297 @@ fn runtime_drop_discards_before_closing_a_lingering_socket() {
     thread::sleep(Duration::from_millis(50));
     assert!(peer.take_error().unwrap().is_none(), "the close sent RST");
 }
+
+// ---- records held while the cap is full of lingerers after `SHUT_WR` (KTLS-LINGER-BUDGET) ----
+
+/// (client `SO_RCVBUF`, set before connect; server `SO_SNDBUF`): the rounds that leave a record
+/// held in the kernel in every suite (`FULL_TCP_BUFFERS` in `tests/ktls.rs`).
+const HELD_BUFFERS: [(usize, libc::c_int); 2] = [(4 << 10, 4 << 10), (8 << 10, 16 << 10)];
+
+/// Distinct bytes everywhere, so a cut or shifted record shows as a difference.
+fn held_payload(mut seed: u64, len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len + 8);
+    while out.len() < len {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        out.extend_from_slice(&seed.to_le_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+/// A plain buffered rustls client whose small receive buffer is set before connect (small
+/// window scale, so TCP's size goal stays small and its memory check runs inside records). Reads
+/// nothing until `go`, then everything until the end. Returns the plaintext and how it ended:
+/// `Ok` on a close_notify, else the error (`UnexpectedEof`: TCP's FIN without close_notify).
+fn held_client(
+    addr: SocketAddr,
+    suite: SupportedCipherSuite,
+    rcvbuf: usize,
+    go: mpsc::Receiver<()>,
+) -> (Vec<u8>, io::Result<()>) {
+    use std::io::Read;
+    let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    sock.set_recv_buffer_size(rcvbuf).unwrap();
+    sock.connect(&addr.into()).unwrap();
+    let mut sock: std::net::TcpStream = sock.into();
+    sock.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+    sock.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+    let mut conn =
+        ClientConnection::new(client_config(suite), ServerName::try_from(DOMAIN).unwrap()).unwrap();
+    while conn.is_handshaking() {
+        conn.complete_io(&mut sock).unwrap();
+    }
+    while conn.wants_write() {
+        conn.write_tls(&mut sock).unwrap();
+    }
+    go.recv_timeout(IO_TIMEOUT)
+        .expect("no signal from the server");
+    let mut got = Vec::new();
+    let mut buf = vec![0u8; 64 << 10];
+    let end = loop {
+        match conn.reader().read(&mut buf) {
+            Ok(0) => break Ok(()),
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if let Err(e) = conn.read_tls(&mut sock) {
+                    break Err(e);
+                }
+                if let Err(e) = conn.process_new_packets() {
+                    break Err(io::Error::new(io::ErrorKind::InvalidData, e));
+                }
+            }
+            Err(e) => break Err(e),
+        }
+    };
+    // Our FIN ends the server's linger, if any.
+    drop(sock);
+    (got, end)
+}
+
+/// One round of `held_records_linger_while_the_cap_is_full_of_shut_sockets`.
+fn held_records_with_the_cap_full(
+    suite: SupportedCipherSuite,
+    round: usize,
+    rcvbuf: usize,
+    sndbuf: libc::c_int,
+) {
+    use super::drain::lingering;
+    const CHUNK: usize = 64 << 10;
+    const LEN: usize = 4 << 20;
+    let _max = LingerMax::set(2);
+    let mut rt = RuntimeBuilder::<IoUringDriver>::new()
+        .enable_timer()
+        .build()
+        .unwrap();
+    rt.block_on(async move {
+        // The cap is full of sockets lingering after `SHUT_WR` whose peers never send FIN (both
+        // peers stay open until the end).
+        let (a, peer_a) = tcp_pair().await;
+        let (b, peer_b) = tcp_pair().await;
+        assert!(close_nothing_held(a), "first must linger");
+        assert!(close_nothing_held(b), "second must linger");
+        assert_eq!(lingering(), 2, "the cap is not full");
+
+        let data = held_payload(0x9e37_79b9_7f4a_7c15 ^ round as u64, LEN);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let client = thread::spawn(move || held_client(addr, suite, rcvbuf, go_rx));
+        let (tcp, _) = listener.accept().await.unwrap();
+        set_sock_int(tcp.as_raw_fd(), libc::SO_SNDBUF, sndbuf);
+        let mut s = tcp.into_ktls(server_config(suite)).await.unwrap();
+        // Fill the path until a write stays pending for 200 ms (the client reads nothing).
+        let mut total = 0;
+        loop {
+            assert!(total + CHUNK <= LEN, "the send path never filled up");
+            // A cancelled write wrote nothing (readiness, then one nonblocking send).
+            match crate::time::timeout(
+                Duration::from_millis(200),
+                s.write(&data[total..total + CHUNK]),
+            )
+            .await
+            {
+                Ok(n) => total += n.unwrap(),
+                Err(_) => break,
+            }
+        }
+        assert!(
+            s.records_held(),
+            "{:?}, round {}: precondition: no record held in the kernel before the drop, the \
+             test proves nothing",
+            suite.suite(),
+            round + 1,
+        );
+        drop(s);
+        // Time for an immediate close to happen.
+        crate::time::sleep(Duration::from_millis(20)).await;
+        let _ = go_tx.send(());
+        let deadline = Instant::now() + IO_TIMEOUT;
+        while !client.is_finished() {
+            assert!(Instant::now() < deadline, "client thread hung");
+            crate::time::sleep(Duration::from_millis(2)).await;
+        }
+        let (got, end) = match client.join() {
+            Ok(r) => r,
+            Err(p) => std::panic::resume_unwind(p),
+        };
+        let diff = got.iter().zip(&data[..total]).position(|(a, b)| a != b);
+        assert!(
+            got.len() == total && diff.is_none(),
+            "{:?}, round {}, rcvbuf {rcvbuf}, sndbuf {sndbuf}: server wrote {total} bytes, peer \
+             got {} (lost {}), first difference at {diff:?}, then {end:?}",
+            suite.suite(),
+            round + 1,
+            got.len(),
+            total as i64 - got.len() as i64,
+        );
+        // The server never shut down: a FIN without close_notify, not a reset.
+        assert!(
+            matches!(&end, Err(e) if e.kind() == io::ErrorKind::UnexpectedEof),
+            "{:?}, round {}: expected FIN (UnexpectedEof), got {end:?}",
+            suite.suite(),
+            round + 1,
+        );
+        assert!(
+            lingering() >= 2,
+            "the sockets lingering after SHUT_WR stopped lingering ({})",
+            lingering()
+        );
+        drop((peer_a, peer_b));
+    });
+}
+
+/// Issue #1390, KTLS-LINGER-BUDGET: the runtime's linger cap is full of sockets lingering after
+/// `SHUT_WR` whose peers never send FIN; then a stream is dropped (no `shutdown()`) while the
+/// kernel still holds records outside TCP (the client reads nothing, TCP's queue is full). That
+/// stream must still linger until TCP has its records: closed at once, the kernel frees them and
+/// the peer gets a cut stream. The client then reads every byte written, ended by a FIN (not a
+/// reset), and the two shut sockets still linger.
+#[test]
+fn held_records_linger_while_the_cap_is_full_of_shut_sockets() {
+    for suite in BOTH {
+        for (round, &(rcvbuf, sndbuf)) in HELD_BUFFERS.iter().enumerate() {
+            held_records_with_the_cap_full(suite, round, rcvbuf, sndbuf);
+        }
+    }
+}
+
+/// The two budgets are separate (KTLS-LINGER-BUDGET): with both caps at 1, one socket lingers
+/// after `SHUT_WR` and one with records held at the same time; a second of either kind is over
+/// its own cap and closes at once (FIN). The runtime's drop releases both slots.
+#[cfg(feature = "test-util")]
+#[test]
+fn drop_linger_budgets_are_separate() {
+    use super::drain::{
+        linger_close, lingering, lingering_held, DrainTarget, DROP_LINGER_SHUT_MAX,
+    };
+    assert_eq!(DROP_LINGER_SHUT_MAX, 256);
+    let _max = LingerMax::set(1);
+    let mut rt = paused_runtime();
+    let peers = rt.block_on(async {
+        let (shut, mut peer_shut) = tcp_pair().await;
+        let (held, mut peer_held) = tcp_pair().await;
+        let (shut2, mut peer_shut2) = tcp_pair().await;
+        let (held2, mut peer_held2) = tcp_pair().await;
+        assert!(close_nothing_held(shut), "first after SHUT_WR must linger");
+        assert_eq!(settle(&mut peer_shut).await, PeerSees::Fin);
+        assert!(
+            linger_close(held, DrainTarget::never()),
+            "records held: lingers with the other budget full"
+        );
+        assert_eq!((lingering(), lingering_held()), (2, 1));
+        assert!(
+            !close_nothing_held(shut2),
+            "second after SHUT_WR is over its cap"
+        );
+        assert!(
+            !linger_close(held2, DrainTarget::never()),
+            "second with records held is over its cap"
+        );
+        assert_eq!((lingering(), lingering_held()), (2, 1));
+        assert_eq!(settle(&mut peer_shut2).await, PeerSees::Fin);
+        assert_eq!(settle(&mut peer_held2).await, PeerSees::Fin);
+        still_open(&mut peer_held).await;
+        (peer_shut, peer_held)
+    });
+    drop(rt);
+    assert_eq!(lingering(), 0);
+    let (mut peer_shut, mut peer_held) = peers;
+    closed_within_1s(&mut peer_held);
+    closed_within_1s(&mut peer_shut);
+}
+
+/// Records held, then TCP takes them: with the budget after `SHUT_WR` full the socket closes at
+/// once (FIN behind the records) and gives its slot back; with room there it moves to that
+/// budget, shuts its write side and lingers on until the peer's FIN.
+#[test]
+fn held_linger_moves_to_the_shut_budget_or_closes() {
+    use super::drain::{close, lingering, lingering_held, Closing, DrainTarget};
+    use std::io::{Read, Write};
+    let _max = LingerMax::set(1);
+    let mut rt = RuntimeBuilder::<IoUringDriver>::new()
+        .enable_timer()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        for shut_full in [true, false] {
+            let blocker = if shut_full {
+                let (io, peer) = tcp_pair().await;
+                assert!(close_nothing_held(io), "the blocker must linger");
+                Some(peer)
+            } else {
+                None
+            };
+            let (io, mut peer) = tcp_pair().await;
+            // "Held": TCP is 4 bytes short of the target until they are sent through a second
+            // fd of the same socket, after the drop.
+            let target = DrainTarget::ahead(io.as_raw_fd(), 4);
+            // SAFETY: `dup` of an fd `io` keeps open; the new fd is owned by `sender` below.
+            let dup = unsafe { libc::dup(io.as_raw_fd()) };
+            assert!(dup >= 0, "{}", io::Error::last_os_error());
+            // SAFETY: `dup` is a fresh fd owned by nothing else.
+            let mut sender =
+                unsafe { <std::net::TcpStream as std::os::fd::FromRawFd>::from_raw_fd(dup) };
+            assert!(close(
+                io,
+                Closing {
+                    target: Some(target),
+                    shut: false,
+                    peer_done: false,
+                    rekey: None,
+                },
+            ));
+            assert_eq!(lingering_held(), 1, "must linger with records held");
+            still_open(&mut peer).await;
+            sender.write_all(b"data").unwrap();
+            drop(sender);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while lingering_held() != 0 {
+                assert!(Instant::now() < deadline, "the held phase never ended");
+                crate::time::sleep(Duration::from_millis(1)).await;
+            }
+            let mut got = [0u8; 4];
+            peer.set_nonblocking(false).unwrap();
+            peer.read_exact(&mut got).unwrap();
+            assert_eq!(&got, b"data");
+            peer.set_nonblocking(true).unwrap();
+            assert_eq!(settle(&mut peer).await, PeerSees::Fin);
+            if shut_full {
+                assert_eq!(lingering(), 1, "closed at once: only the blocker lingers");
+            } else {
+                assert_eq!(lingering(), 1, "moved to the budget after SHUT_WR");
+                peer.shutdown(std::net::Shutdown::Write).unwrap();
+                until_no_linger().await;
+            }
+            thread::sleep(Duration::from_millis(20));
+            assert!(peer.take_error().unwrap().is_none(), "the close sent RST");
+            if let Some(mut blocker) = blocker {
+                blocker.shutdown(std::net::Shutdown::Write).unwrap();
+                until_no_linger().await;
+                assert_eq!(settle(&mut blocker).await, PeerSees::Fin);
+            }
+        }
+    });
+}

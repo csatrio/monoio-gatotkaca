@@ -806,6 +806,17 @@ impl KtlsStream {
             .balance(self.io.as_raw_fd())
     }
 
+    /// The kernel still holds records outside TCP: a drop now has something to wait for (unit
+    /// tests: the precondition of a drop that must linger).
+    #[cfg(test)]
+    pub(super) fn records_held(&self) -> bool {
+        let fd = self.io.as_raw_fd();
+        self.tx_ledger
+            .as_ref()
+            .and_then(|l| l.target(fd))
+            .is_some_and(|t| !t.reached(fd))
+    }
+
     /// Async form of [`poll_read`](Self::poll_read) for initialized buffers.
     pub async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         // SAFETY: an initialized slice is a valid `MaybeUninit` slice; the read only writes
