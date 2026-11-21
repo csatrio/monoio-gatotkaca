@@ -1804,7 +1804,8 @@ fn close_rst_peer_key_update_during_linger() {
 }
 
 /// The client's close_notify and FIN were read: the dropped stream has nothing to wait for and
-/// closes at once (no linger), still delivering X and a clean end.
+/// closes at once (no linger), still delivering X and a clean end. (Passes without the fix as
+/// well: it guards against lingering where nothing can come, not against the reset.)
 #[test]
 fn close_rst_drop_after_peer_closed_does_not_linger() {
     for suite in BOTH {
@@ -1837,4 +1838,118 @@ fn close_rst_drop_after_peer_closed_does_not_linger() {
             },
         );
     }
+}
+
+// ---- the linger after `SHUT_WR` (`drain::close` with nothing held, #1394) ----
+
+/// `drain::close` of a plain socket with nothing held, not shut, the peer not done.
+fn close_nothing_held(io: crate::net::TcpStream) -> bool {
+    super::drain::close(
+        io,
+        super::drain::Closing {
+            target: None,
+            shut: false,
+            peer_done: false,
+            rekey: None,
+        },
+    )
+}
+
+/// Lets the runtime run until no socket lingers on it, for at most 3 s of real time.
+async fn until_no_linger() {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while super::drain::lingering() != 0 {
+        assert!(Instant::now() < deadline, "still lingering");
+        crate::task::yield_now().await;
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Nothing held: the write side is shut at once (the peer sees FIN), and the socket lingers,
+/// discarding what the peer still sends, until the peer's FIN or the deadline (`SO_LINGER` 3 s
+/// here, virtual clock). The close then finds nothing unread: no RST.
+#[cfg(feature = "test-util")]
+#[test]
+fn close_linger_after_shut_wr_ends_at_the_deadline() {
+    paused_runtime().block_on(async {
+        let (io, mut peer) = tcp_pair().await;
+        set_linger(io.as_raw_fd(), Some(3));
+        assert!(close_nothing_held(io), "must linger until the peer's FIN");
+        assert_eq!(settle(&mut peer).await, PeerSees::Fin);
+        assert_eq!(super::drain::lingering(), 1);
+        peer_write_all(&mut peer, b"late request").await;
+        crate::time::advance(Duration::from_secs(2)).await;
+        for _ in 0..20 {
+            crate::task::yield_now().await;
+        }
+        assert_eq!(super::drain::lingering(), 1, "ended before the deadline");
+        peer_write_all(&mut peer, b"more").await;
+        crate::time::advance(Duration::from_secs(2)).await;
+        until_no_linger().await;
+        thread::sleep(Duration::from_millis(20));
+        assert!(peer.take_error().unwrap().is_none(), "the close sent RST");
+    });
+}
+
+/// Nothing held, and the peer's FIN arrives: the linger ends with it, before the deadline.
+#[cfg(feature = "test-util")]
+#[test]
+fn close_linger_after_shut_wr_ends_at_the_peer_fin() {
+    paused_runtime().block_on(async {
+        let (io, mut peer) = tcp_pair().await;
+        assert!(close_nothing_held(io), "must linger until the peer's FIN");
+        assert_eq!(settle(&mut peer).await, PeerSees::Fin);
+        peer_write_all(&mut peer, b"bye").await;
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        until_no_linger().await;
+        thread::sleep(Duration::from_millis(20));
+        assert!(peer.take_error().unwrap().is_none(), "the close sent RST");
+    });
+}
+
+/// The cap also counts sockets lingering with nothing held: over it, the next one closes at once
+/// (after discarding what is readable).
+#[cfg(feature = "test-util")]
+#[test]
+fn close_with_nothing_held_over_the_cap_closes_at_once() {
+    let _max = LingerMax::set(1);
+    paused_runtime().block_on(async {
+        let (a, mut peer_a) = tcp_pair().await;
+        let (b, mut peer_b) = tcp_pair().await;
+        peer_write_all(&mut peer_b, b"unread").await;
+        thread::sleep(Duration::from_millis(20));
+        assert!(close_nothing_held(a), "first must linger");
+        assert!(!close_nothing_held(b), "second is over the cap");
+        assert_eq!(super::drain::lingering(), 1);
+        assert_eq!(settle(&mut peer_b).await, PeerSees::Fin);
+        assert_eq!(settle(&mut peer_a).await, PeerSees::Fin);
+        thread::sleep(Duration::from_millis(20));
+        assert!(peer_b.take_error().unwrap().is_none(), "the close sent RST");
+    });
+}
+
+/// The runtime dropped while a socket lingers: the task's drop still discards what arrived
+/// since its last poll before it closes the socket, so the close sends no RST.
+#[test]
+fn runtime_drop_discards_before_closing_a_lingering_socket() {
+    let mut rt = RuntimeBuilder::<IoUringDriver>::new()
+        .enable_timer()
+        .build()
+        .unwrap();
+    let mut peer = rt.block_on(async {
+        let (io, mut peer) = tcp_pair().await;
+        assert!(close_nothing_held(io), "must linger until the peer's FIN");
+        assert_eq!(settle(&mut peer).await, PeerSees::Fin);
+        peer
+    });
+    // Arrives while the runtime does not run: the task never sees it before its drop.
+    {
+        use std::io::Write;
+        peer.write_all(b"late request").unwrap();
+    }
+    thread::sleep(Duration::from_millis(20));
+    drop(rt);
+    assert_eq!(super::drain::lingering(), 0);
+    thread::sleep(Duration::from_millis(50));
+    assert!(peer.take_error().unwrap().is_none(), "the close sent RST");
 }
