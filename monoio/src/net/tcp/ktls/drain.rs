@@ -46,8 +46,8 @@
 //!    peer's end of stream, so the close never meets unread or later data. Skipped when the
 //!    peer's close_notify or end of stream was read already: nothing but a FIN can come then;
 //! 3. one deadline bounds both (`SO_LINGER` seconds, else [`DROP_LINGER`]). Where no task can
-//!    linger (cap, no timer, outside a runtime, runtime shutdown) the stream discards what is
-//!    readable now and closes at once. `SO_LINGER` 0 is an abortive close: at once, nothing
+//!    linger (its phase's budget full, no timer, outside a runtime, runtime shutdown) the stream
+//!    discards what is readable now and closes at once. `SO_LINGER` 0 is an abortive close: at once, nothing
 //!    discarded.
 //!
 //! The two phases have separate budgets (KTLS-LINGER-BUDGET): peers that never send their FIN
@@ -203,6 +203,13 @@ pub(super) fn lingering_held() -> usize {
 #[cfg(test)]
 pub(super) fn set_linger_max(max: usize) {
     LINGER_MAX.with(|m| m.set((max, max)));
+}
+
+/// Restores this thread's caps of lingering sockets to [`DROP_LINGER_MAX`] and
+/// [`DROP_LINGER_SHUT_MAX`] (tests).
+#[cfg(test)]
+pub(super) fn reset_linger_max() {
+    LINGER_MAX.with(|m| m.set((DROP_LINGER_MAX, DROP_LINGER_SHUT_MAX)));
 }
 
 /// Bytes a record adds to its plaintext on the wire (`prot->overhead_size`): the 5-byte header

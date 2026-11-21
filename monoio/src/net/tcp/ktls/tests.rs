@@ -1120,7 +1120,7 @@ impl LingerMax {
 
 impl Drop for LingerMax {
     fn drop(&mut self) {
-        super::drain::set_linger_max(super::drain::DROP_LINGER_MAX);
+        super::drain::reset_linger_max();
     }
 }
 
@@ -2106,10 +2106,12 @@ fn held_records_with_the_cap_full(
             suite.suite(),
             round + 1,
         );
-        assert!(
-            lingering() >= 2,
-            "the sockets lingering after SHUT_WR stopped lingering ({})",
-            lingering()
+        // The two sockets after `SHUT_WR` still linger; the held stream, its records in TCP,
+        // closed (that budget is full) instead of lingering on as a third.
+        assert_eq!(
+            lingering(),
+            2,
+            "the sockets lingering after SHUT_WR, and only those"
         );
         drop((peer_a, peer_b));
     });
@@ -2226,6 +2228,7 @@ fn held_linger_moves_to_the_shut_budget_or_closes() {
             }
             let mut got = [0u8; 4];
             peer.set_nonblocking(false).unwrap();
+            peer.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
             peer.read_exact(&mut got).unwrap();
             assert_eq!(&got, b"data");
             peer.set_nonblocking(true).unwrap();
@@ -2246,4 +2249,57 @@ fn held_linger_moves_to_the_shut_budget_or_closes() {
             }
         }
     });
+}
+
+/// A socket that moved from the held budget to the one after `SHUT_WR`: the runtime's drop
+/// closes it (FIN) and gives the slot back to the budget it is in now.
+#[test]
+fn runtime_drop_after_the_move_to_the_shut_budget() {
+    use super::drain::{close, lingering, lingering_held, Closing, DrainTarget};
+    use std::io::{Read, Write};
+    let _max = LingerMax::set(1);
+    let mut rt = RuntimeBuilder::<IoUringDriver>::new()
+        .enable_timer()
+        .build()
+        .unwrap();
+    let mut peer = rt.block_on(async {
+        let (io, mut peer) = tcp_pair().await;
+        let target = DrainTarget::ahead(io.as_raw_fd(), 4);
+        // SAFETY: `dup` of an fd `io` keeps open; the new fd is owned by `sender` below.
+        let dup = unsafe { libc::dup(io.as_raw_fd()) };
+        assert!(dup >= 0, "{}", io::Error::last_os_error());
+        // SAFETY: `dup` is a fresh fd owned by nothing else.
+        let mut sender =
+            unsafe { <std::net::TcpStream as std::os::fd::FromRawFd>::from_raw_fd(dup) };
+        assert!(close(
+            io,
+            Closing {
+                target: Some(target),
+                shut: false,
+                peer_done: false,
+                rekey: None,
+            },
+        ));
+        assert_eq!((lingering(), lingering_held()), (1, 1));
+        sender.write_all(b"data").unwrap();
+        drop(sender);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while lingering_held() != 0 {
+            assert!(Instant::now() < deadline, "the held phase never ended");
+            crate::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(lingering(), 1, "moved to the budget after SHUT_WR");
+        let mut got = [0u8; 4];
+        peer.set_nonblocking(false).unwrap();
+        peer.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        peer.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"data");
+        peer.set_nonblocking(true).unwrap();
+        peer
+    });
+    drop(rt);
+    assert_eq!((lingering(), lingering_held()), (0, 0));
+    closed_within_1s(&mut peer);
+    thread::sleep(Duration::from_millis(20));
+    assert!(peer.take_error().unwrap().is_none(), "the close sent RST");
 }
