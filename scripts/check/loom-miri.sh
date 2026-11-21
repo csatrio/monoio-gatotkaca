@@ -63,7 +63,7 @@ MIRI_MODULES=(
   driver::op::send:: driver::chain
   blocking::queue blocking::mpmc blocking::idle
   io::ready io::interest io::util::split io::util::prefixed_io time::driver::wheel
-  task::owned
+  task::owned scheduler::tests
 )
 # Modules that leak on purpose (a handle in driver::shared_fd, `Box::leak` for 'static buffers in
 # buf::io_buf): run with -Zmiri-ignore-leaks.
