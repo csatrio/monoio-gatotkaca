@@ -73,11 +73,13 @@ run_tests() {
     [ -n "$tsrc" ] || { [ "$tbin" = rust_out ] && tsrc="a doctest"; } || tsrc="?"
     gk_fail "tokio shim: $tsrc ($tbin) timed out after $GK_SHIM_TEST_TIMEOUT s"; rc=1
   done < <(grep -ao 'GK-TEST-TIMEOUT: .*' "$log")
-  # The libtest summary that follows "Running tests/<file>.rs".
+  # The libtest summary that follows "Running tests/<file>.rs", before the next binary starts (a killed
+  # binary has none: it must not be credited with the next binary's count).
   local n entry file min
   for entry in "vendored_smoke:$GK_SHIM_SMOKE_MIN" $GK_SHIM_NET_MIN $GK_SHIM_FS_MIN $GK_SHIM_SIGNAL_MIN $GK_SHIM_TIME_MIN $GK_SHIM_RT_MIN $GK_SHIM_MACROS_MIN $GK_SHIM_SUBSET_MIN; do
     file="${entry%%:*}" min="${entry##*:}"
-    n="$(awk -v f="Running tests/$file.rs" 'index($0, f) {s=1} s && /^test result:/ {
+    n="$(awk -v f="Running tests/$file.rs" 'index($0, f) {s=1; next} s && /^ *(Running|Doc-tests) / {exit}
+           s && /^test result:/ {
              for (i=1;i<=NF;i++) if ($i ~ /^passed;?$/) { print $(i-1); exit } }' "$log")"
     if [ -z "$n" ] || [ "$n" -lt "$min" ]; then
       gk_fail "tokio shim: tests/$file.rs ran ${n:-no} tests (expected >= $min)"; rc=1
