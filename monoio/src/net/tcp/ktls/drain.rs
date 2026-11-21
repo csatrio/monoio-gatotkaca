@@ -28,8 +28,10 @@
 //! The drop linger (issues #1392, #1393):
 //! - Each lingering socket keeps an fd, which counts against `RLIMIT_NOFILE` (the kernel's own
 //!   orphans are capped by `tcp_max_orphans`, these are not). A runtime keeps at most
-//!   [`DROP_LINGER_MAX`] sockets lingering at once; a stream dropped beyond that closes at once,
-//!   as before the linger existed (its held records can be lost).
+//!   [`DROP_LINGER_MAX`] sockets lingering with records held and at most
+//!   [`DROP_LINGER_SHUT_MAX`] lingering after `SHUT_WR` (below) at once, so at most 512 fds; a
+//!   stream dropped beyond its budget closes at once, as before the linger existed (its held
+//!   records can be lost).
 //! - `close` with unread receive data sends RST instead of FIN and drops TCP's send queue. A
 //!   peer's close_notify or pipelined request during the linger would do that, so the linger
 //!   reads and discards what arrives (readiness, then a non-blocking `recvmsg` into a scratch
@@ -43,10 +45,17 @@
 //! 2. then shuts the write side (if `poll_shutdown` did not) and lingers, discarding, until the
 //!    peer's end of stream, so the close never meets unread or later data. Skipped when the
 //!    peer's close_notify or end of stream was read already: nothing but a FIN can come then;
-//! 3. one deadline bounds both (`SO_LINGER` seconds, else [`DROP_LINGER`]), and both count
-//!    against the cap. Where no task can linger (cap, no timer, outside a runtime, runtime
-//!    shutdown) the stream discards what is readable now and closes at once. `SO_LINGER` 0 is
-//!    an abortive close: at once, nothing discarded.
+//! 3. one deadline bounds both (`SO_LINGER` seconds, else [`DROP_LINGER`]). Where no task can
+//!    linger (cap, no timer, outside a runtime, runtime shutdown) the stream discards what is
+//!    readable now and closes at once. `SO_LINGER` 0 is an abortive close: at once, nothing
+//!    discarded.
+//!
+//! The two phases have separate budgets (KTLS-LINGER-BUDGET): peers that never send their FIN
+//! (dead keep-alive clients) keep step 2 going until the deadline and can fill its budget, but
+//! never the one of step 1, so a stream dropped with records held still lingers until TCP has
+//! them. When step 1 ends with step 2's budget full, the socket closes at once instead (after
+//! the last discard): TCP has the records by then, and the close sends the FIN behind them; only
+//! data the peer sends after that close can still reset it.
 //!
 //! A TLS 1.3 KeyUpdate from the peer pauses the kernel's decryption (`EKEYEXPIRED`) until the
 //! next receive key is set. The linger keeps the stream's rustls key schedule ([`RxRekey`]) and
@@ -81,8 +90,12 @@ const MAX_STEP: Duration = Duration::from_millis(50);
 /// peer that never reads.
 pub(super) const DROP_LINGER: Duration = Duration::from_secs(30);
 /// Most sockets one runtime (one thread, so one worker of the multi-thread runtime) keeps
-/// lingering at once; a dropped stream beyond that closes at once (#1392).
+/// lingering at once with records held; a dropped stream beyond that closes at once (#1392).
 pub(super) const DROP_LINGER_MAX: usize = 256;
+/// Most sockets one runtime keeps lingering at once after `SHUT_WR`, waiting for the peer's
+/// FIN: a budget of its own, so that peers which never send one can't take the room of streams
+/// with records held (KTLS-LINGER-BUDGET).
+pub(super) const DROP_LINGER_SHUT_MAX: usize = 256;
 /// Scratch buffer of a lingering socket for the data it discards: one full record, so that each
 /// `recvmsg` takes a whole record (data or control) at once.
 const DISCARD_BUF: usize = 16 * 1024 + 256;
@@ -92,27 +105,73 @@ const DISCARD_BUF: usize = 16 * 1024 + 256;
 const DISCARD_CALLS: usize = 64;
 
 thread_local! {
-    /// Sockets lingering on this thread's runtime (each holds a [`LingerSlot`]).
-    static LINGERING: Cell<usize> = const { Cell::new(0) };
-    /// The cap on [`LINGERING`]: [`DROP_LINGER_MAX`], lowered by tests.
-    static LINGER_MAX: Cell<usize> = const { Cell::new(DROP_LINGER_MAX) };
+    /// Sockets lingering on this thread's runtime with records held (each holds a
+    /// [`LingerSlot`] of [`Phase::Held`]).
+    static LINGERING_HELD: Cell<usize> = const { Cell::new(0) };
+    /// Sockets lingering on this thread's runtime after `SHUT_WR` ([`Phase::Shut`]).
+    static LINGERING_SHUT: Cell<usize> = const { Cell::new(0) };
+    /// The caps of the two: [`DROP_LINGER_MAX`] and [`DROP_LINGER_SHUT_MAX`], lowered by tests.
+    static LINGER_MAX: Cell<(usize, usize)> =
+        const { Cell::new((DROP_LINGER_MAX, DROP_LINGER_SHUT_MAX)) };
 }
 
-/// One of this thread's [`DROP_LINGER_MAX`] lingering sockets, released when dropped (the linger
-/// task ends, or the runtime drops the task). Tasks of a runtime are dropped on its thread, so
-/// the release counts against the same thread's count.
-struct LingerSlot(());
+/// What a lingering socket waits for; each has its own budget per runtime.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Phase {
+    /// TCP to take the records the kernel holds.
+    Held,
+    /// After `SHUT_WR`: the peer's end of stream.
+    Shut,
+}
+
+impl Phase {
+    fn count(self) -> &'static std::thread::LocalKey<Cell<usize>> {
+        match self {
+            Phase::Held => &LINGERING_HELD,
+            Phase::Shut => &LINGERING_SHUT,
+        }
+    }
+
+    fn max(self) -> usize {
+        let (held, shut) = LINGER_MAX.with(Cell::get);
+        match self {
+            Phase::Held => held,
+            Phase::Shut => shut,
+        }
+    }
+}
+
+/// One of this thread's lingering sockets in the budget of its [`Phase`], released when dropped
+/// (the linger task ends, or the runtime drops the task). Tasks of a runtime are dropped on its
+/// thread, so the release counts against the same thread's count.
+struct LingerSlot(Phase);
 
 impl LingerSlot {
-    /// `None` when this thread's runtime already has its cap of lingering sockets.
-    fn take() -> Option<Self> {
-        let max = LINGER_MAX.with(Cell::get);
-        LINGERING.with(|n| {
+    /// `None` when this thread's runtime already has its cap of sockets lingering in `phase`.
+    fn take(phase: Phase) -> Option<Self> {
+        let max = phase.max();
+        phase.count().with(|n| {
             (n.get() < max).then(|| {
                 n.set(n.get() + 1);
-                Self(())
+                Self(phase)
             })
         })
+    }
+
+    /// The held records are in TCP: moves this socket to the budget of [`Phase::Shut`] (a no-op
+    /// when it is there already). `false` when that budget is full; this slot stays as it is.
+    fn move_to_shut(&mut self) -> bool {
+        if self.0 == Phase::Shut {
+            return true;
+        }
+        match Self::take(Phase::Shut) {
+            Some(shut) => {
+                // Drops the `Held` slot: its budget gets the room back.
+                *self = shut;
+                true
+            }
+            None => false,
+        }
     }
 }
 
@@ -120,20 +179,30 @@ impl Drop for LingerSlot {
     fn drop(&mut self) {
         // `try_with`: a task dropped while the thread's locals are torn down has nothing to
         // count against any more.
-        let _ = LINGERING.try_with(|n| n.set(n.get().saturating_sub(1)));
+        let _ = self
+            .0
+            .count()
+            .try_with(|n| n.set(n.get().saturating_sub(1)));
     }
 }
 
-/// Sockets lingering on this thread's runtime (tests).
+/// Sockets lingering on this thread's runtime, both phases (tests).
 #[cfg(test)]
 pub(super) fn lingering() -> usize {
-    LINGERING.with(Cell::get)
+    LINGERING_HELD.with(Cell::get) + LINGERING_SHUT.with(Cell::get)
 }
 
-/// Sets this thread's cap of lingering sockets (tests; [`DROP_LINGER_MAX`] by default).
+/// Sockets lingering on this thread's runtime with records held (tests).
+#[cfg(test)]
+pub(super) fn lingering_held() -> usize {
+    LINGERING_HELD.with(Cell::get)
+}
+
+/// Sets this thread's cap of lingering sockets, the same for both phases (tests;
+/// [`DROP_LINGER_MAX`] and [`DROP_LINGER_SHUT_MAX`] by default).
 #[cfg(test)]
 pub(super) fn set_linger_max(max: usize) {
-    LINGER_MAX.with(|m| m.set(max));
+    LINGER_MAX.with(|m| m.set((max, max)));
 }
 
 /// Bytes a record adds to its plaintext on the wire (`prot->overhead_size`): the 5-byte header
@@ -497,8 +566,10 @@ fn shut_wr(fd: RawFd) -> io::Result<()> {
 /// shut and the task discards what the peer sends until its end of stream. One deadline
 /// (`SO_LINGER` seconds, else [`DROP_LINGER`]) bounds the task. Closes at once, after discarding
 /// what is readable, when the peer already ended its side, outside a runtime, without a timer,
-/// while the runtime shuts its tasks down, or with [`DROP_LINGER_MAX`] sockets of this runtime
-/// lingering already; with `SO_LINGER` 0 (an abortive close) at once without discarding.
+/// while the runtime shuts its tasks down, or with the budget of its phase full on this runtime
+/// ([`DROP_LINGER_MAX`] sockets lingering with records held, [`DROP_LINGER_SHUT_MAX`] after
+/// `SHUT_WR`; with records held, the second is checked once TCP has them); with `SO_LINGER` 0
+/// (an abortive close) at once without discarding.
 ///
 /// Returns whether a task keeps the socket open (`false`: `io` was closed here). Either way `io`
 /// is closed exactly once: dropped here, or moved into the task and dropped when it ends or is
@@ -528,13 +599,19 @@ pub(super) fn close(io: TcpStream, closing: Closing) -> bool {
         }
     }
     let slot = if can_wait() {
-        let slot = LingerSlot::take();
+        let phase = if target.is_some() {
+            Phase::Held
+        } else {
+            Phase::Shut
+        };
+        let slot = LingerSlot::take(phase);
         #[cfg(feature = "debug")]
         {
             if slot.is_none() {
                 tracing::debug!(
                     fd,
-                    max = LINGER_MAX.with(Cell::get),
+                    ?phase,
+                    max = phase.max(),
                     "kTLS: too many sockets lingering on this runtime; closing at once, records \
                      the kernel still holds or data the peer still sends can make the close an \
                      RST"
@@ -561,11 +638,7 @@ pub(super) fn close(io: TcpStream, closing: Closing) -> bool {
         }
         shut = true;
     }
-    let mut lingering = Lingering {
-        io,
-        discard,
-        _slot: slot,
-    };
+    let mut lingering = Lingering { io, discard, slot };
     // Re-polls when the read readiness could not be armed (`Discard::poll`).
     let mut retry: Option<Pin<Box<Sleep>>> = None;
     let mut until: Option<Pin<Box<Sleep>>> = None;
@@ -588,7 +661,7 @@ pub(super) fn close(io: TcpStream, closing: Closing) -> bool {
     //   FIN waits for that ring).
     drop(crate::spawn(async move {
         std::future::poll_fn(|cx| {
-            let Lingering { io, discard, .. } = &mut lingering;
+            let Lingering { io, discard, slot } = &mut lingering;
             let armed = match discard.poll(io, cx) {
                 Ok(armed) => armed,
                 Err(Broken) => return Poll::Ready(()),
@@ -598,6 +671,18 @@ pub(super) fn close(io: TcpStream, closing: Closing) -> bool {
                 held = None;
                 // TCP has the records (or can't deliver them, or the time is up).
                 if peer_done || !can_wait() || Instant::now() >= deadline {
+                    return Poll::Ready(());
+                }
+                // Waiting for the peer's FIN counts against the other budget: with that full,
+                // close now (the FIN goes behind the records, which TCP has).
+                if !slot.move_to_shut() {
+                    #[cfg(feature = "debug")]
+                    tracing::debug!(
+                        fd,
+                        max = Phase::Shut.max(),
+                        "kTLS: too many sockets lingering after SHUT_WR on this runtime; closing \
+                         at once, data the peer still sends can make the close an RST"
+                    );
                     return Poll::Ready(());
                 }
                 if !shut {
@@ -632,11 +717,11 @@ pub(super) fn close(io: TcpStream, closing: Closing) -> bool {
 
 /// A socket kept open by the linger task. Dropped when the task ends or when the runtime drops
 /// the task: either way it discards what is readable right before the close (`io` drops first,
-/// then the slot).
+/// then the slot, which gives the room back to the budget of the phase it is in).
 struct Lingering {
     io: TcpStream,
     discard: Discard,
-    _slot: LingerSlot,
+    slot: LingerSlot,
 }
 
 impl Drop for Lingering {
