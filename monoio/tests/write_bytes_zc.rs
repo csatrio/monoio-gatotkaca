@@ -609,10 +609,22 @@ async fn cancel_pending_send(cross_thread: bool) {
         use std::io::Write;
         let chunk = [FILL; 16 * 1024];
         let mut client = &client;
-        loop {
+        // The first WouldBlock is not the end: under CPU load the loopback ACKs of data the
+        // peer already buffered are processed late and free send space afterwards (the peer
+        // never reads, so only those ACKs can). Fill until the socket stays full for 30
+        // consecutive attempts 10 ms apart (>= 300 ms), so the precondition "no space frees
+        // up" does not depend on how fast the kernel delivers ACKs.
+        let mut full_in_a_row = 0;
+        while full_in_a_row < 30 {
             match client.write(&chunk) {
-                Ok(k) => filled += k,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Ok(k) => {
+                    filled += k;
+                    full_in_a_row = 0;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    full_in_a_row += 1;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
                 Err(e) => panic!("filling the socket: {e}"),
             }
             assert!(filled < 64 * MIB, "the socket does not fill up");
