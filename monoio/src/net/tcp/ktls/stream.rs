@@ -91,7 +91,9 @@ const LIMIT_MARGIN: u64 = 1 << 16;
 /// already. Both re-check on the runtime's timer: in a runtime built without `enable_timer`, or
 /// when dropped outside a runtime, the socket is closed at once (after discarding what is
 /// readable) and those records can be lost; the same with 256 sockets of this runtime lingering
-/// already.
+/// with records held already. Waiting for the peer's end of stream has a budget of its own (256
+/// sockets per runtime), so peers that never end theirs can't take that room; with it full, the
+/// socket closes once TCP has the records.
 pub struct KtlsStream {
     /// Taken in `Drop` (`drain::close`), never used after.
     io: ManuallyDrop<TcpStream>,
@@ -860,9 +862,10 @@ impl KtlsStream {
 /// Closes the socket so that the peer gets every record and a FIN, not an RST: a task keeps it
 /// open while the kernel still holds records outside TCP and then, write side shut, until the
 /// peer ends its side, discarding what it sends; for at most `SO_LINGER` seconds or 30 s
-/// (`drain.rs`). Without a runtime or its timer, or with `drain::DROP_LINGER_MAX` sockets of
-/// this runtime lingering already, the socket is closed at once after discarding what is
-/// readable; with `SO_LINGER` 0 at once.
+/// (`drain.rs`). Without a runtime or its timer, or with the budget of its phase full
+/// (`drain::DROP_LINGER_MAX` sockets of this runtime lingering with records held,
+/// `drain::DROP_LINGER_SHUT_MAX` after `SHUT_WR`), the socket is closed at once after discarding
+/// what is readable; with `SO_LINGER` 0 at once.
 impl Drop for KtlsStream {
     fn drop(&mut self) {
         // SAFETY: `io` is taken exactly once, here in `drop`, and no other code touches it
