@@ -561,15 +561,20 @@ pub(super) fn close(io: TcpStream, closing: Closing) -> bool {
         }
         shut = true;
     }
+    let mut lingering = Lingering {
+        io,
+        discard,
+        _slot: slot,
+    };
     // Re-polls when the read readiness could not be armed (`Discard::poll`).
     let mut retry: Option<Pin<Box<Sleep>>> = None;
     let mut until: Option<Pin<Box<Sleep>>> = None;
     // Detached, and owning nothing but the socket, its scratch buffer, the receive key schedule
-    // and its slot. Where it ends:
+    // and its slot (`Lingering`, whose drop discards once more and closes). Where it ends:
     // - the deadline passes, the connection breaks, or after the held records the peer's end of
     //   stream is read (or reading stops): the socket is closed here;
     // - the runtime is dropped: `Context::shutdown_tasks` drops the task with the others, which
-    //   closes the socket. A stream dropped during that shutdown does not get here (`can_wait`).
+    //   closes the socket (after the same last discard). A stream dropped during that shutdown does not get here (`can_wait`).
     //   A multi-thread worker (`multi_thread::compat`) aborts its tasks while its ring still
     //   runs, so a stream dropped by that abort lingers in a local task until the worker's
     //   runtime is dropped, right after every worker finished;
@@ -583,7 +588,8 @@ pub(super) fn close(io: TcpStream, closing: Closing) -> bool {
     //   FIN waits for that ring).
     drop(crate::spawn(async move {
         std::future::poll_fn(|cx| {
-            let armed = match discard.poll(&io, cx) {
+            let Lingering { io, discard, .. } = &mut lingering;
+            let armed = match discard.poll(io, cx) {
                 Ok(armed) => armed,
                 Err(Broken) => return Poll::Ready(()),
             };
@@ -604,7 +610,9 @@ pub(super) fn close(io: TcpStream, closing: Closing) -> bool {
             if !discard.reading {
                 return Poll::Ready(());
             }
-            if !armed {
+            if armed {
+                retry = None;
+            } else {
                 let sleep = retry.get_or_insert_with(|| Box::pin(crate::time::sleep(MAX_STEP)));
                 if sleep.as_mut().poll(cx).is_ready() {
                     retry = None;
@@ -617,11 +625,26 @@ pub(super) fn close(io: TcpStream, closing: Closing) -> bool {
                 .poll(cx)
         })
         .await;
-        discard.last(&io);
-        drop(io);
-        drop(slot);
+        drop(lingering);
     }));
     true
+}
+
+/// A socket kept open by the linger task. Dropped when the task ends or when the runtime drops
+/// the task: either way it discards what is readable right before the close (`io` drops first,
+/// then the slot).
+struct Lingering {
+    io: TcpStream,
+    discard: Discard,
+    _slot: LingerSlot,
+}
+
+impl Drop for Lingering {
+    fn drop(&mut self) {
+        // Plain non-blocking `recvmsg` into the discard's own buffer: fine in a drop, also while
+        // the runtime shuts down.
+        self.discard.last(&self.io);
+    }
 }
 
 /// [`close`] of a socket with records held up to `target` (tests of the linger's bounds).

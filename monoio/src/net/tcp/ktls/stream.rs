@@ -880,9 +880,12 @@ impl Drop for KtlsStream {
             target,
             shut: self.shutdown_done,
             peer_done: self.read_closed,
+            // Not after a read error: a failed rekey may have advanced the key schedule already,
+            // and a fatal alert ended the peer's side anyway. TLS 1.2 has no KeyUpdate.
             rekey: self
                 .kconn
                 .take()
+                .filter(|_| self.read_error.is_none() && self.info.version == KtlsVersion::Tls13)
                 .map(|k| drain::RxRekey::new(k, self.info.version)),
         };
         drain::close(io, closing);
