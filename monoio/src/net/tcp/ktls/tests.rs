@@ -1405,7 +1405,7 @@ fn empty_record_client(addr: SocketAddr, sent: mpsc::Sender<()>) -> io::Result<u
 /// through the close_notify and data behind it, so the close sends FIN, not RST.
 #[test]
 fn drop_linger_discards_past_an_empty_record() {
-    use super::drain::{linger_close, DrainTarget};
+    use super::drain::{linger_close, lingering_held, DrainTarget};
     let mut rt = RuntimeBuilder::<IoUringDriver>::new()
         .enable_timer()
         .build()
@@ -1422,9 +1422,16 @@ fn drop_linger_discards_past_an_empty_record() {
         // Let the records arrive (loopback: well within this) before the linger reads.
         crate::time::sleep(Duration::from_millis(20)).await;
         let io = dup_socket(&s);
+        // `s`'s own drop must leave the socket alone: with nothing held it would discard the
+        // records itself, shut the write side and linger after `SHUT_WR`; the client then reads
+        // that FIN and closes, and when its FIN beats the close below, that close reads the end of
+        // stream and closes at once (review #946 comment 527). `SO_LINGER` 0 makes that drop
+        // close only its fd (the dup keeps the socket: no RST, nothing read, no shutdown).
+        set_linger(io.as_raw_fd(), Some(0));
         drop(s);
         set_linger(io.as_raw_fd(), Some(1));
         assert!(linger_close(io, DrainTarget::never()), "must linger");
+        assert_eq!(lingering_held(), 1, "not lingering with records held");
         let deadline = Instant::now() + Duration::from_secs(5);
         while !client.is_finished() {
             assert!(Instant::now() < deadline, "client hung");
