@@ -23,6 +23,10 @@
 //!   anywhere else on the least-loaded worker (ties rotate). A worker's load is the number of
 //!   tasks placed on it that have not finished, counted from the moment they are placed (so
 //!   spawns still queued in its control channel count).
+//!   A spawn from another thread reaches the worker through its control channel and waits in the
+//!   worker's inject queue, which the worker takes from every tuned interval while it has local
+//!   tasks ready (tokio's global queue interval: 200 µs of task polls, 2 to 127 polls), and
+//!   one per poll while it has none.
 //! - **`block_on`** runs its future on the calling thread, on a ring of its own (built at the
 //!   first `block_on` of the runtime on that thread and kept for the next one), never on a
 //!   worker: the future need not be `Send`, so it cannot move. Tasks it spawns go to the
@@ -308,7 +312,9 @@ impl Builder {
         self
     }
 
-    /// Accepted and ignored: there is no global queue.
+    /// Accepted and ignored: a worker takes the tasks spawned from other threads (its inject
+    /// queue) at an interval it tunes itself, as tokio does without this setting (200 µs of
+    /// task polls, between 2 and 127 polls).
     pub fn global_queue_interval(&mut self, _val: u32) -> &mut Self {
         self
     }
@@ -663,7 +669,18 @@ impl Placed {
 
     /// Run the task on this thread's runtime (inside its `block_on`), or cancel it if the compat
     /// runtime current here is shut down.
-    pub(crate) fn adopt(mut self) {
+    pub(crate) fn adopt(self) {
+        self.adopt_on(false)
+    }
+
+    /// [`adopt`](Self::adopt) for a task a worker received from another thread: its first run
+    /// goes to the ring's inject queue, taken every tuned interval while local tasks are ready
+    /// (tokio's global queue interval), so remote spawns do not run in bursts.
+    pub(crate) fn adopt_remote(self) {
+        self.adopt_on(true)
+    }
+
+    fn adopt_on(mut self, remote: bool) {
         let task = self.task.take().expect("a placed task is adopted once");
         let closed = CONTEXT
             .try_with(|c| {
@@ -681,7 +698,11 @@ impl Placed {
             // No waker of the task exists yet (never polled), so the owner is set before any
             // wake can read it.
             task.set_owner_id(ctx.thread_id);
-            ctx.bind(task);
+            if remote {
+                ctx.bind_remote(task);
+            } else {
+                ctx.bind(task);
+            }
         });
     }
 }

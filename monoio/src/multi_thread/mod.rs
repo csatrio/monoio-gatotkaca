@@ -1195,7 +1195,7 @@ async fn control_loop(ctl: &mut EventReceiver<Msg>) {
             #[cfg(feature = "sync")]
             Some(Msg::Run(job)) => job(),
             #[cfg(feature = "sync")]
-            Some(Msg::Task(task)) => task.adopt(),
+            Some(Msg::Task(task)) => task.adopt_remote(),
             // Not while the receiver keeps its own sender.
             None => std::future::pending::<()>().await,
         }

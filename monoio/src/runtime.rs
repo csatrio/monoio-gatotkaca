@@ -118,6 +118,18 @@ impl Context {
         }
     }
 
+    /// [`bind`](Self::bind) for a task spawned from another thread (a compat multi-thread
+    /// worker's control channel): its first run is queued on the inject queue, which the
+    /// runtime interleaves with the local tasks as tokio's workers do with their global queue.
+    #[cfg(feature = "sync")]
+    pub(crate) fn bind_remote(&self, task: Task<LocalScheduler>) {
+        if self.owned.bind(&task) {
+            self.tasks.push_inject(task);
+        } else {
+            task.cancel_unpolled();
+        }
+    }
+
     /// Shut down every task of this runtime (the runtime is dropped): their futures are dropped
     /// here, on the owner thread, and their `JoinHandle`s resolve to a cancelled `JoinError`.
     /// Tasks spawned meanwhile (by a future's drop) are cancelled as they are bound.
@@ -443,6 +455,10 @@ impl<D> Runtime<D> {
                         let prio_start = prio_left;
                         // Consecutive polls from the LIFO slot.
                         let mut streak = 0u32;
+                        // With an inject queue: the round is timed to tune its interval.
+                        let round_budget = remaining;
+                        let round_start =
+                            self.context.tasks.inject_on().then(std::time::Instant::now);
                         loop {
                             let t = if lifo {
                                 match self.context.tasks.take_slot() {
@@ -491,6 +507,12 @@ impl<D> Runtime<D> {
                                 });
                                 break;
                             }
+                        }
+                        if let Some(start) = round_start {
+                            self.context.tasks.note_round(
+                                round_budget - remaining,
+                                start.elapsed().as_nanos() as u64,
+                            );
                         }
                         metric!(self.context.stats.with(|s| {
                             s.prio_polls += (prio_start - prio_left) as u64;
