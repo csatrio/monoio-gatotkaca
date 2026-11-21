@@ -1436,3 +1436,405 @@ fn drop_linger_discards_past_an_empty_record() {
         }
     });
 }
+
+// ---- closing with peer data in flight (#1394) ----
+//
+// `close` on a TCP socket with unread receive data sends RST and drops TCP's send queue, and data
+// arriving at an already-closed socket (orphaned, FIN_WAIT1) makes the kernel answer RST and drop
+// it too. Each test leaves a tail of X unacknowledged in the server's TCP send queue (the client
+// has a small receive buffer and doesn't read yet), lets the peer's data meet the close, then has
+// the client read everything: a reset or a short X is the bug.
+
+/// The payload X: larger than what the client's receive buffer and window take while it doesn't
+/// read, small enough for the server's send buffer (so `write_all` completes).
+const CLOSE_RST_X: usize = 128 << 10;
+/// The client's `SO_RCVBUF` request (set right after connect, before the handshake).
+const CLOSE_RST_RCVBUF: libc::c_int = 4 << 10;
+/// The server's `SO_SNDBUF` request (the kernel doubles it, capped by `wmem_max`; at least
+/// 416 KiB with the default `wmem_max`).
+const CLOSE_RST_SNDBUF: libc::c_int = 1 << 20;
+
+fn close_rst_payload() -> Vec<u8> {
+    (0..CLOSE_RST_X).map(|i| (i % 251) as u8).collect()
+}
+
+fn set_sock_int(fd: i32, opt: libc::c_int, val: libc::c_int) {
+    // SAFETY: `val` is a live `c_int` on the stack and the length is its size; read-only.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            opt,
+            &val as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+}
+
+/// Bytes in the server's TCP send queue not yet acknowledged by the client (`TIOCOUTQ`).
+fn unacked(s: &KtlsStream) -> usize {
+    let mut n: libc::c_int = 0;
+    // SAFETY: `TIOCOUTQ` writes one `c_int` through the pointer, which points at `n` on the stack
+    // for the duration of the call; `s` owns the fd.
+    let rc = unsafe { libc::ioctl(s.as_raw_fd(), libc::TIOCOUTQ, &mut n as *mut libc::c_int) };
+    assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+    n as usize
+}
+
+/// The precondition of every test here: part of X sits unacknowledged in the server's send
+/// queue right before the drop, so a reset loses it. Without it the test proves nothing.
+fn assert_tail_unacked(s: &KtlsStream) {
+    let n = unacked(s);
+    assert!(
+        n > 16 << 10,
+        "precondition: only {n} bytes unacknowledged before the drop"
+    );
+}
+
+/// One end's signals to the other (client thread / server runtime).
+struct CloseRstSignal {
+    tx: mpsc::Sender<()>,
+    rx: mpsc::Receiver<()>,
+}
+
+impl CloseRstSignal {
+    fn pair() -> (Self, Self) {
+        let (a_tx, a_rx) = mpsc::channel();
+        let (b_tx, b_rx) = mpsc::channel();
+        (Self { tx: a_tx, rx: b_rx }, Self { tx: b_tx, rx: a_rx })
+    }
+
+    fn send(&self) {
+        // The other end may have given up (it panicked): its own failure is the report.
+        let _ = self.tx.send(());
+    }
+
+    /// Client side: blocks the thread.
+    fn wait(&self) {
+        self.rx
+            .recv_timeout(IO_TIMEOUT)
+            .expect("no signal from the server");
+    }
+
+    /// Server side: lets the runtime run meanwhile.
+    async fn wait_rt(&self) {
+        let deadline = Instant::now() + IO_TIMEOUT;
+        while self.rx.try_recv().is_err() {
+            assert!(Instant::now() < deadline, "no signal from the client");
+            crate::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+}
+
+/// How the client's read of the server's data ended.
+struct CloseRstEnding {
+    data: Vec<u8>,
+    close_notify: bool,
+    /// `Ok`: TCP end of stream; else the error (a reset).
+    end: io::Result<()>,
+    /// The client's first failed write.
+    write_err: Option<io::Error>,
+}
+
+/// A plain buffered rustls client (no kTLS) on a blocking socket with a small receive buffer.
+struct CloseRstClient {
+    sock: std::net::TcpStream,
+    conn: ClientConnection,
+    /// The first failed write (a reset): reported with the verdict, which a reset fails anyway.
+    write_err: Option<io::Error>,
+}
+
+impl CloseRstClient {
+    fn connect(addr: SocketAddr, suite: SupportedCipherSuite) -> Self {
+        use std::io::Read;
+        let mut sock = std::net::TcpStream::connect(addr).unwrap();
+        set_sock_int(sock.as_raw_fd(), libc::SO_RCVBUF, CLOSE_RST_RCVBUF);
+        sock.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        sock.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+        let mut conn =
+            ClientConnection::new(client_config(suite), ServerName::try_from(DOMAIN).unwrap())
+                .unwrap();
+        while conn.is_handshaking() {
+            conn.complete_io(&mut sock).unwrap();
+        }
+        let mut c = Self {
+            sock,
+            conn,
+            write_err: None,
+        };
+        c.flush();
+        assert!(c.write_err.is_none(), "handshake write failed");
+        let mut bang = [0u8; 1];
+        loop {
+            match c.conn.reader().read(&mut bang) {
+                Ok(1) => break,
+                Ok(n) => panic!("read {n} bytes"),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("read: {e}"),
+            }
+            assert!(
+                c.conn.read_tls(&mut c.sock).unwrap() > 0,
+                "server closed early"
+            );
+            c.conn.process_new_packets().unwrap();
+        }
+        assert_eq!(&bang, b"!");
+        c
+    }
+
+    fn flush(&mut self) {
+        while self.write_err.is_none() && self.conn.wants_write() {
+            if let Err(e) = self.conn.write_tls(&mut self.sock) {
+                self.write_err = Some(e);
+            }
+        }
+    }
+
+    /// One application-data record (`data` is at most one record).
+    fn send(&mut self, data: &[u8]) {
+        use std::io::Write;
+        self.conn.writer().write_all(data).unwrap();
+        self.flush();
+    }
+
+    /// close_notify, without shutting the socket's write side.
+    fn close_notify(&mut self) {
+        self.conn.send_close_notify();
+        self.flush();
+    }
+
+    /// Reads everything the server sends until the TCP end of stream (or an error), then closes
+    /// the socket (its FIN ends the server's linger).
+    fn finish(mut self) -> CloseRstEnding {
+        use std::io::Read;
+        let mut data = Vec::new();
+        let mut close_notify = false;
+        let mut buf = vec![0u8; 16 << 10];
+        let end = 'read: loop {
+            loop {
+                match self.conn.reader().read(&mut buf) {
+                    Ok(0) => {
+                        close_notify = true;
+                        break;
+                    }
+                    Ok(n) => data.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    // TCP end of stream without close_notify: seen by `read_tls` below already.
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                    Err(e) => break 'read Err(e),
+                }
+            }
+            if close_notify {
+                // rustls reads nothing after close_notify: the socket itself must end.
+                break match self.sock.read(&mut buf) {
+                    Ok(0) => Ok(()),
+                    Ok(n) => Err(io::Error::other(format!("{n} bytes after close_notify"))),
+                    Err(e) => Err(e),
+                };
+            }
+            match self.conn.read_tls(&mut self.sock) {
+                Ok(0) => break Ok(()),
+                Ok(_) => {
+                    if let Err(e) = self.conn.process_new_packets() {
+                        break Err(io::Error::other(e));
+                    }
+                }
+                Err(e) => break Err(e),
+            }
+        };
+        let _ = self.sock.shutdown(std::net::Shutdown::Both);
+        CloseRstEnding {
+            data,
+            close_notify,
+            end,
+            write_err: self.write_err,
+        }
+    }
+}
+
+/// The client's verdict: all of X, then (with `close_notify`) the server's close_notify, then the
+/// TCP end of stream.
+fn check_close_rst(ending: CloseRstEnding, close_notify: bool) {
+    let x = close_rst_payload();
+    let CloseRstEnding {
+        data,
+        close_notify: got_close_notify,
+        end,
+        write_err,
+    } = ending;
+    assert!(
+        end.is_ok() && data.len() >= x.len(),
+        "RST: tail of X lost: got {} of {} bytes, close_notify {got_close_notify}, end {end:?}, \
+         client write {write_err:?}",
+        data.len(),
+        x.len(),
+    );
+    assert!(write_err.is_none(), "client write failed: {write_err:?}");
+    assert!(data == x, "X corrupted ({} bytes)", data.len());
+    if close_notify {
+        assert!(got_close_notify, "no close_notify before the end of stream");
+    }
+}
+
+/// A runtime with a real clock; the client (`CloseRstClient`, small receive buffer) on a
+/// thread, the server (large send buffer, kTLS, "!" sent) on the runtime. After both ends are
+/// done, the server's linger (if any) must end within a few seconds of the client's close.
+fn close_rst_pair<C, S, F>(suite: SupportedCipherSuite, client: C, server: S)
+where
+    C: FnOnce(CloseRstClient, CloseRstSignal) + Send + 'static,
+    S: FnOnce(KtlsStream, CloseRstSignal) -> F,
+    F: Future<Output = ()>,
+{
+    let mut rt = RuntimeBuilder::<IoUringDriver>::new()
+        .enable_timer()
+        .build()
+        .unwrap();
+    rt.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (to_client, to_server) = CloseRstSignal::pair();
+        let handle = thread::spawn(move || client(CloseRstClient::connect(addr, suite), to_server));
+        let (tcp, _) = listener.accept().await.unwrap();
+        set_sock_int(tcp.as_raw_fd(), libc::SO_SNDBUF, CLOSE_RST_SNDBUF);
+        let mut s = tcp.into_ktls(server_config(suite)).await.unwrap();
+        s.write_all(b"!").await.unwrap();
+        server(s, to_client).await;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !handle.is_finished() {
+            assert!(Instant::now() < deadline, "client thread hung");
+            crate::time::sleep(Duration::from_millis(2)).await;
+        }
+        if let Err(p) = handle.join() {
+            std::panic::resume_unwind(p);
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while super::drain::lingering() != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the linger did not end after the client closed"
+            );
+            crate::time::sleep(Duration::from_millis(2)).await;
+        }
+    });
+}
+
+/// Server: X, `shutdown`, drop (the close goes out), then signal the client.
+async fn close_rst_shutdown_then_drop(mut s: KtlsStream, sig: CloseRstSignal) {
+    s.write_all(&close_rst_payload()).await.unwrap();
+    s.shutdown().await.unwrap();
+    assert_tail_unacked(&s);
+    drop(s);
+    crate::time::sleep(Duration::from_millis(20)).await;
+    sig.send();
+}
+
+/// The server shut down (close_notify, FIN) and dropped its stream while part of X is still
+/// unacknowledged; then the client sends a pipelined request and its close_notify (no FIN). The
+/// dropped stream must keep reading (discarding) until the client's FIN, so the client's data
+/// does not meet a closed socket (RST, tail of X lost).
+#[test]
+fn close_rst_after_shutdown_peer_sends_after_drop() {
+    for suite in BOTH {
+        close_rst_pair(
+            suite,
+            |mut c, sig| {
+                sig.wait();
+                c.send(b"GET / HTTP/1.1\r\n\r\n");
+                c.close_notify();
+                check_close_rst(c.finish(), true);
+            },
+            close_rst_shutdown_then_drop,
+        );
+    }
+}
+
+/// The client's pipelined request and close_notify (no FIN) are unread when the server writes X
+/// and drops its stream without `shutdown`: the close must not find them unread (RST, tail of X
+/// lost).
+#[test]
+fn close_rst_drop_without_shutdown_with_unread_peer_data() {
+    for suite in BOTH {
+        close_rst_pair(
+            suite,
+            |mut c, sig| {
+                c.send(b"GET / HTTP/1.1\r\n\r\n");
+                c.close_notify();
+                sig.send();
+                sig.wait();
+                // No close_notify from the server: it never shut down.
+                check_close_rst(c.finish(), false);
+            },
+            |mut s, sig| async move {
+                sig.wait_rt().await;
+                // Let the client's records arrive (loopback: well within this).
+                crate::time::sleep(Duration::from_millis(50)).await;
+                s.write_all(&close_rst_payload()).await.unwrap();
+                assert_tail_unacked(&s);
+                drop(s);
+                crate::time::sleep(Duration::from_millis(20)).await;
+                sig.send();
+            },
+        );
+    }
+}
+
+/// As `close_rst_after_shutdown_peer_sends_after_drop`, but the client updates its keys (TLS 1.3
+/// KeyUpdate) in the middle of what it sends during the server's linger: the kernel stops
+/// decrypting there (`EKEYEXPIRED`) until the next receive key is set, and the linger must go on
+/// reading past it. The linger ends with the client's close.
+#[test]
+fn close_rst_peer_key_update_during_linger() {
+    close_rst_pair(
+        TLS13,
+        |mut c, sig| {
+            sig.wait();
+            c.send(b"a");
+            c.conn.refresh_traffic_keys().unwrap();
+            c.send(b"b");
+            // Several records under the new key, so data follows the KeyUpdate for sure.
+            for _ in 0..8 {
+                c.send(&[b'c'; 1000]);
+            }
+            c.close_notify();
+            check_close_rst(c.finish(), true);
+        },
+        close_rst_shutdown_then_drop,
+    );
+}
+
+/// The client's close_notify and FIN were read: the dropped stream has nothing to wait for and
+/// closes at once (no linger), still delivering X and a clean end.
+#[test]
+fn close_rst_drop_after_peer_closed_does_not_linger() {
+    for suite in BOTH {
+        close_rst_pair(
+            suite,
+            |mut c, sig| {
+                sig.wait();
+                c.close_notify();
+                c.sock.shutdown(std::net::Shutdown::Write).unwrap();
+                sig.send();
+                sig.wait();
+                check_close_rst(c.finish(), false);
+            },
+            |mut s, sig| async move {
+                s.write_all(&close_rst_payload()).await.unwrap();
+                sig.send();
+                sig.wait_rt().await;
+                let mut buf = [0u8; 64];
+                let n = s.read(&mut buf).await.unwrap();
+                assert_eq!(n, 0, "expected the client's close_notify");
+                assert_tail_unacked(&s);
+                drop(s);
+                assert_eq!(
+                    super::drain::lingering(),
+                    0,
+                    "lingers after the peer closed"
+                );
+                crate::time::sleep(Duration::from_millis(20)).await;
+                sig.send();
+            },
+        );
+    }
+}
