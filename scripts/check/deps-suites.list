@@ -41,6 +41,7 @@ suite|h3|git@github.com:csatrio/h3-zc.git|56cad7df61cba8829cd25d3dd45e53bfb8e120
 # ---- recorded pass counts (check.sh --deps, SH-VALIDATE-DEPS, 2026-11-20, main 6919093 + this branch) ----
 # hyper: 325 recorded with h2_connect_zero_window_then_release; it is now a known-difference skip, #1320/#1350; PM-approved, question #50/#51
 min|hyper|324
+# lockpin hyper 1.12.0: upstream, not the shim (HYPER113-PR184, 2026-11-24): with hyper 1.13.0 the two hyper-util pr184 tests (legacy_client.rs) fail identically on real crates.io tokio 1.54.1 and on the shim (extra Error(Canceled) wrapper: "expected IncompleteMessage, got hyper::Error(Canceled, ...)"); they use mock IO, no runtime. Drop the pin once hyper-util's rev expects 1.13.
 lockpin|hyper-util|hyper|1.12.0
 min|hyper-util|155
 min|h2|706
