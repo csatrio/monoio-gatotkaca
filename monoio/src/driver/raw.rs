@@ -483,7 +483,8 @@ pub(super) fn deliver(cell: &std::cell::UnsafeCell<UringInner>) {
         // `deliver` after its last use of its own `&mut UringInner` (park/submit, after
         // `run_deferred`), so no other reference into the state is alive. This borrow ends with
         // the block, before the hook runs; it calls out to nothing (the moved `Vec`s hold `Cqe`s).
-        let ext = unsafe { &mut (*cell.get()).external };
+        let mut inner = unsafe { UringInner::borrow_mut(cell) };
+        let ext = &mut inner.external;
         if ext.pending.is_empty() {
             return;
         }
@@ -498,14 +499,24 @@ pub(super) fn deliver(cell: &std::cell::UnsafeCell<UringInner>) {
         hook(id, cqe);
     }
 
-    // SAFETY: as above; whatever the hook did with the driver ended when it returned. The writes
-    // below drop only the old `spare` (plain `Cqe`s) and, when the epoch is unchanged, the
-    // `None` left by `take`; a replaced hook is dropped after the last use of `ext`.
-    let ext = unsafe { &mut (*cell.get()).external };
-    ext.spare = batch;
-    if ext.epoch == epoch {
-        ext.hook = Some(hook);
+    // A hook that was replaced while it ran, dropped after the borrow (declared first: dropped
+    // last).
+    let mut replaced = None;
+    {
+        // SAFETY: as above; whatever the hook did with the driver ended when it returned. The
+        // writes below drop only the old `spare` (plain `Cqe`s) and, when the epoch is unchanged,
+        // the `None` left by `take`; a replaced hook (user code) is moved out and dropped after
+        // the borrow ends with this block, so its drop may re-enter the driver.
+        let mut inner = unsafe { UringInner::borrow_mut(cell) };
+        let ext = &mut inner.external;
+        ext.spare = batch;
+        if ext.epoch == epoch {
+            ext.hook = Some(hook);
+        } else {
+            replaced = Some(hook);
+        }
     }
+    drop(replaced);
 }
 
 impl IoUringDriver {
@@ -643,13 +654,17 @@ impl Inner {
         // see `run_deferred` in `uring/mod.rs`, #1467) and runs the hook after releasing the
         // state (`deliver` holds only the taken-out hook). The borrow only swaps the hook; the
         // previous one (user code) is dropped after it ends, so its drop may re-enter the driver.
-        let old = unsafe { (*self.0.get()).external.set(Some(Box::new(hook))) };
+        let old = unsafe { UringInner::borrow_mut(&self.0) }
+            .external
+            .set(Some(Box::new(hook)));
         drop(old);
     }
 
     fn clear_cqe_hook(&self) {
         // SAFETY: as in `set_cqe_hook`; the previous hook is dropped after the borrow.
-        let old = unsafe { (*self.0.get()).external.set(None) };
+        let old = unsafe { UringInner::borrow_mut(&self.0) }
+            .external
+            .set(None);
         drop(old);
     }
 
@@ -659,14 +674,18 @@ impl Inner {
         // `run_deferred` in `uring/mod.rs`, #1467; the hook runs after the state is released,
         // see `deliver`), so this call from user code never overlaps one. `set_min_wait` only
         // reads params and writes `cfg`.
-        unsafe { (*self.0.get()).set_min_wait(wait, batch) }
+        unsafe { UringInner::borrow_mut(&self.0) }.set_min_wait(wait, batch)
     }
 
     pub(super) fn with_ring<R>(&self, f: impl FnOnce(&mut IoUring) -> R) -> R {
         // SAFETY: single-threaded driver state, not borrowed by the driver while user or crate
         // code calls this (see `set_min_wait`). `f` must not re-enter the driver while it holds
         // the `&mut IoUring`: the contract of the public `with_ring`s, and the crate's own
-        // callers only register/probe or push SQEs.
-        f(unsafe { &mut (*self.0.get()).uring })
+        // callers only register/probe or push SQEs. The guard is held while `f` runs, so with
+        // debug assertions a re-entry from `f` panics instead of aliasing the state (#1479). `f`
+        // reaps nothing of the driver's (its CQEs wait for the next tick), so there is nothing for
+        // `run_deferred` after it.
+        let mut inner = unsafe { UringInner::borrow_mut(&self.0) };
+        f(&mut inner.uring)
     }
 }
