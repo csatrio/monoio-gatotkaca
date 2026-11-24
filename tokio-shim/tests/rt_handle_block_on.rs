@@ -518,6 +518,7 @@ multi_threaded_rt_test! {
 fn sleep_of_shut_down_runtime_polled_elsewhere_resolves() {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        // "fired" | "panicked" | "elapsed" (the Sleep stayed Pending: the bug)
         let outcome = std::panic::catch_unwind(|| {
             let rt1 = new_current_thread();
             let sleep = {
@@ -527,15 +528,23 @@ fn sleep_of_shut_down_runtime_polled_elsewhere_resolves() {
             rt1.shutdown_timeout(Duration::from_secs(1));
 
             let rt2 = new_multi_thread(1);
-            rt2.block_on(async move {
-                let _ = time::timeout(Duration::from_secs(10), sleep).await;
-            });
+            rt2.block_on(async move { time::timeout(Duration::from_secs(10), sleep).await.is_ok() })
         });
-        let _ = tx.send(outcome.is_ok());
+        let _ = tx.send(match outcome {
+            Ok(true) => "fired",
+            Ok(false) => "elapsed",
+            Err(_) => "panicked",
+        });
     });
-    // Either outcome (fires, or panics with the shutdown error) is a resolution; hanging is the bug.
-    rx.recv_timeout(Duration::from_secs(20))
-        .expect("sleep of a shut-down runtime stayed pending forever");
+    // Fired or panicked with the shutdown error is a resolution; "elapsed" (timeout won) or no
+    // answer at all (outer bound, independent of rt2's timer) means the Sleep hung.
+    let outcome = rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("sleep of a shut-down runtime stayed pending forever (no result)");
+    assert_ne!(
+        outcome, "elapsed",
+        "sleep of a shut-down runtime stayed Pending"
+    );
 }
 
 // ==== utils ======
