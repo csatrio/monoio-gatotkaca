@@ -639,10 +639,10 @@ impl Inner {
 
     fn set_cqe_hook(&self, hook: impl FnMut(u64, Cqe) + 'static) {
         // SAFETY: single-threaded driver state, and no reference into it is alive here: the
-        // driver calls out only to wakers (they just queue tasks) and runs the hook after
-        // releasing the state (`deliver` holds only the taken-out hook). The borrow only swaps
-        // the hook; the previous one (user code) is dropped after it ends, so its drop may
-        // re-enter the driver.
+        // driver calls out to nothing under its borrow (wakers, discards and drops run after it,
+        // see `run_deferred` in `uring/mod.rs`, #1467) and runs the hook after releasing the
+        // state (`deliver` holds only the taken-out hook). The borrow only swaps the hook; the
+        // previous one (user code) is dropped after it ends, so its drop may re-enter the driver.
         let old = unsafe { (*self.0.get()).external.set(Some(Box::new(hook))) };
         drop(old);
     }
@@ -655,8 +655,10 @@ impl Inner {
 
     fn set_min_wait(&self, wait: Option<Duration>, batch: u32) -> io::Result<()> {
         // SAFETY: single-threaded driver state. No other reference to it is alive: the driver
-        // calls out only to wakers (which just queue tasks) and to the hook, which runs after the
-        // state is released (see `deliver`). `set_min_wait` only reads params and writes `cfg`.
+        // calls out to nothing under its borrow (wakers, discards and drops run after it, see
+        // `run_deferred` in `uring/mod.rs`, #1467; the hook runs after the state is released,
+        // see `deliver`), so this call from user code never overlaps one. `set_min_wait` only
+        // reads params and writes `cfg`.
         unsafe { (*self.0.get()).set_min_wait(wait, batch) }
     }
 
