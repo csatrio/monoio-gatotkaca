@@ -15,6 +15,8 @@
 //!
 //! [`Runtime::driver`]: crate::Runtime::driver
 
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 use std::{
     future::Future,
     io,
@@ -462,11 +464,14 @@ impl ExternalCqes {
         }
     }
 
-    fn set(&mut self, hook: Option<Box<dyn FnMut(u64, Cqe)>>) {
+    /// Install `hook` (or none) and return the previous one, for the caller to drop once it no
+    /// longer borrows the driver state (dropping user code may re-enter the driver).
+    #[must_use]
+    fn set(&mut self, hook: Option<Box<dyn FnMut(u64, Cqe)>>) -> Option<Box<dyn FnMut(u64, Cqe)>> {
         self.installed = hook.is_some();
-        self.hook = hook;
         self.epoch += 1;
         self.pending.clear();
+        std::mem::replace(&mut self.hook, hook)
     }
 }
 
@@ -474,7 +479,10 @@ impl ExternalCqes {
 /// state, so the hook is free to call back into the driver.
 pub(super) fn deliver(cell: &std::cell::UnsafeCell<UringInner>) {
     let (mut hook, epoch, mut batch) = {
-        // No other reference to the driver state is alive here.
+        // SAFETY: the driver state is a single-threaded `Rc<UnsafeCell<_>>`; the driver calls
+        // `deliver` after its last use of its own `&mut UringInner` (park/submit, after
+        // `drop_deferred`), so no other reference into the state is alive. This borrow ends with
+        // the block, before the hook runs; it calls out to nothing (the moved `Vec`s hold `Cqe`s).
         let ext = unsafe { &mut (*cell.get()).external };
         if ext.pending.is_empty() {
             return;
@@ -490,6 +498,9 @@ pub(super) fn deliver(cell: &std::cell::UnsafeCell<UringInner>) {
         hook(id, cqe);
     }
 
+    // SAFETY: as above; whatever the hook did with the driver ended when it returned. The writes
+    // below drop only the old `spare` (plain `Cqe`s) and, when the epoch is unchanged, the
+    // `None` left by `take`; a replaced hook is dropped after the last use of `ext`.
     let ext = unsafe { &mut (*cell.get()).external };
     ext.spare = batch;
     if ext.epoch == epoch {
@@ -627,23 +638,33 @@ impl Inner {
     }
 
     fn set_cqe_hook(&self, hook: impl FnMut(u64, Cqe) + 'static) {
-        // Not called from within the hook's own delivery: that only holds `&mut` to the hook.
-        unsafe { (*self.0.get()).external.set(Some(Box::new(hook))) }
+        // SAFETY: single-threaded driver state, and no reference into it is alive here: the
+        // driver calls out only to wakers (they just queue tasks) and runs the hook after
+        // releasing the state (`deliver` holds only the taken-out hook). The borrow only swaps
+        // the hook; the previous one (user code) is dropped after it ends, so its drop may
+        // re-enter the driver.
+        let old = unsafe { (*self.0.get()).external.set(Some(Box::new(hook))) };
+        drop(old);
     }
 
     fn clear_cqe_hook(&self) {
-        unsafe { (*self.0.get()).external.set(None) }
+        // SAFETY: as in `set_cqe_hook`; the previous hook is dropped after the borrow.
+        let old = unsafe { (*self.0.get()).external.set(None) };
+        drop(old);
     }
 
     fn set_min_wait(&self, wait: Option<Duration>, batch: u32) -> io::Result<()> {
-        // No other reference to the driver state is alive: the driver calls out only to wakers
-        // (which just queue tasks) and to the hook, which runs after the state is released (see
-        // `deliver`).
+        // SAFETY: single-threaded driver state. No other reference to it is alive: the driver
+        // calls out only to wakers (which just queue tasks) and to the hook, which runs after the
+        // state is released (see `deliver`). `set_min_wait` only reads params and writes `cfg`.
         unsafe { (*self.0.get()).set_min_wait(wait, batch) }
     }
 
     pub(super) fn with_ring<R>(&self, f: impl FnOnce(&mut IoUring) -> R) -> R {
-        // Caller guarantees exclusive, non re-entrant access, see `with_ring`.
+        // SAFETY: single-threaded driver state, not borrowed by the driver while user or crate
+        // code calls this (see `set_min_wait`). `f` must not re-enter the driver while it holds
+        // the `&mut IoUring`: the contract of the public `with_ring`s, and the crate's own
+        // callers only register/probe or push SQEs.
         f(unsafe { &mut (*self.0.get()).uring })
     }
 }

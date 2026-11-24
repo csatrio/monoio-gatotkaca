@@ -249,3 +249,35 @@ mod hook {
         assert_eq!(got.borrow()[0].0, 9);
     }
 }
+
+// The previous CQE hook is dropped after the driver state is released, so its drop may call back
+// into the driver. Before, the drop ran in place inside the borrow: the nested `clear_cqe_hook`
+// dropped the same hook a second time.
+#[monoio::test]
+async fn hook_drop_may_reenter_the_driver() {
+    use std::{cell::Cell, rc::Rc};
+
+    struct ClearOnDrop(Rc<Cell<u32>>);
+    impl Drop for ClearOnDrop {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+            monoio::uring::clear_cqe_hook();
+        }
+    }
+
+    let drops = Rc::new(Cell::new(0));
+    let guard = ClearOnDrop(drops.clone());
+    monoio::uring::set_cqe_hook(move |_, _| {
+        let _ = &guard;
+    });
+    monoio::uring::clear_cqe_hook();
+    assert_eq!(drops.get(), 1);
+
+    let guard = ClearOnDrop(drops.clone());
+    monoio::uring::set_cqe_hook(move |_, _| {
+        let _ = &guard;
+    });
+    monoio::uring::set_cqe_hook(|_, _| {});
+    assert_eq!(drops.get(), 2);
+    monoio::uring::clear_cqe_hook();
+}
