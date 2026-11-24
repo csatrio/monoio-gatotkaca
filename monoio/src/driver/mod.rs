@@ -106,7 +106,12 @@ scoped_thread_local!(pub(crate) static CURRENT: Inner);
 #[cfg(feature = "metrics")]
 #[cfg_attr(docsrs, doc(cfg(feature = "metrics")))]
 pub fn driver_stats() -> DriverStats {
-    CURRENT.with(|inner| unsafe { (*inner.0.get()).stats() })
+    CURRENT.with(|inner| {
+        // SAFETY: called by user code on the ring's thread, never from inside the driver (it calls
+        // out to nothing under its borrow, #1467), so no other reference into its state is
+        // alive. The borrow only reads the counters and ends with the statement.
+        unsafe { UringInner::borrow_mut(&inner.0) }.stats()
+    })
 }
 
 /// Reset the counters of the current thread's driver, see [`IoUringDriver::reset_stats`].
@@ -117,7 +122,11 @@ pub fn driver_stats() -> DriverStats {
 #[cfg(feature = "metrics")]
 #[cfg_attr(docsrs, doc(cfg(feature = "metrics")))]
 pub fn reset_driver_stats() {
-    CURRENT.with(|inner| unsafe { (*inner.0.get()).reset_stats() })
+    CURRENT.with(|inner| {
+        // SAFETY: as in `driver_stats`; the borrow only resets the counters and ends with the
+        // statement.
+        unsafe { UringInner::borrow_mut(&inner.0) }.reset_stats()
+    })
 }
 
 /// Zero-copy notifications seen by every io_uring driver of the process, see
@@ -157,8 +166,11 @@ pub(crate) fn drain_task_work() {
     }
     CURRENT.with(|inner| {
         // SAFETY: called by the runtime between task polls (`block_on`'s return path), on the
-        // ring's own thread (`CURRENT`); no borrow of the driver state is live there.
-        let uring = unsafe { &mut *inner.0.get() };
+        // ring's own thread (`CURRENT`); no borrow of the driver state is live there. Nothing
+        // under this borrow calls out of the driver: the drain enter publishes recycled buffer
+        // ring entries and enters the kernel, and reaps nothing (its CQEs wait for the next
+        // tick), so there is nothing for `run_deferred` either.
+        let mut uring = unsafe { UringInner::borrow_mut(&inner.0) };
         if uring.is_defer_taskrun() {
             let _ = uring.drain_enter();
         }

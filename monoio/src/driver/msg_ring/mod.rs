@@ -36,6 +36,7 @@ pub use self::event_channel::{
 use super::raw::{opcode, squeue, types};
 use super::{
     raw::{self, Cqe},
+    uring::UringInner,
     CURRENT,
 };
 
@@ -156,10 +157,10 @@ pub fn msg_ring_nowait(target: &RingHandle, id: u64, res: i32) -> io::Result<()>
         .flags(squeue::Flags::SKIP_SUCCESS)
         .user_data(NOWAIT_USER_DATA);
     CURRENT.with(|inner| {
-        // SAFETY: a plain read of a counter in the single-threaded driver state. The driver is
-        // not borrowed here (it calls out only to wakers, which just queue tasks, and to the
-        // hook after releasing its state), and no runtime code runs inside this closure.
-        let submitted = unsafe { (*inner.0.get()).sqes_consumed() };
+        // SAFETY: a plain read of a counter in the single-threaded driver state. Called from task
+        // code, never from inside the driver (it calls out to nothing under its borrow, #1467),
+        // so no other reference into its state is alive; the borrow ends with the statement.
+        let submitted = unsafe { UringInner::borrow_mut(&inner.0) }.sqes_consumed();
         let queued = inner.with_ring(|ring| {
             // SAFETY: the SQE points to no memory; its fd stays open (see the keepalive below).
             if unsafe { ring.submission().push(&sqe) }.is_err() {
