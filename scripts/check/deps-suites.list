@@ -21,7 +21,7 @@
 #
 # POLICY: the quinn-zc and h3-zc pins equal salvo's Cargo.lock at each shim tag (move them when salvo's lock moves).
 # The h3 pin, its quinn rev (patchrev|h3|quinn-zc) and min|h3 move together when salvo's pins move.
-# Next move: h3-zc 312674c (CZ-H3-PANIC), done by GK9-VERSION.
+# h3-zc moved to 312674c (CZ-H3-PANIC) by GK9-VERSION.
 # Pinned versions = what crates.io resolves for salvo today. Public repos over https, our forks over ssh.
 # Never pushed to; the runner only clones/fetches.
 
@@ -42,7 +42,7 @@ suite|tokio-tungstenite|git@github.com:csatrio/tokio-tungstenite-zc.git|8e56fd7c
 # csatrio/quinn-zc at salvo's shipped pin (salvo zc-v1.1.1-2 Cargo.lock); quinn + quinn-proto; runtime-tokio + rustls-ring only (no async-std/smol runtime features)
 suite|quinn|git@github.com:csatrio/quinn-zc.git|ea5a4e9cfbc4bc62ceddeb6148de7dc258be4123|.|-p quinn -p quinn-proto --no-default-features --features runtime-tokio,rustls-ring,log
 # csatrio/h3-zc at salvo's shipped pin (salvo zc-v1.1.1-2 Cargo.lock); h3's own tests run on h3-quinn + quinn + tokio; quinn, quinn-proto, quinn-udp resolve at quinn-zc ea5a4e9 (patchrev below), not the 1dd9d64 of h3-zc's own [patch]
-suite|h3|git@github.com:csatrio/h3-zc.git|fcb4fb6666afe0e00554b4f586f9ef9044ad12eb|.|-p h3 -p h3-quinn -p h3-datagram -p h3-webtransport
+suite|h3|git@github.com:csatrio/h3-zc.git|312674c60958838ec2915c5ab31e610ba4c58350|.|-p h3 -p h3-quinn -p h3-datagram -p h3-webtransport
 patchrev|h3|quinn-zc|ea5a4e9cfbc4bc62ceddeb6148de7dc258be4123
 
 # ---- recorded pass counts (check.sh --deps, SH-VALIDATE-DEPS, 2026-11-20, main 6919093 + this branch) ----
@@ -57,7 +57,7 @@ min|tokio-stream|184
 min|tokio-rustls|22
 min|tokio-tungstenite|8
 min|quinn|384
-min|h3|285
+min|h3|286
 
 # ---- skips (one per line; the reason is mandatory) ----
 
