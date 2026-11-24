@@ -176,9 +176,11 @@ unsafe impl crate::buf::IoBufMut for Buffer {
 ///
 /// When a `do_io` future is dropped with its read or write in flight, the buffer belongs to that
 /// io_uring op, and the driver keeps it until the CQE arrives. It cannot come back: the kernel
-/// may have read stream bytes into it, or written part of it to the socket. Both leave the TLS
-/// stream in an unknown state, so the stream is dead from then on. The kind is neither
-/// `WouldBlock` nor `Interrupted`, which callers would retry.
+/// may have read stream bytes into it, or written part of it to the socket. Both leave that
+/// direction of the TLS stream in an unknown state, so it fails from then on: every read after a
+/// cancelled read, and every write, flush or shutdown that reaches the lost write buffer (small
+/// coalesced writes may still return `Ok` until then). The other direction keeps working. The
+/// kind is neither `WouldBlock` nor `Interrupted`, which callers would retry.
 fn lost_buffer() -> io::Error {
     io::Error::other("TLS IO was cancelled mid-operation; the stream state is lost")
 }
