@@ -6,8 +6,10 @@
 //! notification (`IORING_CQE_F_NOTIF`) once the kernel no longer reads the buffer. A failed send
 //! posts only the first one, without `F_MORE`.
 //!
-//! The op keeps its socket only until the send result ([`OpAble::take_fd_guard`]): the bytes are
-//! in the socket's send queue then and the kernel is done with the file. The buffer stays until
+//! A dropped op, and one whose result [`SendZcFuture`] handed out, keeps its socket only until the
+//! send result ([`OpAble::take_fd_guard`]): the bytes are in the socket's send queue then and the
+//! kernel is done with the file (a future awaited to its end, which borrows the stream anyway,
+//! keeps it until the notification). The buffer stays until
 //! the notification, which comes once the peer acknowledged the bytes (or the socket dropped
 //! them). Holding the socket longer would let a peer that stops reading keep a socket the
 //! application dropped open for ever (no FIN, no orphan timeout), with the buffer (#1464).

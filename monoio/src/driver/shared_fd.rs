@@ -604,9 +604,11 @@ impl SharedFd {
 ///   - the future is dropped in flight: `Ref::drop_op` moves the data into the op slot
 ///     (`Lifecycle::Ignored`, or `IgnoredMore` for a zero-copy send), where it is dropped
 ///     when the final CQE arrives;
-///   - a zero-copy send gives up its guard earlier, at its send result (the first CQE,
-///     `OpAble::take_fd_guard`), and keeps only its buffer until the notification: the bytes
-///     are in the socket's send queue by then, so this is not early either;
+///   - a zero-copy send that was dropped, or whose result an early-result future
+///     (`SendZcFuture`) handed out, gives up its guard earlier, at its send result (the first
+///     CQE, `OpAble::take_fd_guard`), and keeps only its buffer until the notification: the
+///     bytes are in the socket's send queue by then, so this is not early either (a zero-copy
+///     future awaited to its end keeps the guard until the notification);
 ///   - a linked chain (`ChainOp`) keeps its data until the last CQE of the chain, a multishot
 ///     op (`MultishotOp`) until the CQE without `F_MORE`;
 ///   - the submit fails (the SQ stayed full): the kernel never saw the op, and the

@@ -623,7 +623,8 @@ impl Ref<'_, MaybeFdLifecycle> {
                     deferred: fd_guard.map(|guard| MaybeFdLifecycle {
                         lifecycle: Lifecycle::Ignored(meta, IgnoredData::new(guard)),
                     }),
-                    ..Completed::default()
+                    #[cfg(any(test, feature = "metrics"))]
+                    queued: None,
                 }
             }
             None => Completed {
@@ -1401,7 +1402,7 @@ mod tests {
     /// whether it is still alive). `PAD` words make it large enough to be boxed.
     struct FakeZc<const PAD: usize> {
         fd: Option<TxFd>,
-        buf: std::rc::Rc<()>,
+        _buf: std::rc::Rc<()>,
         _pad: [u64; PAD],
     }
 
@@ -1425,7 +1426,7 @@ mod tests {
         let fd = crate::driver::shared_fd::SharedFd::new_without_register(file.into_raw_fd());
         let data = FakeZc {
             fd: Some(TxFd::new(fd.clone())),
-            buf: buf.clone(),
+            _buf: buf.clone(),
             _pad: [0; PAD],
         };
         (fd, data)

@@ -33,6 +33,11 @@ impl<T: OpAble> OpAble for Timed<T> {
     fn uring_op(&mut self) -> io_uring::squeue::Entry {
         self.op.uring_op()
     }
+
+    #[inline]
+    fn take_fd_guard(&mut self) -> Option<crate::driver::shared_fd::TxFd> {
+        self.op.take_fd_guard()
+    }
 }
 
 impl<T: OpAble> Op<Timed<T>> {

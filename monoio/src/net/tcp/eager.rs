@@ -37,7 +37,9 @@ impl TcpStream {
     ///   halves included. While the count is not zero, the `try_*` calls return `WouldBlock`
     ///   and `send_eager` uses the ring. The count can be late, never early: an op whose
     ///   completion its task has not seen yet still counts, a dropped op counts until the
-    ///   kernel finished it, and a zero-copy send counts until the kernel released its buffer.
+    ///   kernel finished it, and a zero-copy send counts until its send result if its future was
+    ///   dropped or handed the result out early (`send_zc_early`, `write_bytes_zc`), else until
+    ///   the kernel released its buffer.
     /// - **Not counted:** SQEs you build yourself for the same socket ([`uring::submit`],
     ///   [`uring::submit_chain`], the CQE hook). Do not mix them with these calls.
     /// - **Size.** The direct call is wasted when the socket buffer is usually full: a bulk

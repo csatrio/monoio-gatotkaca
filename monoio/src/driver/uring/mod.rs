@@ -1830,8 +1830,9 @@ impl UringInner {
             return;
         }
         let fd_guard = {
-            // SAFETY: called from an op's drop, never while the driver state is borrowed (as
-            // every `this.get()` of the op entry points); the borrow ends with this block.
+            // SAFETY: called from the drop of an op's handle (`Op`, `ChainOp`, `drop_shared`),
+            // never while the driver state is borrowed (as every `this.get()` of the op entry
+            // points); the borrow ends with this block.
             let inner = unsafe { &mut *this.get() };
             let Some(lifecycle) = inner.ops.slab.get(index) else {
                 return;
