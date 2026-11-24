@@ -53,7 +53,11 @@ struct PendingBell {
 }
 
 impl Doorbells {
-    fn register(&mut self) -> u32 {
+    /// Register a bell. Called under the driver's borrow of its state: a waker left in the
+    /// reused slot (none is: `unregister` and `take_wakers` empty it) is handed out, for the
+    /// caller to drop once that borrow ended (#1479).
+    #[must_use]
+    fn register(&mut self) -> (u32, Option<Waker>) {
         let slot = match self.free_bells.pop() {
             Some(slot) => slot,
             None => {
@@ -61,28 +65,39 @@ impl Doorbells {
                 (self.bells.len() - 1) as u32
             }
         };
-        self.bells[slot as usize] = Bell {
-            live: true,
-            ..Bell::default()
-        };
-        slot
+        let old = std::mem::replace(
+            &mut self.bells[slot as usize],
+            Bell {
+                live: true,
+                ..Bell::default()
+            },
+        );
+        (slot, old.waker)
     }
 
-    fn unregister(&mut self, slot: u32) {
-        if let Some(bell) = self.bells.get_mut(slot as usize) {
-            *bell = Bell::default();
-            self.free_bells.push(slot);
-        }
+    /// Free the bell at `slot`, handing its waker out: called under the driver's borrow of its
+    /// state, so the caller drops it once that borrow ended (a waker's drop is code outside the
+    /// driver, which may call back into it, #1479).
+    #[must_use]
+    fn unregister(&mut self, slot: u32) -> Option<Waker> {
+        let bell = self.bells.get_mut(slot as usize)?;
+        let old = std::mem::take(bell);
+        self.free_bells.push(slot);
+        old.waker
     }
 
-    fn poll(&mut self, slot: u32, cx: &mut Context<'_>) -> Poll<()> {
+    /// `Ready` once the bell rang since the last `Ready`; otherwise the bell keeps `cx`'s waker.
+    /// Called under the driver's borrow of its state: a waker this replaces is moved to `retired`,
+    /// for the caller to drop once that borrow ended (#1479). Cloning `cx`'s waker is a vtable
+    /// call under the borrow, as in `UringInner::poll_op`.
+    fn poll(&mut self, slot: u32, cx: &mut Context<'_>, retired: &mut Option<Waker>) -> Poll<()> {
         let bell = &mut self.bells[slot as usize];
         if std::mem::take(&mut bell.rung) {
             return Poll::Ready(());
         }
         match &mut bell.waker {
             Some(w) if w.will_wake(cx.waker()) => {}
-            w => *w = Some(cx.waker().clone()),
+            w => *retired = w.replace(cx.waker().clone()),
         }
         Poll::Pending
     }
@@ -190,11 +205,14 @@ impl Doorbell {
     pub(crate) fn register() -> std::io::Result<Self> {
         let ring = super::msg_ring::ring_handle()?;
         CURRENT.with(|inner| {
-            // SAFETY: called from task code; the driver state is not borrowed.
-            let (slot, defer) = unsafe {
-                let uring = &mut *inner.0.get();
+            let ((slot, old), defer) = {
+                // SAFETY: called from task code, never from inside the driver, so no other
+                // reference into its state is alive. The borrow ends with this block: nothing under
+                // it calls out of the driver (a waker left in the slot is dropped after it).
+                let mut uring = unsafe { UringInner::borrow_mut(&inner.0) };
                 (uring.doorbells.register(), uring.is_defer_taskrun())
             };
+            drop(old);
             Ok(Self {
                 driver: inner.clone(),
                 addr: BellAddr {
@@ -213,8 +231,17 @@ impl Doorbell {
 
     /// `Ready` once the bell rang since the last `Ready`.
     pub(crate) fn poll(&self, cx: &mut Context<'_>) -> Poll<()> {
-        // SAFETY: called from task code; the driver state is not borrowed.
-        unsafe { (*self.driver.0.get()).doorbells.poll(self.addr.slot, cx) }
+        // A waker the bell replaces, dropped after the borrow (declared first: dropped last).
+        let mut retired = None;
+        // SAFETY: called from task code (a future's `poll`), never from inside the driver, so no
+        // other reference into its state is alive. Under the borrow only `cx`'s waker is cloned
+        // (a vtable call, as in `UringInner::poll_op`); a waker it replaces is moved to `retired`
+        // and dropped after the borrow (#1479).
+        let mut uring = unsafe { UringInner::borrow_mut(&self.driver.0) };
+        let res = uring.doorbells.poll(self.addr.slot, cx, &mut retired);
+        drop(uring);
+        drop(retired);
+        res
     }
 
     /// Whether this bell lives on the current runtime's ring.
@@ -225,8 +252,15 @@ impl Doorbell {
 
 impl Drop for Doorbell {
     fn drop(&mut self) {
-        // SAFETY: dropped from task code (the bell is `!Send` and never stored in the driver).
-        unsafe { (*self.driver.0.get()).doorbells.unregister(self.addr.slot) }
+        let waker = {
+            // SAFETY: dropped from task code (the bell is `!Send` and never stored in the driver),
+            // never from inside the driver, so no other reference into its state is alive. The
+            // borrow ends with this block: the bell's waker is only taken under it and dropped
+            // after it (#1479).
+            let mut uring = unsafe { UringInner::borrow_mut(&self.driver.0) };
+            uring.doorbells.unregister(self.addr.slot)
+        };
+        drop(waker);
     }
 }
 
