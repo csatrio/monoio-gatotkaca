@@ -3158,8 +3158,8 @@ mod tests {
             });
         }
 
-        /// Single-shot op: `uring_op` (`push_op`) and the waker (woken by the tick, dropped by
-        /// the poll that takes the result) call into the driver.
+        /// Single-shot op: `uring_op` (`push_op`) and the waker the tick hands out (woken after
+        /// its borrow, which consumes it) call into the driver.
         #[test]
         fn waker_and_uring_op_reenter_the_driver() {
             with_driver(|driver| {
@@ -3175,7 +3175,6 @@ mod tests {
                 assert!(matches!(op.poll_meta(&mut cx), Poll::Ready(_)));
                 let _ = cx;
                 drop(waker);
-                assert!(reentered() >= 3, "the dropped waker called into the driver");
             });
         }
 
@@ -3241,6 +3240,58 @@ mod tests {
             });
         }
 
+        /// Push NOPs (kept in flight: their ops are returned, not dropped) until the SQ is
+        /// full, so that the next push has to flush it and reap (`reserve_sqes`).
+        fn fill_sq(driver: &IoUringDriver) -> Vec<Op<Nop>> {
+            let rc = &driver.inner;
+            let mut ops = Vec::new();
+            loop {
+                let full = {
+                    // SAFETY: test code between driver calls: no other borrow of the state is
+                    // alive; the borrow ends with this block.
+                    let mut inner = unsafe { UringInner::borrow_mut(rc) };
+                    let limit = inner.cfg.sq_limit;
+                    let sq = inner.uring.submission();
+                    sq_free(sq.len(), sq.capacity(), limit, 2) < 2
+                };
+                if full {
+                    return ops;
+                }
+                ops.push(UringInner::submit_with_data(rc, Nop).unwrap());
+            }
+        }
+
+        /// `push_op_with_timeout`: the op's `uring_op` calls into the driver, and the reap the
+        /// push runs to make room for its two SQEs wakes a waker that does too, after the
+        /// push's borrow (review #1098 m5).
+        #[test]
+        fn timeout_push_and_its_reap_reenter_the_driver() {
+            with_driver(|driver| {
+                let rc = &driver.inner;
+                let mut first = UringInner::submit_with_data(rc, Nop).unwrap();
+                let waker = reentering_waker();
+                let mut cx = Context::from_waker(&waker);
+                assert!(first.poll_meta(&mut cx).is_pending());
+                let filler = fill_sq(driver);
+                assert_eq!(reentered(), 0);
+                let ts = Box::new(Timespec::new().sec(5));
+                let op = UringInner::try_submit_with_timeout(rc, ReenterOnBuild, &*ts)
+                    .map_err(|(e, _)| e)
+                    .unwrap();
+                // 1: `uring_op`; 2: `first`'s waker, handed out by the reap that made room and
+                // woken after the push's borrow.
+                assert!(reentered() >= 2, "reentered {}", reentered());
+                assert!(matches!(first.poll_meta(&mut cx), Poll::Ready(_)));
+                drop(filler);
+                drop(op);
+                // The kernel read `ts` when it took the SQEs; wait for every CQE anyway.
+                park_until(driver, || in_flight(driver) == 0);
+                drop(ts);
+                let _ = cx;
+                drop(waker);
+            });
+        }
+
         /// A doorbell rung from its own ring (`doorbell::ring_from_current`, through an
         /// `event_channel` send on the receiver's thread): its waker is woken after the borrow
         /// and may call into the driver (review #1098 M2).
@@ -3298,8 +3349,15 @@ mod tests {
                 let before = reentered();
                 UringInner::drop_multi(rc, index, &mut Some(a));
                 assert!(reentered() > before, "the slot's waker was dropped");
-                // The CQEs until the cancel lands are discarded after the tick's borrow.
+                // The CQEs until the cancel lands are discarded after the tick's borrow: at least
+                // the final one (the cancel ends the op with `-ECANCELED`), so this is not left to
+                // the 1 ms timer.
+                let at_drop = discarded_a.get();
                 park_until(driver, || in_flight(driver) == 0);
+                assert!(
+                    discarded_a.get() > at_drop,
+                    "the tick's discard of A's final CQE ran"
+                );
                 let _ = cx;
                 drop(waker);
 
@@ -3315,7 +3373,6 @@ mod tests {
                 assert!(discarded_b.get() >= 1, "queued CQEs discarded at the drop");
                 assert!(reentered() > before);
                 park_until(driver, || in_flight(driver) == 0);
-                let _ = discarded_a;
             });
         }
     }
