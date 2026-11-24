@@ -43,7 +43,7 @@ while [ $# -gt 0 ]; do
 done
 
 declare -a names=()
-declare -A url=() rev=() wdir=() targs=() skips=() minpass=()
+declare -A url=() rev=() wdir=() targs=() skips=() minpass=() lockpins=()
 while IFS='|' read -r kind a b c d e; do
   case "$kind" in
     ''|'#'*) ;;
@@ -54,6 +54,9 @@ while IFS='|' read -r kind a b c d e; do
     min)
       case "$b" in ''|*[!0-9]*) gk_fail "$LIST: min of '$a' is not a number: '$b'"; exit 2 ;; esac
       minpass[$a]="$b" ;;
+    lockpin)
+      if [ -z "$b" ] || [ -z "$c" ]; then gk_fail "$LIST: lockpin of '$a' needs <crate>|<version>"; exit 2; fi
+      lockpins[$a]+="$b $c"$'\n' ;;
     *) gk_fail "$LIST: unknown line kind '$kind'"; exit 2 ;;
   esac
 done < <(grep -v '^[[:space:]]*#' "$LIST" | grep -v '^[[:space:]]*$')
@@ -155,6 +158,16 @@ build_suite() { # name
     gk_fail "$n: one-tokio assertion: $(printf '%s' "$out" | tr '\n' ';')"
     res[$n]="FAIL one-tokio ($(printf '%s' "$out" | tr '\n' ' '))"; return 1
   fi
+
+  # lockpin| lines: hold a transitive dependency at the version the suite's tests were written for
+  # (the fresh resolve above floats it, e.g. hyper 1.13.0 breaks two hyper-util pr184 tests).
+  local lp_c lp_v
+  while read -r lp_c lp_v; do
+    [ -n "$lp_c" ] || continue
+    if ! (cd "$wd" && cargo "${cfg[@]}" update -p "$lp_c" --precise "$lp_v") >>"$LOG" 2>&1; then
+      gk_fail "$n: cannot pin $lp_c to $lp_v"; res[$n]="FAIL lockpin"; return 1
+    fi
+  done <<< "${lockpins[$n]:-}"
 
   # shellcheck disable=SC2206  # args are whitespace separated by definition
   local a=(${targs[$n]})
