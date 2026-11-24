@@ -15,7 +15,7 @@ use std::{
 
 use io_uring::{opcode, squeue, types, types::Timespec, EnterFlags, IoUring};
 pub(crate) use lifecycle::ZcFirst;
-use lifecycle::{DropMulti, MaybeFdLifecycle, SharedDiscard};
+use lifecycle::{DropMulti, MaybeFdLifecycle, MultiLeftovers, SharedDiscard};
 pub(crate) use lifecycle::{PreTake, Taken};
 
 use super::{
@@ -1997,9 +1997,12 @@ impl UringInner {
         index: usize,
         cx: &mut Context<'_>,
     ) -> Poll<CompletionMeta> {
+        // A waker the slot replaces, dropped after the borrow (declared first: dropped last).
+        let mut retired = None;
         // SAFETY: called from an op future's `poll`, task code, never from inside park/tick/reap,
-        // so no other reference into the driver state is alive; `poll_op` only clones the task's
-        // waker under the borrow.
+        // so no other reference into the driver state is alive. Under the borrow `poll_op` only
+        // clones the task's waker (a vtable call, unavoidable); a waker it replaces is moved to
+        // `retired` and dropped after the borrow (#1467).
         let mut inner = unsafe { Self::borrow_mut(this) };
         // `index` comes from an op future (`Op`, a chain or a send/recv op) that owns the slab
         // entry until its drop, so it is present; a stale index panics here instead of UB.
@@ -2008,7 +2011,10 @@ impl UringInner {
             .slab
             .get(index)
             .expect("poll_op: op index is not in the driver slab");
-        lifecycle.poll_op(cx)
+        let res = lifecycle.poll_op(cx, &mut retired);
+        drop(inner);
+        drop(retired);
+        res
     }
 
     pub(crate) fn drop_op<T: 'static>(
@@ -2034,12 +2040,12 @@ impl UringInner {
             // already finished
             return;
         }
-        let fd_guard = {
+        let (fd_guard, waker) = {
             // SAFETY: called from the drop of an op's handle (`Op`, `ChainOp`, `drop_shared`),
             // never while the driver state is borrowed (as every borrow of the op entry points);
             // the borrow ends with this block. `drop_op_with` moves `data` into the slot without
-            // dropping it, and a reap in `push_cancel` leaves its wakers and drops to
-            // `run_deferred` (#1467).
+            // dropping it and hands the slot's waker out (`Dropped::waker`, dropped below), and
+            // a reap in `push_cancel` leaves its wakers and drops to `run_deferred` (#1467).
             let mut inner = unsafe { Self::borrow_mut(this) };
             let Some(lifecycle) = inner.ops.slab.get(index) else {
                 return;
@@ -2056,12 +2062,14 @@ impl UringInner {
             if dropped.cancel && !_skip_cancel {
                 let _ = inner.push_cancel(index);
             }
-            dropped.fd_guard
+            (dropped.fd_guard, dropped.waker)
         };
         // A zero-copy send that has its result: the socket guard goes now (the buffer stays in
         // the slot until the notification). Dropped after the borrow above: the last handle of
         // a file closes it through the ring.
         drop(fd_guard);
+        // The waker the op's future had stored: its drop is code outside the driver.
+        drop(waker);
         run_deferred(this);
     }
 
@@ -2082,11 +2090,14 @@ impl UringInner {
         index: usize,
         cx: &mut Context<'_>,
     ) -> Poll<ZcFirst> {
+        let mut retired = None;
         // SAFETY: called from a zero-copy send's `poll`, task code, never from inside the driver,
-        // so no other reference into its state is alive; the slot only clones/replaces a waker.
+        // so no other reference into its state is alive. The slot only clones the task's waker
+        // under the borrow; a waker it no longer needs goes to `retired`, dropped after the
+        // borrow (#1467).
         let mut inner = unsafe { Self::borrow_mut(this) };
-        match inner.ops.slab.get(index) {
-            Some(slot) => slot.poll_zc_first(cx),
+        let res = match inner.ops.slab.get(index) {
+            Some(slot) => slot.poll_zc_first(cx, &mut retired),
             // Not reachable: the slot lives until the notification was seen.
             None => Poll::Ready(ZcFirst {
                 meta: CompletionMeta {
@@ -2095,7 +2106,10 @@ impl UringInner {
                 },
                 done: true,
             }),
-        }
+        };
+        drop(inner);
+        drop(retired);
+        res
     }
 
     /// Two-step zero-copy send: ready once the notification CQE arrived, see
@@ -2105,14 +2119,19 @@ impl UringInner {
         index: usize,
         cx: &mut Context<'_>,
     ) -> Poll<()> {
+        let mut retired = None;
         // SAFETY: called from a zero-copy send's `poll`, task code, never from inside the driver,
-        // so no other reference into its state is alive; the slot only stores a waker or frees
-        // itself.
+        // so no other reference into its state is alive. The slot only stores a clone of the
+        // task's waker (a replaced one goes to `retired`, dropped after the borrow, #1467) or
+        // frees itself (holding no waker or op data then).
         let mut inner = unsafe { Self::borrow_mut(this) };
-        match inner.ops.slab.get(index) {
-            Some(slot) => slot.poll_zc_notif(cx),
+        let res = match inner.ops.slab.get(index) {
+            Some(slot) => slot.poll_zc_notif(cx, &mut retired),
             None => Poll::Ready(()),
-        }
+        };
+        drop(inner);
+        drop(retired);
+        res
     }
 
     /// Two-step zero-copy send: whether the notification arrived, see `Ref::zc_released`.
@@ -2220,14 +2239,20 @@ impl UringInner {
         index: usize,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Cqe>> {
+        let mut retired = MultiLeftovers::default();
         // SAFETY: called from a multishot handle's `poll`, task code, never from inside the driver,
         // so no other reference into its state is alive. Under the borrow the slot pops a CQE,
-        // stores a waker, or frees itself (no op data: the handle keeps that).
+        // stores a clone of the task's waker, or frees itself (no op data: the handle keeps
+        // that); a replaced waker and a freed slot go to `retired`, dropped after the borrow
+        // (#1467).
         let mut inner = unsafe { Self::borrow_mut(this) };
-        match inner.ops.slab.get(index) {
-            Some(slot) => slot.poll_multi(cx),
+        let res = match inner.ops.slab.get(index) {
+            Some(slot) => slot.poll_multi(cx, &mut retired),
             None => Poll::Ready(None),
-        }
+        };
+        drop(inner);
+        drop(retired);
+        res
     }
 
     /// [`poll_multi`](Self::poll_multi) with the buffers taken at reap time, see
@@ -2237,13 +2262,17 @@ impl UringInner {
         index: usize,
         cx: &mut Context<'_>,
     ) -> Poll<Option<(Cqe, Option<lifecycle::Taken>)>> {
+        let mut retired = MultiLeftovers::default();
         // SAFETY: as in `poll_multi`: task code, no other reference into the driver state is alive.
-        // Freeing the slot drops what is left in it (no op data: the handle keeps that).
+        // A replaced waker and a freed slot go to `retired`, dropped after the borrow (#1467).
         let mut inner = unsafe { Self::borrow_mut(this) };
-        match inner.ops.slab.get(index) {
-            Some(slot) => slot.poll_multi_taken(cx),
+        let res = match inner.ops.slab.get(index) {
+            Some(slot) => slot.poll_multi_taken(cx, &mut retired),
             None => Poll::Ready(None),
-        }
+        };
+        drop(inner);
+        drop(retired);
+        res
     }
 
     /// Take the provided buffers of the CQEs of the multishot op at `index` at reap time, see
@@ -3073,8 +3102,8 @@ mod tests {
 
         /// A waker that calls into the driver when it is woken and when it is dropped.
         fn reentering_waker() -> Waker {
-            // A `static`: one address, so `will_wake` holds for clones (a replaced waker would
-            // be dropped under the poll's borrow, which this test does not cover).
+            // A `static`: one address, so `will_wake` holds for clones (a waker that does not
+            // match, which the slot replaces, is covered by `repolled_*`).
             static VTABLE: RawWakerVTable = RawWakerVTable::new(
                 |_| RawWaker::new(std::ptr::null(), &VTABLE),
                 |_| reenter(),
@@ -3137,6 +3166,68 @@ mod tests {
                 let _ = cx;
                 drop(waker);
                 assert!(reentered() >= 3, "the dropped waker called into the driver");
+            });
+        }
+
+        /// A dropped op whose future had stored a waker: `drop_op_with` hands the waker out and
+        /// drops it after the borrow (review #1098 M1, case a).
+        #[test]
+        fn dropped_op_drops_its_waker_after_the_borrow() {
+            with_driver(|driver| {
+                let mut op = UringInner::submit_with_data(&driver.inner, Nop).unwrap();
+                let waker = reentering_waker();
+                let mut cx = Context::from_waker(&waker);
+                assert!(op.poll_meta(&mut cx).is_pending());
+                let before = reentered();
+                // `Waiting(waker)` -> `Ignored`: the stored clone is dropped after the borrow.
+                drop(op);
+                assert!(reentered() > before, "the stored waker was dropped");
+                let _ = cx;
+                drop(waker);
+            });
+        }
+
+        /// An op polled again with another waker: the replaced waker is dropped after the poll's
+        /// borrow (review #1098 M1, case b).
+        #[test]
+        fn repolled_op_drops_the_replaced_waker_after_the_borrow() {
+            with_driver(|driver| {
+                let mut op = UringInner::submit_with_data(&driver.inner, Nop).unwrap();
+                let waker = reentering_waker();
+                let mut cx = Context::from_waker(&waker);
+                assert!(op.poll_meta(&mut cx).is_pending());
+                let before = reentered();
+                let mut other = Context::from_waker(Waker::noop());
+                assert!(op.poll_meta(&mut other).is_pending());
+                assert!(reentered() > before, "the replaced waker was dropped");
+                park_until(driver, || {
+                    matches!(op.poll_meta(&mut other), Poll::Ready(_))
+                });
+                let _ = cx;
+                drop(waker);
+            });
+        }
+
+        /// A multishot op polled again with another waker: the replaced waker is dropped after
+        /// the poll's borrow (review #1098 M1, `poll_multi`).
+        #[test]
+        fn repolled_multishot_drops_the_replaced_waker_after_the_borrow() {
+            with_driver(|driver| {
+                let rc = &driver.inner;
+                let discarded = Rc::new(Cell::new(0));
+                let mut t = Ticker::new(&discarded);
+                let index = UringInner::submit_index(rc, &mut t).unwrap();
+                let waker = reentering_waker();
+                let mut cx = Context::from_waker(&waker);
+                assert!(UringInner::poll_multi(rc, index, &mut cx).is_pending());
+                let before = reentered();
+                let mut other = Context::from_waker(Waker::noop());
+                assert!(UringInner::poll_multi(rc, index, &mut other).is_pending());
+                assert!(reentered() > before, "the replaced waker was dropped");
+                UringInner::drop_multi(rc, index, &mut Some(t));
+                park_until(driver, || in_flight(driver) == 0);
+                let _ = cx;
+                drop(waker);
             });
         }
 

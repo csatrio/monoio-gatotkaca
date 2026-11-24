@@ -286,6 +286,10 @@ pub(crate) struct Dropped {
     /// ([`IgnoredData::take_fd_guard`]): for the caller to drop once it no longer borrows the
     /// driver state.
     pub(crate) fd_guard: Option<TxFd>,
+    /// The waker the op's future had stored. Dropping a waker runs its vtable's `drop`, code
+    /// outside the driver that may call back into it, so it is handed out for the caller to
+    /// drop once it no longer borrows the driver state (#1467).
+    pub(crate) waker: Option<Waker>,
     /// The op data was kept in the slot: `Some(true)` inline, `Some(false)` boxed. Only for
     /// the `ignored_*` counters (and tests).
     #[cfg(any(test, feature = "metrics"))]
@@ -733,9 +737,17 @@ impl Ref<'_, MaybeFdLifecycle> {
     /// of a jump table and nothing that needs more than a scratch register or two; the other
     /// states are out of line ([`poll_op_slow`](Self::poll_op_slow)), so that the common polls
     /// do not pay for their register saves.
+    ///
+    /// A waker the slot no longer needs (replaced by the one of `cx`) is moved to `retired`, not
+    /// dropped: its drop is code outside the driver, which the caller runs once it released the
+    /// driver state (#1467).
     #[allow(clippy::needless_pass_by_ref_mut)]
     #[inline]
-    pub(crate) fn poll_op(mut self, cx: &mut Context<'_>) -> Poll<CompletionMeta> {
+    pub(crate) fn poll_op(
+        mut self,
+        cx: &mut Context<'_>,
+        retired: &mut Option<Waker>,
+    ) -> Poll<CompletionMeta> {
         let slot: *mut Lifecycle = &mut self.lifecycle;
         // SAFETY: `slot` points to the live state of this occupied slot; the borrow of the
         // match ends before the `Submitted` arm overwrites the state.
@@ -768,13 +780,13 @@ impl Ref<'_, MaybeFdLifecycle> {
             _ => {
                 let (slab, key) = self.into_parts();
                 // SAFETY: `key` is the occupied slot of the `Ref` just taken apart.
-                unsafe { Self::poll_op_slow(slab, key, cx) }
+                unsafe { Self::poll_op_slow(slab, key, cx, retired) }
             }
         }
     }
 
-    /// [`poll_op`](Self::poll_op) for the states it leaves out: a new waker, the states of a
-    /// zero-copy send, and the states an `Op` is never polled in.
+    /// [`poll_op`](Self::poll_op) for the states it leaves out: a new waker (the old one goes
+    /// to `retired`), the states of a zero-copy send, and the states an `Op` is never polled in.
     ///
     /// # Safety
     /// The slot of `key` must be occupied.
@@ -783,6 +795,7 @@ impl Ref<'_, MaybeFdLifecycle> {
         slab: &mut Slab<MaybeFdLifecycle>,
         key: usize,
         cx: &mut Context<'_>,
+        retired: &mut Option<Waker>,
     ) -> Poll<CompletionMeta> {
         // SAFETY: the slot is occupied (caller).
         let mut this = unsafe { slab.get_unchecked(key) };
@@ -795,7 +808,7 @@ impl Ref<'_, MaybeFdLifecycle> {
             }
             Lifecycle::Waiting(_, waker) | Lifecycle::WaitingMore(_, waker, _, _) => {
                 if !waker.will_wake(cx.waker()) {
-                    *waker = cx.waker().clone();
+                    *retired = Some(std::mem::replace(waker, cx.waker().clone()));
                 }
                 Poll::Pending
             }
@@ -869,9 +882,14 @@ impl Ref<'_, MaybeFdLifecycle> {
         let meta = self.lifecycle.meta();
         let ref_mut = &mut self.lifecycle;
         let mut fd_guard = None;
+        let mut waker = None;
         let cancel = match ref_mut {
+            // The waker of the old state is handed out (`Dropped::waker`), not dropped here.
             Lifecycle::Submitted(_) | Lifecycle::Waiting(..) | Lifecycle::WaitingFirst(..) => {
-                *ref_mut = Lifecycle::Ignored(meta, keep(data));
+                match std::mem::replace(ref_mut, Lifecycle::Ignored(meta, keep(data))) {
+                    Lifecycle::Waiting(_, w) | Lifecycle::WaitingFirst(_, w) => waker = Some(w),
+                    _ => {}
+                }
                 true
             }
             // Zero-copy: the send is done, only the notification (the kernel releasing the
@@ -883,7 +901,12 @@ impl Ref<'_, MaybeFdLifecycle> {
             | Lifecycle::AwaitNotif(..) => {
                 let mut kept = keep(data);
                 fd_guard = kept.take_fd_guard();
-                *ref_mut = Lifecycle::IgnoredMore(meta, kept);
+                match std::mem::replace(ref_mut, Lifecycle::IgnoredMore(meta, kept)) {
+                    Lifecycle::WaitingMore(_, w, ..) | Lifecycle::AwaitNotif(_, Some(w)) => {
+                        waker = Some(w)
+                    }
+                    _ => {}
+                }
                 false
             }
             Lifecycle::Completed(..) | Lifecycle::Notified(_) => {
@@ -896,6 +919,7 @@ impl Ref<'_, MaybeFdLifecycle> {
         Dropped {
             cancel,
             fd_guard,
+            waker,
             #[cfg(any(test, feature = "metrics"))]
             kept_inline,
         }
@@ -904,25 +928,36 @@ impl Ref<'_, MaybeFdLifecycle> {
     /// Two-step zero-copy send: the result of the first CQE. When the notification is still to
     /// come, the slot stays (owning nothing: the caller keeps the data) until
     /// [`poll_zc_notif`](Self::poll_zc_notif) saw it; when it is not (`done`), the slot is freed.
-    pub(crate) fn poll_zc_first(mut self, cx: &mut Context<'_>) -> Poll<ZcFirst> {
+    /// A waker the slot no longer needs goes to `retired`, as in [`poll_op`](Self::poll_op).
+    pub(crate) fn poll_zc_first(
+        mut self,
+        cx: &mut Context<'_>,
+        retired: &mut Option<Waker>,
+    ) -> Poll<ZcFirst> {
         let meta = self.lifecycle.meta();
         let ref_mut = &mut self.lifecycle;
         match ref_mut {
             Lifecycle::WaitingFirst(_, waker) => {
                 if !waker.will_wake(cx.waker()) {
-                    *waker = cx.waker().clone();
+                    *retired = Some(std::mem::replace(waker, cx.waker().clone()));
                 }
                 return Poll::Pending;
             }
             Lifecycle::Submitted(_) | Lifecycle::Waiting(..) => {
-                *ref_mut = Lifecycle::WaitingFirst(meta, cx.waker().clone());
+                let new = Lifecycle::WaitingFirst(meta, cx.waker().clone());
+                if let Lifecycle::Waiting(_, old) = std::mem::replace(ref_mut, new) {
+                    *retired = Some(old);
+                }
                 return Poll::Pending;
             }
             Lifecycle::CompletedMore(..) | Lifecycle::WaitingMore(..) => {
                 let (result, flags) =
                     match std::mem::replace(ref_mut, Lifecycle::AwaitNotif(meta, None)) {
-                        Lifecycle::CompletedMore(_, result, flags)
-                        | Lifecycle::WaitingMore(_, _, result, flags) => (result, flags),
+                        Lifecycle::CompletedMore(_, result, flags) => (result, flags),
+                        Lifecycle::WaitingMore(_, old, result, flags) => {
+                            *retired = Some(old);
+                            (result, flags)
+                        }
                         _ => unreachable!(),
                     };
                 return Poll::Ready(ZcFirst {
@@ -952,13 +987,18 @@ impl Ref<'_, MaybeFdLifecycle> {
     }
 
     /// Two-step zero-copy send, after [`poll_zc_first`](Self::poll_zc_first): ready (and the
-    /// slot freed) once the notification CQE arrived.
-    pub(crate) fn poll_zc_notif(mut self, cx: &mut Context<'_>) -> Poll<()> {
+    /// slot freed) once the notification CQE arrived. A replaced waker goes to `retired`, as in
+    /// [`poll_op`](Self::poll_op).
+    pub(crate) fn poll_zc_notif(
+        mut self,
+        cx: &mut Context<'_>,
+        retired: &mut Option<Waker>,
+    ) -> Poll<()> {
         match &mut self.lifecycle {
             Lifecycle::AwaitNotif(_, waker) => {
                 match waker {
                     Some(w) if w.will_wake(cx.waker()) => {}
-                    _ => *waker = Some(cx.waker().clone()),
+                    _ => *retired = waker.replace(cx.waker().clone()),
                 }
                 Poll::Pending
             }
@@ -981,8 +1021,16 @@ impl Ref<'_, MaybeFdLifecycle> {
 
     /// Next CQE of a multishot op. `Ready(None)` once the final CQE was taken. Taking the final
     /// CQE frees the slot.
-    pub(crate) fn poll_multi(self, cx: &mut Context<'_>) -> Poll<Option<Cqe>> {
-        self.poll_multi_taken(cx)
+    ///
+    /// A replaced waker and a freed slot (with its waker and `PreTake` ring handle) go to
+    /// `retired`, not dropped here: dropping them may call back into the driver, so the caller
+    /// drops `retired` once it released the driver state (#1467).
+    pub(crate) fn poll_multi(
+        self,
+        cx: &mut Context<'_>,
+        retired: &mut MultiLeftovers,
+    ) -> Poll<Option<Cqe>> {
+        self.poll_multi_taken(cx, retired)
             .map(|next| next.map(|(cqe, _)| cqe))
     }
 
@@ -991,6 +1039,7 @@ impl Ref<'_, MaybeFdLifecycle> {
     pub(crate) fn poll_multi_taken(
         mut self,
         cx: &mut Context<'_>,
+        retired: &mut MultiLeftovers,
     ) -> Poll<Option<(Cqe, Option<Taken>)>> {
         let Lifecycle::Multi(_, state) = &mut self.lifecycle else {
             return Poll::Ready(None);
@@ -998,17 +1047,17 @@ impl Ref<'_, MaybeFdLifecycle> {
         if let Some(cqe) = state.queue.pop_front() {
             let taken = state.taken.pop_front();
             if !cqe.more() {
-                self.remove();
+                retired.slot = Some(self.remove());
             }
             return Poll::Ready(Some((cqe, taken)));
         }
         if state.finished {
-            self.remove();
+            retired.slot = Some(self.remove());
             return Poll::Ready(None);
         }
         match &state.waker {
             Some(waker) if waker.will_wake(cx.waker()) => {}
-            _ => state.waker = Some(cx.waker().clone()),
+            _ => retired.waker = state.waker.replace(cx.waker().clone()),
         }
         Poll::Pending
     }
@@ -1248,7 +1297,7 @@ mod tests {
         let (waker, _flag) = flag_waker();
         let mut cx = Context::from_waker(&waker);
         let r = slab.get(key).unwrap();
-        match r.poll_op(&mut cx) {
+        match r.poll_op(&mut cx, &mut None) {
             Poll::Ready(meta) => {
                 assert_eq!(meta.result.unwrap().into_inner(), 42);
                 // MORE flag should be cleared
@@ -1270,7 +1319,7 @@ mod tests {
 
         // First poll: Submitted → Waiting
         let r = slab.get(key).unwrap();
-        assert!(r.poll_op(&mut cx).is_pending());
+        assert!(r.poll_op(&mut cx, &mut None).is_pending());
 
         // First CQE with MORE: Waiting → WaitingMore (should NOT wake)
         woken.store(false, Ordering::SeqCst);
@@ -1280,7 +1329,7 @@ mod tests {
 
         // Poll again: WaitingMore → still Pending
         let r = slab.get(key).unwrap();
-        assert!(r.poll_op(&mut cx).is_pending());
+        assert!(r.poll_op(&mut cx, &mut None).is_pending());
 
         // Notification CQE: WaitingMore → Completed, wakes
         woken.store(false, Ordering::SeqCst);
@@ -1290,7 +1339,7 @@ mod tests {
 
         // Final poll: Completed → Ready
         let r = slab.get(key).unwrap();
-        match r.poll_op(&mut cx) {
+        match r.poll_op(&mut cx, &mut None) {
             Poll::Ready(meta) => {
                 assert_eq!(meta.result.unwrap().into_inner(), 100);
                 assert_eq!(meta.flags & IORING_CQE_F_MORE, 0);
@@ -1338,7 +1387,7 @@ mod tests {
 
         // Poll: Submitted → Waiting
         let r = slab.get(key).unwrap();
-        assert!(r.poll_op(&mut cx).is_pending());
+        assert!(r.poll_op(&mut cx, &mut None).is_pending());
 
         // First CQE with MORE: Waiting → WaitingMore
         let r = slab.get(key).unwrap();
@@ -1374,7 +1423,7 @@ mod tests {
         let (waker, _flag) = flag_waker();
         let mut cx = Context::from_waker(&waker);
         let r = slab.get(key).unwrap();
-        match r.poll_op(&mut cx) {
+        match r.poll_op(&mut cx, &mut None) {
             Poll::Ready(meta) => {
                 assert_eq!(meta.result.unwrap().into_inner(), 7);
                 assert_eq!(meta.flags, 0);
@@ -1394,7 +1443,7 @@ mod tests {
 
         // Poll: Submitted → Waiting
         let r = slab.get(key).unwrap();
-        assert!(r.poll_op(&mut cx).is_pending());
+        assert!(r.poll_op(&mut cx, &mut None).is_pending());
 
         // Complete: Waiting → Completed, wakes
         woken.store(false, Ordering::SeqCst);
@@ -1404,7 +1453,7 @@ mod tests {
 
         // Poll: Completed → Ready
         let r = slab.get(key).unwrap();
-        match r.poll_op(&mut cx) {
+        match r.poll_op(&mut cx, &mut None) {
             Poll::Ready(meta) => {
                 assert_eq!(meta.result.unwrap().into_inner(), 99);
             }
@@ -1427,7 +1476,7 @@ mod tests {
         slab.get(key).unwrap().complete_run(5, IORING_CQE_F_NOTIF);
         let (waker, _flag) = flag_waker();
         let mut cx = Context::from_waker(&waker);
-        match slab.get(key).unwrap().poll_op(&mut cx) {
+        match slab.get(key).unwrap().poll_op(&mut cx, &mut None) {
             Poll::Ready(meta) => assert_eq!(meta.result.unwrap().into_inner(), 1),
             Poll::Pending => panic!("expected Ready"),
         }
@@ -1438,7 +1487,7 @@ mod tests {
         slab.get(key)
             .unwrap()
             .complete_run(-libc::EINVAL, IORING_CQE_F_NOTIF);
-        match slab.get(key).unwrap().poll_op(&mut cx) {
+        match slab.get(key).unwrap().poll_op(&mut cx, &mut None) {
             Poll::Ready(meta) => assert!(meta.result.is_err()),
             Poll::Pending => panic!("expected Ready"),
         }
@@ -1472,10 +1521,14 @@ mod tests {
         let (waker, woken) = flag_waker();
         let mut cx = Context::from_waker(&waker);
 
-        assert!(slab.get(key).unwrap().poll_zc_first(&mut cx).is_pending());
+        assert!(slab
+            .get(key)
+            .unwrap()
+            .poll_zc_first(&mut cx, &mut None)
+            .is_pending());
         slab.get(key).unwrap().complete_run(42, IORING_CQE_F_MORE);
         assert!(woken.swap(false, Ordering::SeqCst), "the result wakes");
-        match slab.get(key).unwrap().poll_zc_first(&mut cx) {
+        match slab.get(key).unwrap().poll_zc_first(&mut cx, &mut None) {
             Poll::Ready(first) => {
                 assert_eq!(first.meta.result.unwrap().into_inner(), 42);
                 assert!(!first.done);
@@ -1483,14 +1536,22 @@ mod tests {
             Poll::Pending => panic!("expected the result"),
         }
         assert!(!slab.get(key).unwrap().zc_released());
-        assert!(slab.get(key).unwrap().poll_zc_notif(&mut cx).is_pending());
+        assert!(slab
+            .get(key)
+            .unwrap()
+            .poll_zc_notif(&mut cx, &mut None)
+            .is_pending());
         // A stray F_MORE CQE changes nothing.
         slab.get(key).unwrap().complete_run(0, IORING_CQE_F_MORE);
         assert!(!woken.load(Ordering::SeqCst));
         slab.get(key).unwrap().complete_run(0, IORING_CQE_F_NOTIF);
         assert!(woken.load(Ordering::SeqCst), "the notification wakes");
         assert!(slab.get(key).unwrap().zc_released());
-        assert!(slab.get(key).unwrap().poll_zc_notif(&mut cx).is_ready());
+        assert!(slab
+            .get(key)
+            .unwrap()
+            .poll_zc_notif(&mut cx, &mut None)
+            .is_ready());
         assert!(slab.get(key).is_none());
     }
 
@@ -1505,7 +1566,7 @@ mod tests {
         let key = insert_zc(&mut slab);
         slab.get(key).unwrap().complete_run(7, IORING_CQE_F_MORE);
         slab.get(key).unwrap().complete_run(0, IORING_CQE_F_NOTIF);
-        match slab.get(key).unwrap().poll_zc_first(&mut cx) {
+        match slab.get(key).unwrap().poll_zc_first(&mut cx, &mut None) {
             Poll::Ready(first) => {
                 assert_eq!(first.meta.result.unwrap().into_inner(), 7);
                 assert!(first.done);
@@ -1515,9 +1576,13 @@ mod tests {
         assert!(slab.get(key).is_none());
 
         let key = insert_zc(&mut slab);
-        assert!(slab.get(key).unwrap().poll_zc_first(&mut cx).is_pending());
+        assert!(slab
+            .get(key)
+            .unwrap()
+            .poll_zc_first(&mut cx, &mut None)
+            .is_pending());
         slab.get(key).unwrap().complete_run(-libc::EPIPE, 0);
-        match slab.get(key).unwrap().poll_zc_first(&mut cx) {
+        match slab.get(key).unwrap().poll_zc_first(&mut cx, &mut None) {
             Poll::Ready(first) => {
                 assert_eq!(
                     first.meta.result.unwrap_err().raw_os_error(),
@@ -1543,7 +1608,11 @@ mod tests {
         // Dropped while waiting for the notification.
         let key = insert_zc(&mut slab);
         slab.get(key).unwrap().complete_run(1, IORING_CQE_F_MORE);
-        assert!(slab.get(key).unwrap().poll_zc_first(&mut cx).is_ready());
+        assert!(slab
+            .get(key)
+            .unwrap()
+            .poll_zc_first(&mut cx, &mut None)
+            .is_ready());
         let mut data = Some(count.clone());
         let dropped = slab.get(key).unwrap().drop_op(&mut data);
         assert!(!dropped.cancel);
@@ -1557,7 +1626,11 @@ mod tests {
         // Dropped after the notification.
         let key = insert_zc(&mut slab);
         slab.get(key).unwrap().complete_run(1, IORING_CQE_F_MORE);
-        assert!(slab.get(key).unwrap().poll_zc_first(&mut cx).is_ready());
+        assert!(slab
+            .get(key)
+            .unwrap()
+            .poll_zc_first(&mut cx, &mut None)
+            .is_ready());
         slab.get(key).unwrap().complete_run(0, IORING_CQE_F_NOTIF);
         let mut data = Some(count.clone());
         let dropped = slab.get(key).unwrap().drop_op(&mut data);
@@ -1567,7 +1640,11 @@ mod tests {
 
         // Dropped before the result.
         let key = insert_zc(&mut slab);
-        assert!(slab.get(key).unwrap().poll_zc_first(&mut cx).is_pending());
+        assert!(slab
+            .get(key)
+            .unwrap()
+            .poll_zc_first(&mut cx, &mut None)
+            .is_pending());
         let dropped = slab.get(key).unwrap().drop_op(&mut data);
         assert!(dropped.cancel);
         slab.get(key).unwrap().complete_run(-libc::ECANCELED, 0);
@@ -1700,9 +1777,17 @@ mod tests {
         // Two-step path: the future took the guard at the result; the drop finds none.
         let (fd, mut data) = fake_zc::<0>(&buf);
         let key = insert_zc(&mut slab);
-        assert!(slab.get(key).unwrap().poll_zc_first(&mut cx).is_pending());
+        assert!(slab
+            .get(key)
+            .unwrap()
+            .poll_zc_first(&mut cx, &mut None)
+            .is_pending());
         drop(slab.get(key).unwrap().complete_run(5, IORING_CQE_F_MORE));
-        assert!(slab.get(key).unwrap().poll_zc_first(&mut cx).is_ready());
+        assert!(slab
+            .get(key)
+            .unwrap()
+            .poll_zc_first(&mut cx, &mut None)
+            .is_ready());
         drop(data.take_fd_guard());
         assert!(fd.can_send_now());
         let mut data = Some(data);
@@ -1838,11 +1923,19 @@ mod tests {
         let mut slab = Slab::new();
         let key = slab.insert(MaybeFdLifecycle::new(true, OpKind::Single));
         check(&mut slab, key, OpKind::Single);
-        assert!(slab.get(key).unwrap().poll_op(&mut cx).is_pending());
+        assert!(slab
+            .get(key)
+            .unwrap()
+            .poll_op(&mut cx, &mut None)
+            .is_pending());
         check(&mut slab, key, OpKind::Single);
         slab.get(key).unwrap().complete_run(-libc::EINVAL, 0);
         check(&mut slab, key, OpKind::Single);
-        assert!(slab.get(key).unwrap().poll_op(&mut cx).is_ready());
+        assert!(slab
+            .get(key)
+            .unwrap()
+            .poll_op(&mut cx, &mut None)
+            .is_ready());
 
         // Submitted -> Ignored -> removed with the final CQE.
         let key = slab.insert(MaybeFdLifecycle::new(true, OpKind::Single));
@@ -1857,20 +1950,32 @@ mod tests {
 
         // Zero-copy: WaitingFirst -> CompletedMore -> AwaitNotif -> Notified.
         let key = slab.insert(MaybeFdLifecycle::new(true, OpKind::ZeroCopy));
-        assert!(slab.get(key).unwrap().poll_zc_first(&mut cx).is_pending());
+        assert!(slab
+            .get(key)
+            .unwrap()
+            .poll_zc_first(&mut cx, &mut None)
+            .is_pending());
         check(&mut slab, key, OpKind::ZeroCopy);
         slab.get(key)
             .unwrap()
             .complete_run(-libc::EINVAL, IORING_CQE_F_MORE);
         check(&mut slab, key, OpKind::ZeroCopy);
-        assert!(slab.get(key).unwrap().poll_zc_first(&mut cx).is_ready());
+        assert!(slab
+            .get(key)
+            .unwrap()
+            .poll_zc_first(&mut cx, &mut None)
+            .is_ready());
         check(&mut slab, key, OpKind::ZeroCopy);
         // An error value: a notification result of 0 for this fd op would become fd 0.
         slab.get(key)
             .unwrap()
             .complete_run(-libc::EINVAL, IORING_CQE_F_NOTIF);
         check(&mut slab, key, OpKind::ZeroCopy);
-        assert!(slab.get(key).unwrap().poll_zc_notif(&mut cx).is_ready());
+        assert!(slab
+            .get(key)
+            .unwrap()
+            .poll_zc_notif(&mut cx, &mut None)
+            .is_ready());
 
         // Multishot.
         let key = slab.insert(MaybeFdLifecycle::new(true, OpKind::Multishot));
@@ -1892,27 +1997,39 @@ mod tests {
         assert!(slab.get(key).unwrap().take_waker().is_none());
 
         // Waiting -> (take) -> final CQE: nobody woken, result kept.
-        assert!(slab.get(key).unwrap().poll_op(&mut cx).is_pending());
+        assert!(slab
+            .get(key)
+            .unwrap()
+            .poll_op(&mut cx, &mut None)
+            .is_pending());
         assert!(slab.get(key).unwrap().take_waker().is_some());
         assert!(slab.get(key).unwrap().take_waker().is_none(), "taken once");
         slab.get(key).unwrap().complete_run(5, 0);
         assert!(!woken.load(Ordering::SeqCst));
         assert!(!slab.get(key).unwrap().kernel_owned());
-        match slab.get(key).unwrap().poll_op(&mut cx) {
+        match slab.get(key).unwrap().poll_op(&mut cx, &mut None) {
             Poll::Ready(meta) => assert_eq!(meta.result.unwrap().into_inner(), 5),
             Poll::Pending => panic!("completed op is pending"),
         }
 
         // WaitingMore -> (take) -> CompletedMore: still in flight until the final CQE.
         let key = insert_lifecycle(&mut slab);
-        assert!(slab.get(key).unwrap().poll_op(&mut cx).is_pending());
+        assert!(slab
+            .get(key)
+            .unwrap()
+            .poll_op(&mut cx, &mut None)
+            .is_pending());
         slab.get(key).unwrap().complete_run(1, IORING_CQE_F_MORE);
         assert!(slab.get(key).unwrap().take_waker().is_some());
         assert!(slab.get(key).unwrap().kernel_owned());
         slab.get(key).unwrap().complete_run(0, 0);
         assert!(!woken.load(Ordering::SeqCst));
         assert!(!slab.get(key).unwrap().kernel_owned());
-        assert!(slab.get(key).unwrap().poll_op(&mut cx).is_ready());
+        assert!(slab
+            .get(key)
+            .unwrap()
+            .poll_op(&mut cx, &mut None)
+            .is_ready());
 
         // A dropped op stays kernel-owned (and keeps its data) until its CQE.
         let key = insert_lifecycle(&mut slab);
@@ -1935,7 +2052,11 @@ mod tests {
         let mut cx = Context::from_waker(&waker);
 
         let key = insert_zc(&mut slab);
-        assert!(slab.get(key).unwrap().poll_zc_first(&mut cx).is_pending());
+        assert!(slab
+            .get(key)
+            .unwrap()
+            .poll_zc_first(&mut cx, &mut None)
+            .is_pending());
         assert!(slab.get(key).unwrap().take_waker().is_some());
         slab.get(key).unwrap().complete_run(42, IORING_CQE_F_MORE);
         assert!(!woken.load(Ordering::SeqCst));
@@ -1947,11 +2068,23 @@ mod tests {
         assert!(!slab.get(key).unwrap().kernel_owned());
 
         let key = insert_zc(&mut slab);
-        assert!(slab.get(key).unwrap().poll_zc_first(&mut cx).is_pending());
+        assert!(slab
+            .get(key)
+            .unwrap()
+            .poll_zc_first(&mut cx, &mut None)
+            .is_pending());
         slab.get(key).unwrap().complete_run(42, IORING_CQE_F_MORE);
         assert!(woken.swap(false, Ordering::SeqCst));
-        assert!(slab.get(key).unwrap().poll_zc_first(&mut cx).is_ready());
-        assert!(slab.get(key).unwrap().poll_zc_notif(&mut cx).is_pending());
+        assert!(slab
+            .get(key)
+            .unwrap()
+            .poll_zc_first(&mut cx, &mut None)
+            .is_ready());
+        assert!(slab
+            .get(key)
+            .unwrap()
+            .poll_zc_notif(&mut cx, &mut None)
+            .is_pending());
         assert!(slab.get(key).unwrap().kernel_owned());
         assert!(slab.get(key).unwrap().take_waker().is_some());
         slab.get(key).unwrap().complete_run(0, IORING_CQE_F_NOTIF);
@@ -1967,7 +2100,11 @@ mod tests {
         let (waker, woken) = flag_waker();
         let mut cx = Context::from_waker(&waker);
         let key = slab.insert(MaybeFdLifecycle::new(false, OpKind::Multishot));
-        assert!(slab.get(key).unwrap().poll_multi(&mut cx).is_pending());
+        assert!(slab
+            .get(key)
+            .unwrap()
+            .poll_multi(&mut cx, &mut MultiLeftovers::default())
+            .is_pending());
         assert!(slab.get(key).unwrap().take_waker().is_some());
         slab.get(key).unwrap().complete_run(1, IORING_CQE_F_MORE);
         assert!(!woken.load(Ordering::SeqCst));
@@ -1987,7 +2124,11 @@ mod tests {
             let key = slab.insert(MaybeFdLifecycle::new(is_fd, OpKind::Single));
             assert!(!slab.get(key).unwrap().finish_on_shutdown());
             slab.get(key).unwrap().set_finish_on_shutdown();
-            assert!(slab.get(key).unwrap().poll_op(&mut cx).is_pending());
+            assert!(slab
+                .get(key)
+                .unwrap()
+                .poll_op(&mut cx, &mut None)
+                .is_pending());
             assert!(slab.get(key).unwrap().finish_on_shutdown());
             assert!(slab.get(key).unwrap().mark_cancelled());
             assert!(
@@ -2000,7 +2141,11 @@ mod tests {
             slab.get(key).unwrap().complete_run(-libc::ECANCELED, 0);
             assert!(slab.get(key).unwrap().finish_on_shutdown());
             assert_eq!(slab.get(key).unwrap().lifecycle.meta().is_fd(), is_fd);
-            assert!(slab.get(key).unwrap().poll_op(&mut cx).is_ready());
+            assert!(slab
+                .get(key)
+                .unwrap()
+                .poll_op(&mut cx, &mut None)
+                .is_ready());
         }
 
         // Chain members share the bits with the marks without disturbing them.
@@ -2043,7 +2188,11 @@ mod tests {
         let key = slab.insert(MaybeFdLifecycle::new(false, OpKind::Multishot));
         let (waker, woken) = flag_waker();
         let mut cx = Context::from_waker(&waker);
-        assert!(slab.get(key).unwrap().poll_multi(&mut cx).is_pending());
+        assert!(slab
+            .get(key)
+            .unwrap()
+            .poll_multi(&mut cx, &mut MultiLeftovers::default())
+            .is_pending());
 
         let done = slab.get(key).unwrap().complete_run(1, IORING_CQE_F_MORE);
         assert_eq!(done.queued, Some(1));
@@ -2056,7 +2205,7 @@ mod tests {
         let next = |slab: &mut Slab<MaybeFdLifecycle>, cx: &mut Context<'_>| match slab
             .get(key)
             .unwrap()
-            .poll_multi(cx)
+            .poll_multi(cx, &mut MultiLeftovers::default())
         {
             Poll::Ready(Some(cqe)) => cqe.res(),
             other => panic!("unexpected {other:?}"),
@@ -2104,7 +2253,11 @@ mod tests {
         slab.get(key).unwrap().set_coalesce();
         let (waker, woken) = flag_waker();
         let mut cx = Context::from_waker(&waker);
-        assert!(slab.get(key).unwrap().poll_multi(&mut cx).is_pending());
+        assert!(slab
+            .get(key)
+            .unwrap()
+            .poll_multi(&mut cx, &mut MultiLeftovers::default())
+            .is_pending());
 
         let done = slab.get(key).unwrap().complete_run(0x1, IORING_CQE_F_MORE);
         assert_eq!(done.queued, Some(1));
@@ -2117,7 +2270,11 @@ mod tests {
         let done = slab.get(key).unwrap().complete_run(0x2, 0);
         assert_eq!(done.queued, Some(2));
 
-        let mut next = || match slab.get(key).unwrap().poll_multi(&mut cx) {
+        let mut next = || match slab
+            .get(key)
+            .unwrap()
+            .poll_multi(&mut cx, &mut MultiLeftovers::default())
+        {
             Poll::Ready(Some(cqe)) => (cqe.res(), cqe.more()),
             other => panic!("unexpected {other:?}"),
         };
@@ -2164,7 +2321,11 @@ mod tests {
 
         // Single-shot, fast path.
         let key = insert_lifecycle(&mut slab);
-        assert!(slab.get(key).unwrap().poll_op(&mut cx).is_pending());
+        assert!(slab
+            .get(key)
+            .unwrap()
+            .poll_op(&mut cx, &mut None)
+            .is_pending());
         // SAFETY: a test result for an op that does not return a fd.
         let done = unsafe { slab.get(key).unwrap().complete(3, 0) };
         assert!(!woken.load(Ordering::SeqCst), "woken under the borrow");
@@ -2174,7 +2335,11 @@ mod tests {
 
         // Zero-copy, slow path: the notification wakes the waiter.
         let key = insert_zc(&mut slab);
-        assert!(slab.get(key).unwrap().poll_op(&mut cx).is_pending());
+        assert!(slab
+            .get(key)
+            .unwrap()
+            .poll_op(&mut cx, &mut None)
+            .is_pending());
         // SAFETY: as above.
         let done = unsafe { slab.get(key).unwrap().complete(5, IORING_CQE_F_MORE) };
         assert!(done.wake.is_none(), "the result alone does not wake");
@@ -2186,7 +2351,11 @@ mod tests {
 
         // Multishot.
         let key = slab.insert(MaybeFdLifecycle::new(false, OpKind::Multishot));
-        assert!(slab.get(key).unwrap().poll_multi(&mut cx).is_pending());
+        assert!(slab
+            .get(key)
+            .unwrap()
+            .poll_multi(&mut cx, &mut MultiLeftovers::default())
+            .is_pending());
         // SAFETY: as above.
         let done = unsafe { slab.get(key).unwrap().complete(1, IORING_CQE_F_MORE) };
         assert!(!woken.load(Ordering::SeqCst), "woken under the borrow");
@@ -2237,7 +2406,11 @@ mod tests {
         let key = slab.insert(MaybeFdLifecycle::new(false, OpKind::Multishot));
         let (waker, woken) = flag_waker();
         let mut cx = Context::from_waker(&waker);
-        assert!(slab.get(key).unwrap().poll_multi(&mut cx).is_pending());
+        assert!(slab
+            .get(key)
+            .unwrap()
+            .poll_multi(&mut cx, &mut MultiLeftovers::default())
+            .is_pending());
         let held = Arc::strong_count(&woken);
         let mut data = Some(Counting(count.clone()));
         let left = match slab.get(key).unwrap().drop_multi(&mut data) {
