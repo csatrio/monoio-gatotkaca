@@ -1201,3 +1201,208 @@ fn lent_write_on_another_thread() {
     assert_eq!(got.len(), want.len());
     assert!(got == want, "the peer did not get a || b");
 }
+
+/// 16. (R13) The ring's duplicate fd per lending stream, counted: `K` WebSocket-like streams
+///     (each peer read to EOF on a thread) send `FRAMES` frames each, round-robin, as
+///     `write_all_vectored(&[4-byte header, 64 KiB lent payload])` (the header through `writev`,
+///     the payload with `SEND_ZC`). Before any zc send a stream's socket has one fd; after its
+///     first frame two (the stream's fd and the ring's duplicate, made on the first zc send);
+///     after the last frame still two (one duplicate per stream, not per send), so with all `K`
+///     open the sockets have `2 * K` fds. Shutting a stream down and dropping it (peer EOF)
+///     closes both within 3 s, and at the end no fd of this process points at any of the `K`
+///     sockets. Each peer receives its frames exactly, in order.
+#[test]
+fn lending_streams_hold_one_duplicate_fd_each() {
+    const K: usize = 4;
+    const FRAMES: usize = 3;
+    run(async {
+        use std::os::fd::AsRawFd;
+        let mut streams = Vec::new();
+        for _ in 0..K {
+            let (s, peer) = pair();
+            let rx = read_to_eof_on_thread(peer, Duration::ZERO);
+            let link = socket_link(s.as_raw_fd());
+            assert_eq!(fds_of(&link), 1, "a fresh stream has one fd");
+            let lender = s.zc_lender();
+            streams.push((s, rx, link, lender, Vec::<u8>::new()));
+        }
+
+        for f in 0..FRAMES {
+            for (i, (s, _, link, lender, want)) in streams.iter_mut().enumerate() {
+                let seed = (100 + i * FRAMES + f) as u32;
+                let hdr = pattern(4, seed);
+                let payload = Bytes::from(pattern(64 * KIB, seed + 1000));
+                assert!(lender.lend(&payload));
+                let before = stats();
+                let counts = write_all_vectored(s, &[&hdr, &payload]).await.unwrap();
+                assert_eq!(counts[0], hdr.len(), "stream {i} frame {f}: {counts:?}");
+                let sends = stats().sends - before.sends;
+                assert!(
+                    sends >= 1 && sends <= (64 * KIB / ZC_MIN_LEN) as u64,
+                    "stream {i} frame {f}: {sends} zc sends ({counts:?})"
+                );
+                want.extend_from_slice(&hdr);
+                want.extend_from_slice(&payload);
+                assert_eq!(
+                    fds_of(link),
+                    2,
+                    "stream {i} after frame {f}: the stream's fd and one ring duplicate"
+                );
+            }
+        }
+        let open: usize = streams.iter().map(|(_, _, link, _, _)| fds_of(link)).sum();
+        assert_eq!(open, 2 * K, "fds of the {K} lending streams' sockets");
+
+        let links: Vec<String> = streams.iter().map(|(_, _, l, _, _)| l.clone()).collect();
+        for (i, (s, rx, link, lender, want)) in streams.into_iter().enumerate() {
+            let got = finish(s, rx).await;
+            assert!(
+                !lender.is_alive(),
+                "stream {i}: lender alive after the drop"
+            );
+            let closed = wait_until(Duration::from_secs(3), || fds_of(&link) == 0).await;
+            assert!(
+                closed,
+                "stream {i}: {} fds still point at the socket 3 s after the drop",
+                fds_of(&link)
+            );
+            assert_eq!(got.len(), want.len(), "stream {i}: peer byte count");
+            assert!(got == want, "stream {i}: peer data differs from the frames");
+        }
+        let left: usize = links.iter().map(|l| fds_of(l)).sum();
+        assert_eq!(left, 0, "fds still pointing at the {K} sockets");
+    });
+}
+
+/// Offers other bytes to a stream with a zc send in flight (`write` is one poll of
+/// `poll_write`/`poll_write_vectored`): every poll must be `Pending` (the send runs) or `Err`,
+/// never `Ok`; polls until `Err` (bounded). Returns the error and whether a `Pending` came first.
+async fn offer_other_bytes(
+    s: &mut TcpStream,
+    mut write: impl FnMut(Pin<&mut TcpStream>, &mut Context<'_>) -> Poll<io::Result<usize>>,
+) -> (io::Error, bool) {
+    let start = Instant::now();
+    let mut pending = false;
+    loop {
+        match poll_once(|cx| write(Pin::new(&mut *s), cx)).await {
+            Poll::Ready(Ok(n)) => panic!("other bytes after Pending were accepted: Ok({n})"),
+            Poll::Ready(Err(e)) => return (e, pending),
+            Poll::Pending => pending = true,
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the in-flight send has no result after 10 s"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// Length of the common prefix of `a` and `b`.
+fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+/// 17. A writer that offers DIFFERENT bytes after `Pending` (invariant 3): with a 64 KiB lent
+///     send in flight, (i) 1 KiB of other plain bytes `x` through `poll_write_vectored`,
+///     (ii) another lent buffer `b` (other memory and content) through `poll_write_vectored`,
+///     (iii) another lent buffer `c` through `poll_write`: each poll is `Pending` or `Err`, never
+///     `Ok`, and ends in `Err`; no `SEND_ZC` for `x`, `b` or `c` (the counter grows only by the
+///     three in-flight sends, and `b`/`c` were never looked up, so `unlend` still withdraws them).
+///     After each error the writer goes on; at the end it writes a plain tail `t` and shuts down.
+///     The peer receives `a1 || a2 || a3 || t`: each in-flight send's bytes once, in order, and no
+///     byte of `x`, `b` or `c` (checked as a decomposition into prefixes of `a1`, `a2`, `a3` and
+///     then exactly `t`; on loopback with a reading peer each 64 KiB send is whole).
+#[test]
+fn other_bytes_after_pending_error_and_are_not_written() {
+    run(async {
+        let (mut s, peer) = pair();
+        let rx = read_to_eof_on_thread(peer, Duration::ZERO);
+        let lender = s.zc_lender();
+        let base = stats();
+        let a: Vec<Bytes> = (0..3)
+            .map(|i| Bytes::from(pattern(64 * KIB, 60 + i)))
+            .collect();
+        let x = pattern(KIB, 70);
+        let b = Bytes::from(pattern(64 * KIB, 71));
+        let c = Bytes::from(pattern(64 * KIB, 72));
+        let t = pattern(3000, 73);
+
+        for (k, ak) in a.iter().enumerate() {
+            assert!(lender.lend(ak));
+            let bufs = [IoSlice::new(ak)];
+            let p = poll_once(|cx| Pin::new(&mut s).poll_write_vectored(cx, &bufs)).await;
+            assert!(
+                p.is_pending(),
+                "scenario {k}: first poll of a zc send: {p:?}"
+            );
+            let sends = base.sends + k as u64 + 1;
+            assert_eq!(stats().sends, sends, "scenario {k}");
+            let (e, pending) = match k {
+                // (i) other plain bytes
+                0 => {
+                    let xb = [IoSlice::new(&x)];
+                    offer_other_bytes(&mut s, |s, cx| s.poll_write_vectored(cx, &xb)).await
+                }
+                // (ii) another lent buffer, vectored
+                1 => {
+                    assert!(lender.lend(&b));
+                    let bb = [IoSlice::new(&b)];
+                    offer_other_bytes(&mut s, |s, cx| s.poll_write_vectored(cx, &bb)).await
+                }
+                // (iii) another lent buffer, `poll_write`
+                _ => {
+                    assert!(lender.lend(&c));
+                    offer_other_bytes(&mut s, |s, cx| s.poll_write(cx, &c)).await
+                }
+            };
+            eprintln!(
+                "other_bytes_after_pending: scenario {k}: Pending before the error: {pending}; {e}"
+            );
+            assert_eq!(
+                stats().sends,
+                sends,
+                "scenario {k}: a SEND_ZC for the other bytes, or the send was resubmitted"
+            );
+        }
+        // `b` and `c` were never looked up (no write used them): still withdrawable.
+        assert!(
+            lender.unlend(&b),
+            "the other lent buffer b was used by a write"
+        );
+        assert!(
+            lender.unlend(&c),
+            "the other lent buffer c was used by a write"
+        );
+
+        s.write_all(&t).await.unwrap();
+        assert_eq!(
+            stats().sends,
+            base.sends + 3,
+            "the plain tail went zero-copy"
+        );
+        let got = finish(s, rx).await;
+
+        let mut at = 0;
+        let mut sent = Vec::new();
+        for ak in &a {
+            let n = common_prefix(&got[at..], ak);
+            sent.push(n);
+            at += n;
+        }
+        assert!(
+            got[at..] == t[..],
+            "after prefixes {sent:?} of a1, a2, a3 the peer data ({} bytes) is not exactly t",
+            got.len()
+        );
+        let mut want = Vec::new();
+        for ak in &a {
+            want.extend_from_slice(ak);
+        }
+        want.extend_from_slice(&t);
+        assert!(
+            got == want,
+            "peer data is not a1 || a2 || a3 || t (prefixes {sent:?}, {} bytes)",
+            got.len()
+        );
+    });
+}
