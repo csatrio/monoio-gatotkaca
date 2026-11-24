@@ -701,11 +701,18 @@ mod tests {
     /// a dropped runtime (its sender and arena handle) is swept at its next wake of another
     /// runtime, and the last one before it parks: the live arenas return to the baseline
     /// instead of growing by one per dropped runtime. Child process, as above.
+    ///
+    /// The waker is handed out only once its task has returned `Pending` (#1474): woken while
+    /// it still runs, the task is only marked notified (`transition_to_notified_without_submit`),
+    /// with no remote wake, so no target would be cached and the count would stay at the
+    /// baseline for good (a busy machine lost that race, deadline or not).
     #[cfg(feature = "sync")]
     #[test]
     fn remote_targets_of_dropped_runtimes_are_swept() {
         use std::{
+            cell::Cell,
             future::poll_fn,
+            rc::Rc,
             sync::mpsc,
             task::{Poll, Waker},
         };
@@ -727,9 +734,10 @@ mod tests {
             );
             return;
         }
-        // The live count once it equals `want` (threads that outlive a drop get a moment).
+        // The live count once it equals `want` (threads that outlive a drop get a moment; a
+        // generous bound for a loaded machine, it returns as soon as the count is reached).
         let settled = |want: usize| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while LIVE_ARENAS.load(Ordering::Relaxed) != want
                 && std::time::Instant::now() < deadline
             {
@@ -750,18 +758,28 @@ mod tests {
                     .build()
                     .unwrap();
                 rt.block_on(async move {
-                    // A task of this runtime that hands its waker out and ends once woken.
-                    let mut sent = false;
-                    crate::spawn(poll_fn(move |cx| {
-                        if sent {
+                    // A task of this runtime that parks with its waker in `slot` and ends once
+                    // woken. The waker goes out from here, once the task has parked: then it is
+                    // not running, and a wake from another thread is a remote wake.
+                    let slot = Rc::new(Cell::new(None::<Waker>));
+                    let parked = slot.clone();
+                    let mut polled = false;
+                    let task = crate::spawn(poll_fn(move |cx| {
+                        if polled {
                             return Poll::Ready(());
                         }
-                        sent = true;
-                        tx.send(cx.waker().clone()).unwrap();
+                        polled = true;
+                        parked.set(Some(cx.waker().clone()));
                         Poll::Pending
-                    }))
-                    .await
-                    .unwrap();
+                    }));
+                    let waker = loop {
+                        crate::task::yield_now().await;
+                        if let Some(waker) = slot.take() {
+                            break waker;
+                        }
+                    };
+                    tx.send(waker).unwrap();
+                    task.await.unwrap();
                 });
             });
             let waker = rx.recv().unwrap();
