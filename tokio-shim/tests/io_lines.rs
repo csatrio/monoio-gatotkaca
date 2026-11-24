@@ -101,7 +101,6 @@ async fn lines_invalid_utf8_at_eof_does_not_loop_forever() {
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "gk: paused clock (E5)"]
 async fn lines_next_line_is_cancel_safe() {
     let mock = tokio_test::io::Builder::new()
         .read(b"hello")

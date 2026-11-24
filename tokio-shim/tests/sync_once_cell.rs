@@ -130,7 +130,6 @@ async fn advance_time_and_set(cell: &'static OnceCell<u32>, v: u32) -> Result<()
 }
 
 #[test]
-#[ignore = "gk: paused clock (E5)"]
 fn get_or_init() {
     let rt = runtime::Builder::new_current_thread()
         .enable_time()
@@ -156,7 +155,6 @@ fn get_or_init() {
 }
 
 #[test]
-#[ignore = "gk: paused clock (E5)"]
 fn get_or_init_panic() {
     let rt = runtime::Builder::new_current_thread()
         .enable_time()
@@ -215,7 +213,6 @@ fn set_twice() {
 }
 
 #[test]
-#[ignore = "gk: paused clock (E5)"]
 fn set_while_initializing() {
     let rt = runtime::Builder::new_current_thread()
         .enable_time()
@@ -241,7 +238,6 @@ fn set_while_initializing() {
 }
 
 #[test]
-#[ignore = "gk: paused clock (E5)"]
 fn get_or_try_init() {
     let rt = runtime::Builder::new_current_thread()
         .enable_time()

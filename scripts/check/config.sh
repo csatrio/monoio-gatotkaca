@@ -33,4 +33,4 @@ GK_SHIM_TEST_FEATURES="${GK_SHIM_TEST_FEATURES:-full,test-util,gk,gk-ktls,gk-udp
 # their known-difference #[ignore]s (block_in_place, worker_index, RLIMIT_NPROC) where the whole file was skipped.
 # SH-VALIDATE coop_budget: +1 ignore (coop_budget_udp_send_recv, yield_now run-queue difference), 83 -> 84.
 GK_TOKIO_SKIPPED_MAX="${GK_TOKIO_SKIPPED_MAX:-48}"
-GK_TOKIO_IGNORED_MAX="${GK_TOKIO_IGNORED_MAX:-84}"
+GK_TOKIO_IGNORED_MAX="${GK_TOKIO_IGNORED_MAX:-78}"

@@ -511,6 +511,33 @@ multi_threaded_rt_test! {
     }
 }
 
+// gk: a Sleep created on a runtime that was then shut down, polled from another runtime, must resolve
+// (fires or panics with the shutdown message) within a bound; it must never stay Pending forever (R10, R21).
+#[cfg(not(target_os = "wasi"))]
+#[test]
+fn sleep_of_shut_down_runtime_polled_elsewhere_resolves() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let outcome = std::panic::catch_unwind(|| {
+            let rt1 = new_current_thread();
+            let sleep = {
+                let _enter = rt1.enter();
+                time::sleep(Duration::from_millis(50))
+            };
+            rt1.shutdown_timeout(Duration::from_secs(1));
+
+            let rt2 = new_multi_thread(1);
+            rt2.block_on(async move {
+                let _ = time::timeout(Duration::from_secs(10), sleep).await;
+            });
+        });
+        let _ = tx.send(outcome.is_ok());
+    });
+    // Either outcome (fires, or panics with the shutdown error) is a resolution; hanging is the bug.
+    rx.recv_timeout(Duration::from_secs(20))
+        .expect("sleep of a shut-down runtime stayed pending forever");
+}
+
 // ==== utils ======
 
 /// Create a new multi threaded runtime

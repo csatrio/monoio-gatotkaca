@@ -1264,7 +1264,6 @@ fn try_recv_close_while_empty_unbounded() {
 
 #[tokio::test(start_paused = true)]
 #[cfg(feature = "full")]
-#[ignore = "gk: paused clock (E5)"]
 async fn recv_timeout() {
     use tokio::sync::mpsc::error::SendTimeoutError::{Closed, Timeout};
     use tokio::time::Duration;
