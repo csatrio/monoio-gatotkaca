@@ -291,6 +291,25 @@ impl io::Read for ReadBuffer {
     }
 }
 
+/// The kind a failed socket write is reported with: its own, except that `WouldBlock` and
+/// `Interrupted` become `Other`. Callers retry those, and after a failed write a retry can
+/// never succeed (`WriteStatus`).
+fn failed_kind(kind: io::ErrorKind) -> io::ErrorKind {
+    match kind {
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => io::ErrorKind::Other,
+        kind => kind,
+    }
+}
+
+/// The error every write-side call returns after a socket write failed (see `WriteStatus`); the
+/// failed write itself returned the socket's own error.
+fn failed_write(kind: io::ErrorKind) -> io::Error {
+    io::Error::new(
+        kind,
+        "an earlier TLS write failed after maybe sending part of a record; the stream cannot write",
+    )
+}
+
 pub(crate) struct WriteBuffer {
     // `None` only after a `do_io` future was dropped mid-write (see `lost_buffer`).
     buffer: Option<Buffer>,
@@ -305,10 +324,17 @@ impl Debug for WriteBuffer {
     }
 }
 
+/// Whether a write of the staging buffer to the IO failed.
+///
+/// A failed `write_all` may have sent any prefix of the buffer, and does not say how much: the
+/// peer's TLS byte stream may end mid-record. Neither re-sending the buffer (the peer would get
+/// that prefix twice and fail the record) nor dropping it (records lost) can continue the
+/// stream, so writing fails for good, like after a lost buffer (`lost_buffer`).
 #[derive(Debug)]
 enum WriteStatus {
-    Err(io::Error),
     Ok,
+    /// A write failed with this kind (after `failed_kind`); every call returns `failed_write`.
+    Failed(io::ErrorKind),
 }
 
 impl Default for WriteBuffer {
@@ -326,22 +352,41 @@ impl WriteBuffer {
         }
     }
 
-    /// No bytes are waiting to be written. False once the buffer is lost, so that flush loops go
-    /// on to `do_io` and get its error.
+    /// No bytes are waiting to be written. False once the buffer is lost or a write failed, so
+    /// that flush loops go on to `do_io` and get its error.
     #[cfg(feature = "tls-rustls")]
     pub(crate) fn is_empty(&self) -> bool {
-        self.buffer.as_ref().is_some_and(Buffer::is_empty)
+        self.is_ok() && self.buffer.as_ref().is_some_and(Buffer::is_empty)
     }
 
-    /// Free space at the end of the buffer (none once the buffer is lost).
+    /// Free space at the end of the buffer (none once the buffer is lost or a write failed, so
+    /// that nothing more is staged and callers go on to `do_io`).
     pub(crate) fn available(&self) -> usize {
+        if !self.is_ok() {
+            return 0;
+        }
         self.buffer.as_ref().map_or(0, Buffer::available)
+    }
+
+    fn is_ok(&self) -> bool {
+        matches!(self.status, WriteStatus::Ok)
+    }
+
+    /// `Ok` until a write to the IO failed, then `failed_write` (`WriteStatus`).
+    fn check(&self) -> io::Result<()> {
+        match self.status {
+            WriteStatus::Ok => Ok(()),
+            WriteStatus::Failed(kind) => Err(failed_write(kind)),
+        }
     }
 
     /// `do_io` do async write from inner buffer to io.
     /// # Handle return value
-    /// _: the write_all result(note: the data may have been written even when error).
+    /// _: the write_all result. After an error (part of the data may have been written) every
+    /// later call fails without IO (`WriteStatus`).
     pub(crate) async fn do_io<IO: AsyncWriteRent>(&mut self, mut io: IO) -> io::Result<usize> {
+        // A failed write is never retried: that would send the written prefix a second time.
+        self.check()?;
         // if the buffer is empty, just return.
         let buffer = match self.buffer.take() {
             None => return Err(lost_buffer()),
@@ -363,9 +408,14 @@ impl WriteBuffer {
         match result {
             Ok(written_len) => Ok(written_len),
             Err(e) => {
-                let rerr = e.kind().into();
-                self.status = WriteStatus::Err(e);
-                Err(rerr)
+                let kind = failed_kind(e.kind());
+                self.status = WriteStatus::Failed(kind);
+                // The IO's own error (and its OS code), unless its kind must change.
+                Err(if kind == e.kind() {
+                    e
+                } else {
+                    io::Error::new(kind, e)
+                })
             }
         }
     }
@@ -377,12 +427,11 @@ impl io::Write for WriteBuffer {
     /// 1. Err(WouldBlock): the buffer is full, call do_io to flush it.
     /// 2. _: handle it.
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.check()?;
         // if there is too much data inside the buffer, return WoundBlock
         let buffer = self.buffer.as_mut().ok_or_else(lost_buffer)?;
-        match mem::replace(&mut self.status, WriteStatus::Ok) {
-            WriteStatus::Err(e) => return Err(e),
-            WriteStatus::Ok if buffer.is_full() => return Err(io::ErrorKind::WouldBlock.into()),
-            _ => (),
+        if buffer.is_full() {
+            return Err(io::ErrorKind::WouldBlock.into());
         }
 
         // there is space inside the buffer, copy to it.
@@ -399,11 +448,10 @@ impl io::Write for WriteBuffer {
     /// `write_vectored` to buffer: copies as many slices as fit (the last one maybe partially).
     /// rustls' `write_tls` hands over all queued records this way.
     fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        self.check()?;
         let buffer = self.buffer.as_mut().ok_or_else(lost_buffer)?;
-        match mem::replace(&mut self.status, WriteStatus::Ok) {
-            WriteStatus::Err(e) => return Err(e),
-            WriteStatus::Ok if buffer.is_full() => return Err(io::ErrorKind::WouldBlock.into()),
-            _ => (),
+        if buffer.is_full() {
+            return Err(io::ErrorKind::WouldBlock.into());
         }
 
         let mut copied = 0;
@@ -427,11 +475,11 @@ impl io::Write for WriteBuffer {
     /// 1. Err(WouldBlock): the buffer is full, call do_io to flush it.
     /// 2. _: handle it.
     fn flush(&mut self) -> io::Result<()> {
+        self.check()?;
         let buffer = self.buffer.as_mut().ok_or_else(lost_buffer)?;
-        match mem::replace(&mut self.status, WriteStatus::Ok) {
-            WriteStatus::Err(e) => Err(e),
-            WriteStatus::Ok if !buffer.is_empty() => Err(io::ErrorKind::WouldBlock.into()),
-            _ => Ok(()),
+        if !buffer.is_empty() {
+            return Err(io::ErrorKind::WouldBlock.into());
         }
+        Ok(())
     }
 }
