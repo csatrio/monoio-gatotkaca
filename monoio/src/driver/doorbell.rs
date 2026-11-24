@@ -19,6 +19,7 @@ use crate::utils::gk_rc::GkRefCounted;
 
 use super::{
     msg_ring::{RingHandle, Wake},
+    uring::UringInner,
     Inner, CURRENT,
 };
 
@@ -86,15 +87,11 @@ impl Doorbells {
         Poll::Pending
     }
 
-    /// Ring the bell at `slot`. A stale message for a freed (or reused) slot is a spurious
-    /// wakeup at most; bell users re-check their state.
-    pub(crate) fn ring(&mut self, slot: u32) {
-        if let Some(w) = self.ring_take(slot) {
-            w.wake();
-        }
-    }
-
-    /// [`ring`](Self::ring), handing the bell's waker out instead of waking it.
+    /// Ring the bell at `slot`, handing its waker out: called under the driver's borrow of its
+    /// state, so the caller wakes it once that borrow ended (a waker is code outside the driver,
+    /// which may call back into it, #1467). A stale message for a freed (or reused) slot is a
+    /// spurious wakeup at most; bell users re-check their state.
+    #[must_use]
     fn ring_take(&mut self, slot: u32) -> Option<Waker> {
         let bell = self.bells.get_mut(slot as usize)?;
         if !bell.live {
@@ -246,34 +243,59 @@ pub(crate) fn ring_from_current(addr: &BellAddr, fallback: &GkRefCounted<Wake>) 
         return false;
     }
     CURRENT.with(|inner| {
-        // SAFETY: called from task code (a channel send); the driver state is not borrowed.
-        let uring = unsafe { &mut *inner.0.get() };
         if ring_id(inner) == addr.ring_id {
-            uring.doorbells.ring(addr.slot);
+            let waker = {
+                // SAFETY: called from task code (a channel send), never from inside the driver,
+                // so no other reference into its state is alive. The borrow ends with this block:
+                // the bell's waker is only taken under it and woken after it (#1467).
+                let mut uring = unsafe { UringInner::borrow_mut(&inner.0) };
+                uring.doorbells.ring_take(addr.slot)
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
             return true;
         }
-        if uring.reserve_sqe().is_err() {
-            return false;
-        }
-        let pending = uring.doorbells.add_pending(PendingBell {
-            _target: addr.ring.clone(),
-            fallback: fallback.clone(),
-        });
-        let sqe = opcode::MsgRingData::new(
-            types::Fd(addr.ring.as_raw_fd()),
-            0,
-            BELL_PREFIX | addr.slot as u64,
-            None,
-        )
-        .build()
-        .user_data(BELL_SRC_PREFIX | pending as u64);
-        // SAFETY: the SQE points to no memory; the target fd stays open in `PendingBell`.
-        if unsafe { uring.uring.submission().push(&sqe) }.is_err() {
-            uring.doorbells.remove_pending(pending);
-            return false;
-        }
-        true
+        let sent = {
+            // SAFETY: as above. Nothing under the borrow runs code outside the driver: a reap in
+            // `reserve_sqe` leaves its wakers, discards and dropped slots to `run_deferred`,
+            // called below once the borrow ended (#1467).
+            let mut uring = unsafe { UringInner::borrow_mut(&inner.0) };
+            push_bell_message(&mut uring, addr, fallback)
+        };
+        UringInner::run_deferred(&inner.0);
+        sent
     })
+}
+
+/// The `MSG_RING` of [`ring_from_current`] to another ring, pushed into the current ring's SQ.
+/// `false` if the SQ stays full or the push fails.
+fn push_bell_message(
+    uring: &mut UringInner,
+    addr: &BellAddr,
+    fallback: &GkRefCounted<Wake>,
+) -> bool {
+    if uring.reserve_sqe().is_err() {
+        return false;
+    }
+    let pending = uring.doorbells.add_pending(PendingBell {
+        _target: addr.ring.clone(),
+        fallback: fallback.clone(),
+    });
+    let sqe = opcode::MsgRingData::new(
+        types::Fd(addr.ring.as_raw_fd()),
+        0,
+        BELL_PREFIX | addr.slot as u64,
+        None,
+    )
+    .build()
+    .user_data(BELL_SRC_PREFIX | pending as u64);
+    // SAFETY: the SQE points to no memory; the target fd stays open in `PendingBell`.
+    if unsafe { uring.uring.submission().push(&sqe) }.is_err() {
+        uring.doorbells.remove_pending(pending);
+        return false;
+    }
+    true
 }
 
 /// Ring `addr` from a thread without a ring (or another runtime's), with one

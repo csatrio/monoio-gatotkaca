@@ -2912,6 +2912,15 @@ fn wake_with_hint(waker: std::task::Waker, cqe_res: Option<i32>) {
     }
 }
 
+impl UringInner {
+    /// [`run_deferred`] for driver code outside this module that borrowed the state and may
+    /// have reaped under that borrow (`doorbell::ring_from_current`): call it once the borrow
+    /// ended.
+    pub(in crate::driver) fn run_deferred(cell: &UnsafeCell<UringInner>) {
+        run_deferred(cell);
+    }
+}
+
 /// See [`run_deferred`].
 ///
 /// A CQE whose op data is busy (a `run_deferred` up the stack is discarding with it, and the call
@@ -3228,6 +3237,42 @@ mod tests {
                 park_until(driver, || in_flight(driver) == 0);
                 let _ = cx;
                 drop(waker);
+            });
+        }
+
+        /// A doorbell rung from its own ring (`doorbell::ring_from_current`, through an
+        /// `event_channel` send on the receiver's thread): its waker is woken after the borrow
+        /// and may call into the driver (review #1098 M2).
+        #[test]
+        fn doorbell_rung_from_the_current_ring_wakes_after_the_borrow() {
+            use std::future::Future;
+
+            let mut rt = crate::RuntimeBuilder::<crate::IoUringDriver>::new()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                crate::driver::CURRENT.with(|inner| {
+                    DRIVER.with(|d| *d.borrow_mut() = Some(inner.0.clone()));
+                });
+                REENTERED.with(|n| n.set(0));
+                let (tx, mut rx) = crate::driver::msg_ring::event_channel::<u32>().unwrap();
+                let waker = reentering_waker();
+                let mut cx = Context::from_waker(&waker);
+                {
+                    let mut recv = std::pin::pin!(rx.recv());
+                    // Publishes the bell with this waker.
+                    assert!(recv.as_mut().poll(&mut cx).is_pending());
+                    let before = reentered();
+                    tx.send(7).unwrap();
+                    assert!(reentered() > before, "the bell's waker was woken");
+                    let mut other = Context::from_waker(Waker::noop());
+                    assert_eq!(recv.as_mut().poll(&mut other), Poll::Ready(Some(7)));
+                }
+                drop(rx);
+                drop(tx);
+                let _ = cx;
+                drop(waker);
+                DRIVER.with(|d| d.borrow_mut().take());
             });
         }
 
