@@ -142,8 +142,12 @@ impl Buffer {
     }
 }
 
+// SAFETY: the bytes live in a `Box<[u8]>`, so their address does not change when the `Buffer`
+// moves into an op (or into the driver, when that op is cancelled in flight), and
+// `read..write` is always initialized and inside the box.
 unsafe impl crate::buf::IoBuf for Buffer {
     fn read_ptr(&self) -> *const u8 {
+        // SAFETY: `read <= write <= buf.len()`, so the offset stays inside the allocation.
         unsafe { self.buf.as_ptr().add(self.read) }
     }
 
@@ -152,8 +156,10 @@ unsafe impl crate::buf::IoBuf for Buffer {
     }
 }
 
+// SAFETY: as for `IoBuf`: a stable heap allocation; `write..buf.len()` is the writable tail.
 unsafe impl crate::buf::IoBufMut for Buffer {
     fn write_ptr(&mut self) -> *mut u8 {
+        // SAFETY: `write <= buf.len()`, so the offset stays inside (or one past) the allocation.
         unsafe { self.buf.as_mut_ptr().add(self.write) }
     }
 
@@ -166,8 +172,19 @@ unsafe impl crate::buf::IoBufMut for Buffer {
     }
 }
 
+/// The error every call returns once a staging buffer was lost to a cancelled `do_io`.
+///
+/// When a `do_io` future is dropped with its read or write in flight, the buffer belongs to that
+/// io_uring op, and the driver keeps it until the CQE arrives. It cannot come back: the kernel
+/// may have read stream bytes into it, or written part of it to the socket. Both leave the TLS
+/// stream in an unknown state, so the stream is dead from then on. The kind is neither
+/// `WouldBlock` nor `Interrupted`, which callers would retry.
+fn lost_buffer() -> io::Error {
+    io::Error::other("TLS IO was cancelled mid-operation; the stream state is lost")
+}
+
 pub(crate) struct ReadBuffer {
-    // the option is only meant for temporary take, it always should be some
+    // `None` only after a `do_io` future was dropped mid-read (see `lost_buffer`).
     buffer: Option<Buffer>,
     status: ReadStatus,
 }
@@ -213,15 +230,17 @@ impl ReadBuffer {
     /// _: the read result.
     pub(crate) async fn do_io<IO: AsyncReadRent>(&mut self, mut io: IO) -> io::Result<usize> {
         // if there are some data inside the buffer, just return.
-        let buffer = self.buffer.as_ref().expect("buffer ref expected");
-        if !buffer.is_empty() {
-            return Ok(buffer.len());
+        match &self.buffer {
+            None => return Err(lost_buffer()),
+            Some(buffer) if !buffer.is_empty() => return Ok(buffer.len()),
+            Some(_) => (),
         }
 
-        // read from raw io
-        // # Safety
-        // We have already checked it is not None.
-        let buffer = unsafe { self.buffer.take().unwrap_unchecked() };
+        // read from raw io. The buffer moves into the read op: if this future is dropped before
+        // the op completes, it stays `None` and the stream reports `lost_buffer` from then on.
+        let Some(buffer) = self.buffer.take() else {
+            return Err(lost_buffer());
+        };
         let (result, buf) = io.read(buffer).await;
         self.buffer = Some(buf);
         match result {
@@ -249,7 +268,7 @@ impl io::Read for ReadBuffer {
     /// 2. _: handle it.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         // if buffer is empty, return WoundBlock.
-        let buffer = self.buffer.as_mut().expect("buffer mut expected");
+        let buffer = self.buffer.as_mut().ok_or_else(lost_buffer)?;
         if buffer.is_empty() {
             return match mem::replace(&mut self.status, ReadStatus::Ok) {
                 ReadStatus::Eof => Ok(0),
@@ -260,6 +279,9 @@ impl io::Read for ReadBuffer {
 
         // now buffer is not empty. copy it.
         let to_copy = buffer.len().min(buf.len());
+        // SAFETY: `read_ptr` points at `buffer.len()` initialized bytes inside `buffer`, `buf` has
+        // room for `buf.len()` bytes, `to_copy` is at most both, and `buf` (a `&mut` the caller
+        // owns) cannot overlap the staging buffer we own.
         unsafe { std::ptr::copy_nonoverlapping(buffer.read_ptr(), buf.as_mut_ptr(), to_copy) };
         buffer.advance(to_copy);
 
@@ -268,7 +290,7 @@ impl io::Read for ReadBuffer {
 }
 
 pub(crate) struct WriteBuffer {
-    // the option is only meant for temporary take, it always should be some
+    // `None` only after a `do_io` future was dropped mid-write (see `lost_buffer`).
     buffer: Option<Buffer>,
     status: WriteStatus,
 }
@@ -302,19 +324,16 @@ impl WriteBuffer {
         }
     }
 
-    fn buffer(&self) -> &Buffer {
-        self.buffer.as_ref().expect("buffer ref expected")
-    }
-
-    /// No bytes are waiting to be written.
+    /// No bytes are waiting to be written. False once the buffer is lost, so that flush loops go
+    /// on to `do_io` and get its error.
     #[cfg(feature = "tls-rustls")]
     pub(crate) fn is_empty(&self) -> bool {
-        self.buffer().is_empty()
+        self.buffer.as_ref().is_some_and(Buffer::is_empty)
     }
 
-    /// Free space at the end of the buffer.
+    /// Free space at the end of the buffer (none once the buffer is lost).
     pub(crate) fn available(&self) -> usize {
-        self.buffer().available()
+        self.buffer.as_ref().map_or(0, Buffer::available)
     }
 
     /// `do_io` do async write from inner buffer to io.
@@ -322,22 +341,25 @@ impl WriteBuffer {
     /// _: the write_all result(note: the data may have been written even when error).
     pub(crate) async fn do_io<IO: AsyncWriteRent>(&mut self, mut io: IO) -> io::Result<usize> {
         // if the buffer is empty, just return.
-        let buffer = self.buffer.as_ref().expect("buffer ref expected");
-        if buffer.is_empty() {
-            return Ok(0);
-        }
+        let buffer = match self.buffer.take() {
+            None => return Err(lost_buffer()),
+            Some(buffer) if buffer.is_empty() => {
+                self.buffer = Some(buffer);
+                return Ok(0);
+            }
+            Some(buffer) => buffer,
+        };
 
-        // buffer is not empty now. write it.
-        // # Safety
-        // We have already checked it is not None.
-        let buffer = unsafe { self.buffer.take().unwrap_unchecked() };
-        let (result, buffer) = io.write_all(buffer).await;
+        // buffer is not empty now. write it. The buffer moves into the write op: if this future
+        // is dropped before the op completes, it stays `None` and the stream reports
+        // `lost_buffer` from then on.
+        let (result, mut buffer) = io.write_all(buffer).await;
+        if let Ok(written_len) = result {
+            buffer.advance(written_len);
+        }
         self.buffer = Some(buffer);
         match result {
-            Ok(written_len) => {
-                unsafe { self.buffer.as_mut().unwrap_unchecked().advance(written_len) };
-                Ok(written_len)
-            }
+            Ok(written_len) => Ok(written_len),
             Err(e) => {
                 let rerr = e.kind().into();
                 self.status = WriteStatus::Err(e);
@@ -354,7 +376,7 @@ impl io::Write for WriteBuffer {
     /// 2. _: handle it.
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         // if there is too much data inside the buffer, return WoundBlock
-        let buffer = self.buffer.as_mut().expect("buffer mut expected");
+        let buffer = self.buffer.as_mut().ok_or_else(lost_buffer)?;
         match mem::replace(&mut self.status, WriteStatus::Ok) {
             WriteStatus::Err(e) => return Err(e),
             WriteStatus::Ok if buffer.is_full() => return Err(io::ErrorKind::WouldBlock.into()),
@@ -363,7 +385,11 @@ impl io::Write for WriteBuffer {
 
         // there is space inside the buffer, copy to it.
         let to_copy = buf.len().min(buffer.available());
+        // SAFETY: `write_ptr` points at `available()` writable bytes inside the staging buffer we
+        // own, `buf` has `buf.len()` readable bytes, `to_copy` is at most both, and the caller's
+        // `buf` cannot overlap our buffer.
         unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), buffer.write_ptr(), to_copy) };
+        // SAFETY: the copy above initialized `to_copy` bytes at `write_ptr`.
         unsafe { buffer.set_init(to_copy) };
         Ok(to_copy)
     }
@@ -371,7 +397,7 @@ impl io::Write for WriteBuffer {
     /// `write_vectored` to buffer: copies as many slices as fit (the last one maybe partially).
     /// rustls' `write_tls` hands over all queued records this way.
     fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
-        let buffer = self.buffer.as_mut().expect("buffer mut expected");
+        let buffer = self.buffer.as_mut().ok_or_else(lost_buffer)?;
         match mem::replace(&mut self.status, WriteStatus::Ok) {
             WriteStatus::Err(e) => return Err(e),
             WriteStatus::Ok if buffer.is_full() => return Err(io::ErrorKind::WouldBlock.into()),
@@ -384,7 +410,10 @@ impl io::Write for WriteBuffer {
             if to_copy == 0 && !buf.is_empty() {
                 break;
             }
+            // SAFETY: as in `write`: `to_copy` fits both the slice and the free space at
+            // `write_ptr`, and the caller's slice cannot overlap our buffer.
             unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), buffer.write_ptr(), to_copy) };
+            // SAFETY: the copy above initialized `to_copy` bytes at `write_ptr`.
             unsafe { buffer.set_init(to_copy) };
             copied += to_copy;
         }
@@ -396,7 +425,7 @@ impl io::Write for WriteBuffer {
     /// 1. Err(WouldBlock): the buffer is full, call do_io to flush it.
     /// 2. _: handle it.
     fn flush(&mut self) -> io::Result<()> {
-        let buffer = self.buffer.as_mut().expect("buffer mut expected");
+        let buffer = self.buffer.as_mut().ok_or_else(lost_buffer)?;
         match mem::replace(&mut self.status, WriteStatus::Ok) {
             WriteStatus::Err(e) => Err(e),
             WriteStatus::Ok if !buffer.is_empty() => Err(io::ErrorKind::WouldBlock.into()),
