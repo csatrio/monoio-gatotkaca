@@ -302,13 +302,18 @@ impl Inner {
                 Err(m) => mapped = m,
             }
         };
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+        // No swap reserved for pages never touched. Miri maps only private anonymous memory
+        // without other flags; the mapping is the same otherwise.
+        #[cfg(not(miri))]
+        let flags = flags | libc::MAP_NORESERVE;
         // SAFETY: an anonymous private mapping, faulted in lazily.
         let seg = unsafe {
             libc::mmap(
                 ptr::null_mut(),
                 len,
                 libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                flags,
                 -1,
                 0,
             )

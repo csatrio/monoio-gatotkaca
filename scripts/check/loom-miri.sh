@@ -53,13 +53,15 @@ SHIM_LOOM_GROUPS=(
 )
 
 # Lib test modules miri runs (a filter each; every one must run at least one test).
-# Left out (io_uring or other FFI miri cannot run): driver::gk_arena (shared mmap),
-# driver::fixed_buf, driver::buf_ring, time::deadline, blocking::tests (io_uring_setup),
+# driver::gk_arena and the event channel run only their `miri_tests` (arena handles; a channel
+# without a ring); the rest of their tests use threads and sizes too slow under miri or a ring.
+# Left out (io_uring or other FFI miri cannot run): driver::fixed_buf, driver::buf_ring, time::deadline, blocking::tests (io_uring_setup),
 # multi_thread::steer (getifaddrs), the msghdr_pool probe test.
 MIRI_MODULES=(
   utils::slab utils::linked_list utils::spin_lock utils::rand utils::gk_rc
   buf::vec_wrapper
   driver::msghdr_pool::tests::free_list driver::uring::lifecycle
+  driver::gk_arena::miri_tests driver::msg_ring::event_channel::miri_tests
   driver::op::send:: driver::chain
   blocking::queue blocking::mpmc blocking::idle
   io::ready io::interest io::util::split io::util::prefixed_io time::driver::wheel
