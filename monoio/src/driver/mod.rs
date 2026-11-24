@@ -27,6 +27,8 @@ use std::{
 };
 
 pub(crate) use self::fixed_files::register_fixed_files;
+// Only the compat runtime (feature `sync`) calls it from outside the channel.
+#[cfg(feature = "sync")]
 pub(crate) use self::msg_ring::drop_dead_senders;
 use self::op::{CompletionMeta, Op, OpAble};
 #[doc(hidden)]

@@ -549,7 +549,9 @@ impl<T: Send + 'static> EventSender<T> {
     /// Messages from one thread arrive in the order they were sent (also across clones of the
     /// sender); messages from different threads are not ordered. The first send from a thread
     /// creates that thread's sender into this channel (a slab of slots); it is kept until the
-    /// thread exits or, once the channel is closed, until the thread sends into another one.
+    /// thread exits or, once the channel is closed, until the thread drops it (see the module
+    /// doc: its next send into another channel, a last `EventSender` or receiver drop, or
+    /// `drop_dead_senders`).
     ///
     /// From a ring thread the wakeup is a `MSG_RING` submitted with that ring's next tick;
     /// from any other thread it is an eventfd write.
