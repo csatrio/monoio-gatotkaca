@@ -30,6 +30,7 @@ use crate::{
     driver::{
         buf_ring::{BufRing, Bundle, SelectedBuf},
         op::{CompletionMeta, MaybeFd, OpAble, OpKind},
+        shared_fd::TxFd,
         raw::Cqe,
     },
     utils::slab::{Ref, Slab},
@@ -269,6 +270,10 @@ pub(crate) struct Dropped {
     /// The kernel may still be running the op: an `AsyncCancel` may end it sooner.
     #[cfg_attr(not(feature = "async-cancel"), allow(dead_code))]
     pub(crate) cancel: bool,
+    /// The socket guard of a zero-copy send dropped after its send result
+    /// ([`IgnoredData::take_fd_guard`]): for the caller to drop once it no longer borrows the
+    /// driver state.
+    pub(crate) fd_guard: Option<TxFd>,
     /// The op data was kept in the slot: `Some(true)` inline, `Some(false)` boxed. Only for
     /// the `ignored_*` counters (and tests).
     #[cfg(any(test, feature = "metrics"))]
@@ -545,6 +550,8 @@ impl Ref<'_, MaybeFdLifecycle> {
         // between are dropped, which closes a fd they carry.
         let lifecycle = &mut this.lifecycle;
         let mut wake = None;
+        // The socket guard of a dropped zero-copy send, released at its send result.
+        let mut fd_guard = None;
         let next = match std::mem::replace(lifecycle, Lifecycle::Submitted(meta)) {
             Lifecycle::WaitingFirst(_, waker) => {
                 // Two-step zero-copy: the result is what the submitter waits for.
@@ -569,7 +576,13 @@ impl Ref<'_, MaybeFdLifecycle> {
                 wake = Some(waker);
                 Some(Lifecycle::Completed(meta, result, flags))
             }
-            Lifecycle::Ignored(_, data) if more => Some(Lifecycle::IgnoredMore(meta, data)),
+            Lifecycle::Ignored(_, mut data) if more => {
+                // The send result of a dropped zero-copy send: the kernel is done with the
+                // socket, only the buffer waits for the notification. The guard is dropped with
+                // the deferred slots, once the driver no longer holds its state.
+                fd_guard = data.take_fd_guard();
+                Some(Lifecycle::IgnoredMore(meta, data))
+            }
             Lifecycle::CompletedMore(_, stored, stored_flags) if !more => Some(
                 Lifecycle::Completed(meta, stored, stored_flags & !IORING_CQE_F_MORE),
             ),
@@ -604,7 +617,14 @@ impl Ref<'_, MaybeFdLifecycle> {
                     metric!(crate::runtime_stats::note_op_completed());
                     waker.wake();
                 }
-                Completed::default()
+                Completed {
+                    // A finished slot of its own, holding only the guard: `drop_deferred` drops
+                    // it like the data of a dropped op.
+                    deferred: fd_guard.map(|guard| MaybeFdLifecycle {
+                        lifecycle: Lifecycle::Ignored(meta, IgnoredData::new(guard)),
+                    }),
+                    ..Completed::default()
+                }
             }
             None => Completed {
                 deferred: Some(this.remove()),
@@ -719,7 +739,19 @@ impl Ref<'_, MaybeFdLifecycle> {
 
     /// The `Op` of this slot is dropped. Frees the slot if the op is finished, else keeps
     /// `data` in it until the final CQE.
-    pub(crate) fn drop_op<T: 'static>(mut self, data: &mut Option<T>) -> Dropped {
+    #[cfg(test)]
+    pub(crate) fn drop_op<T: 'static>(self, data: &mut Option<T>) -> Dropped {
+        self.drop_op_with(data, IgnoredData::new::<T>)
+    }
+
+    /// [`drop_op`](Self::drop_op), storing `data` with `store` ([`IgnoredData::new_op`] for op
+    /// data). A zero-copy send that already has its send result gives up its socket guard here
+    /// ([`Dropped::fd_guard`]); one that has not gives it up at that CQE (`complete`).
+    pub(crate) fn drop_op_with<T: 'static>(
+        mut self,
+        data: &mut Option<T>,
+        store: fn(T) -> IgnoredData,
+    ) -> Dropped {
         #[cfg(any(test, feature = "metrics"))]
         let mut kept_inline = None;
         #[cfg_attr(not(any(test, feature = "metrics")), allow(unused_mut))]
@@ -730,7 +762,7 @@ impl Ref<'_, MaybeFdLifecycle> {
                     {
                         kept_inline = Some(IgnoredData::fits::<T>());
                     }
-                    IgnoredData::new(data)
+                    store(data)
                 }
                 None => {
                     #[cfg(any(test, feature = "metrics"))]
@@ -743,6 +775,7 @@ impl Ref<'_, MaybeFdLifecycle> {
         };
         let meta = self.lifecycle.meta();
         let ref_mut = &mut self.lifecycle;
+        let mut fd_guard = None;
         let cancel = match ref_mut {
             Lifecycle::Submitted(_) | Lifecycle::Waiting(..) | Lifecycle::WaitingFirst(..) => {
                 *ref_mut = Lifecycle::Ignored(meta, keep(data));
@@ -750,11 +783,14 @@ impl Ref<'_, MaybeFdLifecycle> {
             }
             // Zero-copy: the send is done, only the notification (the kernel releasing the
             // buffer) is still to come, so keep the slot and the buffer alive; a cancel could not
-            // speed that up. Dropping the stored result closes a fd it carries.
+            // speed that up. Dropping the stored result closes a fd it carries. The socket is no
+            // longer needed: its guard goes to the caller.
             Lifecycle::CompletedMore(..)
             | Lifecycle::WaitingMore(..)
             | Lifecycle::AwaitNotif(..) => {
-                *ref_mut = Lifecycle::IgnoredMore(meta, keep(data));
+                let mut kept = keep(data);
+                fd_guard = kept.take_fd_guard();
+                *ref_mut = Lifecycle::IgnoredMore(meta, kept);
                 false
             }
             Lifecycle::Completed(..) | Lifecycle::Notified(_) => {
@@ -766,6 +802,7 @@ impl Ref<'_, MaybeFdLifecycle> {
         };
         Dropped {
             cancel,
+            fd_guard,
             #[cfg(any(test, feature = "metrics"))]
             kept_inline,
         }

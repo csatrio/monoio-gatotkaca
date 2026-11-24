@@ -140,6 +140,20 @@ pub(crate) trait OpAble {
     /// Must not call into the driver.
     #[inline]
     fn discard_cqe(&mut self, _cqe: crate::driver::raw::Cqe) {}
+
+    /// Zero-copy sends only: take out the guard of the socket the op sends on. The op needs
+    /// the socket only until its send result (the first CQE): the kernel is done with the file
+    /// then, and the notification that follows is about the buffer alone. The driver calls
+    /// this at that CQE for a dropped op (and at the drop of an op that already has its result)
+    /// so that the socket can close while the buffer waits for the notification: a peer that
+    /// stops reading must not keep a socket the application dropped open (issue #1464).
+    ///
+    /// Must only move the guard out (no call into the driver); `None` once taken. Never called
+    /// before the first CQE, so `uring_op` (at submit) always finds the guard.
+    #[inline]
+    fn take_fd_guard(&mut self) -> Option<crate::driver::shared_fd::TxFd> {
+        None
+    }
 }
 
 impl<T: OpAble> Op<T> {
@@ -253,7 +267,7 @@ impl<T: OpAble> Drop for Op<T> {
         // A finished op (the usual case) has nothing left in the driver: no call.
         if self.index != usize::MAX {
             self.driver
-                .drop_op(self.index, &mut self.data, T::SKIP_CANCEL);
+                .drop_op_data(self.index, &mut self.data, T::SKIP_CANCEL);
         }
     }
 }

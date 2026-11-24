@@ -26,6 +26,7 @@ use crate::utils::slab::Slab;
 
 mod ignored;
 mod lifecycle;
+pub(crate) use ignored::IgnoredData;
 #[cfg(feature = "sync")]
 pub(crate) mod waker;
 #[cfg(feature = "signal")]
@@ -1809,17 +1810,35 @@ impl UringInner {
         this: &Rc<UnsafeCell<UringInner>>,
         index: usize,
         data: &mut Option<T>,
-        _skip_cancel: bool,
+        skip_cancel: bool,
     ) {
-        let inner = unsafe { &mut *this.get() };
+        Self::drop_op_with(this, index, data, skip_cancel, IgnoredData::new::<T>)
+    }
+
+    /// [`drop_op`](Self::drop_op), keeping `data` in the slot as `keep` stores it
+    /// ([`IgnoredData::new_op`] for an `Op`'s data, so that a zero-copy send gives up its socket
+    /// guard at its send result).
+    pub(crate) fn drop_op_with<T: 'static>(
+        this: &Rc<UnsafeCell<UringInner>>,
+        index: usize,
+        data: &mut Option<T>,
+        _skip_cancel: bool,
+        keep: fn(T) -> IgnoredData,
+    ) {
         if index == usize::MAX {
             // already finished
             return;
         }
-        if let Some(lifecycle) = inner.ops.slab.get(index) {
+        let fd_guard = {
+            // SAFETY: called from an op's drop, never while the driver state is borrowed (as
+            // every `this.get()` of the op entry points); the borrow ends with this block.
+            let inner = unsafe { &mut *this.get() };
+            let Some(lifecycle) = inner.ops.slab.get(index) else {
+                return;
+            };
             // Unread when both `metrics` and `async-cancel` are off.
             #[allow(unused_variables)]
-            let dropped = lifecycle.drop_op(data);
+            let dropped = lifecycle.drop_op_with(data, keep);
             metric!(match dropped.kept_inline {
                 Some(true) => inner.stats.ignored_inline += 1,
                 Some(false) => inner.stats.ignored_boxed += 1,
@@ -1829,7 +1848,12 @@ impl UringInner {
             if dropped.cancel && !_skip_cancel {
                 let _ = inner.push_cancel(index);
             }
-        }
+            dropped.fd_guard
+        };
+        // A zero-copy send that has its result: the socket guard goes now (the buffer stays in
+        // the slot until the notification). Dropped after the borrow above: the last handle of
+        // a file closes it through the ring.
+        drop(fd_guard);
     }
 
     /// Let the op at `index` finish when the driver shuts down, see

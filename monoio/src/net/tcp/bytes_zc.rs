@@ -12,6 +12,10 @@
 //!   a dropped `ZcPending` (or a dropped op) leaves the data in the driver's op slot
 //!   (`Lifecycle::IgnoredMore`) until that CQE, or until the driver's drain at runtime drop;
 //! - so the kernel never reads freed memory, whatever the caller does with the future;
+//! - the op holds the socket only until the send result: the task's `SendZcFuture` drops the op's
+//!   socket guard when it hands out the result (the driver does the same for an op dropped
+//!   earlier, at that CQE), so dropping the stream closes the socket while the buffer still
+//!   waits for the notification;
 //! - the result is posted at the first CQE (the send result), before the notification: the
 //!   bytes are in the socket's send queue then, so a later send on the socket cannot overtake
 //!   them.
@@ -220,7 +224,8 @@ impl TcpStream {
             .await;
             drop(in_task);
             post.post(res);
-            // The op data (and `buf`) stay in the driver's op slot until the notification CQE.
+            // The op data (`buf`; the socket guard is gone already) stay in the driver's op slot
+            // until the notification CQE.
             drop(pending);
         });
         WriteBytesZc { shared }

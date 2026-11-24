@@ -353,8 +353,9 @@ impl<T: IoBuf> OpAble for SendMsgUnix<T> {
 pub(crate) struct SendZc<T> {
     /// Holds a strong ref to the FD, preventing the file from being closed
     /// while the operation is in-flight. Counts as a send in flight on the socket, until the
-    /// notification CQE.
-    fd: TxFd,
+    /// send result (see `send_zc`'s module docs: the socket is not kept until the
+    /// notification).
+    fd: Option<TxFd>,
 
     pub(crate) buf: T,
 }
@@ -362,7 +363,7 @@ pub(crate) struct SendZc<T> {
 impl<T: IoBuf> Op<SendZc<T>> {
     pub(crate) fn send_zc(fd: SharedFd, buf: T) -> SubmitResult<Self, T> {
         Op::submit_or_return(SendZc {
-            fd: TxFd::new(fd),
+            fd: Some(TxFd::new(fd)),
             buf,
         })
         .map_err(|(e, d)| (e, d.buf))
@@ -384,10 +385,16 @@ impl<T: IoBuf> OpAble for SendZc<T> {
         const FLAGS: i32 = libc::MSG_NOSIGNAL;
 
         let (ptr, len) = (self.buf.read_ptr(), self.buf.bytes_init() as _);
-        sqe_fd!(self.fd, |fd| opcode::SendZc::new(fd, ptr, len)
+        let fd = self.fd.as_ref().expect("the socket guard is only taken after the send result");
+        sqe_fd!(fd, |fd| opcode::SendZc::new(fd, ptr, len)
             .flags(FLAGS)
             .zc_flags(super::send_zc::zc_flags())
             .build())
+    }
+
+    #[inline]
+    fn take_fd_guard(&mut self) -> Option<TxFd> {
+        self.fd.take()
     }
 }
 

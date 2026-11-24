@@ -5,6 +5,12 @@
 //! A zero-copy send posts two CQEs: the send result (with `IORING_CQE_F_MORE`), then a
 //! notification (`IORING_CQE_F_NOTIF`) once the kernel no longer reads the buffer. A failed send
 //! posts only the first one, without `F_MORE`.
+//!
+//! The op keeps its socket only until the send result ([`OpAble::take_fd_guard`]): the bytes are
+//! in the socket's send queue then and the kernel is done with the file. The buffer stays until
+//! the notification, which comes once the peer acknowledged the bytes (or the socket dropped
+//! them). Holding the socket longer would let a peer that stops reading keep a socket the
+//! application dropped open for ever (no FIN, no orphan timeout), with the buffer (#1464).
 
 use std::{
     fmt,
@@ -60,9 +66,9 @@ pub(crate) fn zc_flags() -> u16 {
 /// `IORING_OP_SEND_ZC` of one buffer, optionally a registered one (`buf_index`).
 pub(crate) struct SendZcBuf<T> {
     /// Holds a strong ref to the FD, preventing the file from being closed while the operation
-    /// is in-flight. Counts as a send in flight on the socket until the notification CQE (the
-    /// data lives that long), which is later than needed for ordering but never too early.
-    fd: TxFd,
+    /// is in-flight. Counts as a send in flight on the socket. Taken at the send result (see the
+    /// module docs): the bytes are queued in the socket then, so the count is never early.
+    fd: Option<TxFd>,
     pub(crate) buf: T,
     /// The registered-buffer index (sets `IORING_RECVSEND_FIXED_BUF`), if the buffer is
     /// registered on this ring.
@@ -73,7 +79,7 @@ impl<T: IoBuf> Op<SendZcBuf<T>> {
     /// Zero-copy send of a plain buffer.
     pub(crate) fn send_zc_buf(fd: SharedFd, buf: T) -> SubmitResult<Self, T> {
         Op::submit_or_return(SendZcBuf {
-            fd: TxFd::new(fd),
+            fd: Some(TxFd::new(fd)),
             buf,
             buf_index: None,
         })
@@ -87,7 +93,7 @@ impl<T: FixedIoBuf> Op<SendZcBuf<T>> {
     pub(crate) fn send_zc_fixed(fd: SharedFd, buf: T) -> SubmitResult<Self, T> {
         let buf_index = on_current_ring(&buf).then(|| buf.buf_index());
         Op::submit_or_return(SendZcBuf {
-            fd: TxFd::new(fd),
+            fd: Some(TxFd::new(fd)),
             buf,
             buf_index,
         })
@@ -114,11 +120,17 @@ impl<T: IoBuf> OpAble for SendZcBuf<T> {
         // buffer reports that short count, like `write`.
         let len = self.buf.bytes_init().min(MAX_ZC_LEN) as u32;
         let ptr = self.buf.read_ptr();
-        sqe_fd!(self.fd, |fd| opcode::SendZc::new(fd, ptr, len)
+        let fd = self.fd.as_ref().expect("the socket guard is only taken after the send result");
+        sqe_fd!(fd, |fd| opcode::SendZc::new(fd, ptr, len)
             .buf_index(self.buf_index)
             .flags(NOSIGNAL)
             .zc_flags(zc_flags())
             .build())
+    }
+
+    #[inline]
+    fn take_fd_guard(&mut self) -> Option<TxFd> {
+        self.fd.take()
     }
 }
 
@@ -126,10 +138,10 @@ impl<T: IoBuf> OpAble for SendZcBuf<T> {
 /// `send_msg_zc`), or a UDP send with an optional address and cmsgs (`send_msg_zc_udp`).
 pub(crate) struct SendMsgZc<T> {
     /// Holds a strong ref to the FD, preventing the file from being closed while the operation
-    /// is in-flight. Counts as a send in flight on the socket (until the notification CQE);
-    /// on a UDP socket nothing reads that counter (no `try_send`), it only costs two atomic
-    /// updates per send.
-    fd: TxFd,
+    /// is in-flight. Counts as a send in flight on the socket (until the send result, see the
+    /// module docs); on a UDP socket nothing reads that counter (no `try_send`), it only costs
+    /// two atomic updates per send.
+    fd: Option<TxFd>,
     /// The in-flight buffers; `msg` points at their iovecs.
     pub(crate) buf_vec: T,
     /// From the thread's free list: on the heap, so the kernel sees a stable address after
@@ -143,7 +155,7 @@ impl<T: IoVecBuf> Op<SendMsgZc<T>> {
         // A zeroed msghdr (no name, no control); `uring_op` sets the iovecs.
         let msg = PooledMsgHdr::take();
         Op::submit_or_return(SendMsgZc {
-            fd: TxFd::new(fd),
+            fd: Some(TxFd::new(fd)),
             buf_vec,
             msg,
         })
@@ -316,7 +328,7 @@ impl<T: IoVecBuf> Op<SendMsgZc<T>> {
         }
         encode_udp_ctrl(&mut msg, ctrl);
         Op::submit_or_return(SendMsgZc {
-            fd: TxFd::new(fd),
+            fd: Some(TxFd::new(fd)),
             buf_vec,
             msg,
         })
@@ -332,10 +344,16 @@ impl<T: IoVecBuf> OpAble for SendMsgZc<T> {
         hdr.msg_iov = self.buf_vec.read_iovec_ptr() as *mut _;
         hdr.msg_iovlen = self.buf_vec.read_iovec_len() as _;
         let msg = self.msg.as_ptr();
-        sqe_fd!(self.fd, |fd| opcode::SendMsgZc::new(fd, msg)
+        let fd = self.fd.as_ref().expect("the socket guard is only taken after the send result");
+        sqe_fd!(fd, |fd| opcode::SendMsgZc::new(fd, msg)
             .flags(NOSIGNAL as u32)
             .ioprio(zc_flags())
             .build())
+    }
+
+    #[inline]
+    fn take_fd_guard(&mut self) -> Option<TxFd> {
+        self.fd.take()
     }
 }
 
@@ -407,6 +425,9 @@ impl<T: IoBuf> Future for SendZcFuture<T> {
                         .buf;
                     PendingState::Ready(buf)
                 } else {
+                    // The send is done: the socket may close (see the module docs); the buffer
+                    // stays in the op until the notification.
+                    drop(op.data.as_mut().and_then(OpAble::take_fd_guard));
                     PendingState::Waiting(op)
                 };
                 Poll::Ready((res, ZcPending(pending)))

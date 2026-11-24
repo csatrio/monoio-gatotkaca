@@ -18,10 +18,14 @@
 //! 2. **Buffer lifetime.** The op owns its `Bytes` until the notification CQE (engine E23): dropping
 //!    the stream, the caller's future, or the runtime never frees memory the kernel still reads.
 //!    Dropping the stream cancels a send that has no result yet (one waiting for socket buffer
-//!    space would otherwise keep the socket open through its duplicate fd); a send that has its
-//!    result keeps the socket open until its notification, so the FIN (or an `SO_LINGER(0)` RST)
-//!    leaves after the peer acknowledged those bytes. After the first zero-copy send the stream
-//!    holds a second fd (the duplicate the ring ops use) for its life.
+//!    space would otherwise keep the socket open through its duplicate fd). A send that has its
+//!    result no longer holds the socket (engine: the op gives up its fd at the send result), so
+//!    dropping the stream closes it at once, like tokio: the kernel sends the queued bytes and
+//!    then the FIN (an `SO_LINGER(0)` close resets and drops them, as for any queued bytes), and
+//!    the buffer stays alive until the notification, which comes once the peer acknowledged the
+//!    bytes or the kernel gave the connection up. A peer that stops reading thus never keeps a
+//!    dropped stream's socket open (#1464). After the first zero-copy send the stream holds a
+//!    second fd (the duplicate the ring ops use) for its life.
 //! 3. **AsyncWrite contract.** A submitted send is recorded as in flight. `poll_write` returns
 //!    `Pending` until its send result; the next `poll_write`/`poll_write_vectored` (which must offer
 //!    the same bytes first, as every retrying writer does) reports that result and never submits it

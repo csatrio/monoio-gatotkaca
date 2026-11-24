@@ -183,6 +183,24 @@ impl Inner {
         UringInner::drop_op(&self.0, index, data, skip_cancel)
     }
 
+    /// [`drop_op`](Self::drop_op) of an `Op`'s own data: a zero-copy send gives up its socket
+    /// guard at its send result ([`OpAble::take_fd_guard`]).
+    #[inline]
+    fn drop_op_data<T: OpAble + 'static>(
+        &self,
+        index: usize,
+        data: &mut Option<T>,
+        skip_cancel: bool,
+    ) {
+        UringInner::drop_op_with(
+            &self.0,
+            index,
+            data,
+            skip_cancel,
+            uring::IgnoredData::new_op::<T>,
+        )
+    }
+
     pub(super) unsafe fn cancel_op(&self, op_canceller: &op::OpCanceller) {
         UringInner::cancel_op(&self.0, op_canceller.index)
     }
