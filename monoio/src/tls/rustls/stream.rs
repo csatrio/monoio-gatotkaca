@@ -39,6 +39,34 @@ pub(crate) struct StreamOptions {
 /// `IO` can: the read half and the write half then share the stream through `&Stream` (see
 /// [`Split`]). The read half never writes: records rustls queues while reading (alerts, key
 /// update replies) go out with the write half's next `write`/`flush`/`shutdown`.
+///
+/// # Cancellation and failed writes
+///
+/// A read waits for the socket with the read staging buffer inside the read op, and a write
+/// (or `flush`/`shutdown` with records to send) with the write staging buffer inside the write
+/// op. Dropping such a future before it completes (a [`timeout`](crate::time::timeout) that
+/// fires, a `select!` that takes another branch, an aborted task) leaves that buffer with the
+/// cancelled op: the kernel may already have taken part of the TLS byte stream into it, or sent
+/// part of it. That **direction of the stream then fails for good**:
+/// - after a cancelled read, every later read that needs the socket returns an error;
+/// - after a cancelled write, every later `write`, `writev`, `flush` and `shutdown` that has
+///   bytes to send returns an error.
+///
+/// These errors have kind [`Other`](std::io::ErrorKind::Other), so retry loops (which retry
+/// `WouldBlock` and `Interrupted`) stop. The other direction keeps working, so a split read half
+/// can still drain what the peer sends after the write half failed.
+///
+/// A write that the socket fails is the same: the error may come after part of a record was
+/// sent, so the write side keeps failing from then on (with the socket error's kind, `Other` in
+/// place of `WouldBlock` or `Interrupted`), and never sends those bytes again.
+///
+/// With write coalescing on, small writes only buffer: after either failure they may still
+/// return `Ok`, and the error comes from the next `flush` or `shutdown`.
+///
+/// Such a stream cannot be resumed, because the TLS byte stream is cut at an unknown point.
+/// **To recover, drop the stream** (this closes the connection; the peer sees it end without
+/// `close_notify`) and open a new connection. So treat a timeout around a read or write as the
+/// end of the connection, not as a pause in it.
 //
 // Aliasing rules (what makes the `&self` split paths sound; `Stream` is `!Sync` through the
 // cells, so all of this is on one thread):
