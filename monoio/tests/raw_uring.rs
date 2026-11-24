@@ -281,3 +281,64 @@ async fn hook_drop_may_reenter_the_driver() {
     assert_eq!(drops.get(), 2);
     monoio::uring::clear_cqe_hook();
 }
+
+// A hook that replaces itself while it runs: the driver drops it once it released its state again
+// (`deliver`), so its drop may call back into the driver (#1479). A panic of that call (the debug
+// re-entrant-borrow check) is caught and recorded, so a regression fails this test instead of
+// unwinding out of the driver's park.
+#[monoio::test(timer_enabled = true)]
+async fn hook_replaced_while_it_runs_is_dropped_after_the_borrow() {
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+        time::Duration,
+    };
+
+    struct ClearOnDrop {
+        drops: Rc<Cell<u32>>,
+        panics: Rc<RefCell<Vec<String>>>,
+    }
+    impl Drop for ClearOnDrop {
+        fn drop(&mut self) {
+            self.drops.set(self.drops.get() + 1);
+            if let Err(payload) = std::panic::catch_unwind(monoio::uring::clear_cqe_hook) {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_default();
+                self.panics.borrow_mut().push(msg);
+            }
+        }
+    }
+
+    let drops = Rc::new(Cell::new(0));
+    let panics = Rc::new(RefCell::new(Vec::new()));
+    let guard = ClearOnDrop {
+        drops: drops.clone(),
+        panics: panics.clone(),
+    };
+    monoio::uring::set_cqe_hook(move |_, _| {
+        let _ = &guard;
+        // Replace this hook from inside it: `deliver` drops it after the call.
+        monoio::uring::set_cqe_hook(|_, _| {});
+    });
+    let nop = io_uring::opcode::Nop::new()
+        .build()
+        .user_data(monoio::uring::user_data(1));
+    // SAFETY: a NOP points to no memory.
+    unsafe { monoio::uring::with_ring(|ring| ring.submission().push(&nop).unwrap()) };
+    for _ in 0..2000 {
+        if drops.get() > 0 {
+            break;
+        }
+        monoio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert_eq!(drops.get(), 1, "the replaced hook was dropped");
+    assert!(
+        panics.borrow().is_empty(),
+        "the hook's drop could not call into the driver: {:?}",
+        panics.borrow()
+    );
+    monoio::uring::clear_cqe_hook();
+}
