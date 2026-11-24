@@ -1516,3 +1516,281 @@ mod orphan_waited_on_from_another_thread {
         all_timings(Orphan::Owned, Waiter::Executor);
     }
 }
+
+// ------------------------------------------------------------------------------------------------
+// R8: zero-copy sends to a peer that does not read
+// ------------------------------------------------------------------------------------------------
+
+/// 14. I1, I3, I5 (R8): the runtime is dropped with `SEND_ZC`s in flight whose notifications
+///     cannot come: `N` = 8 senders (`SO_SNDBUF` 64 KiB) on loopback, each to a peer with a
+///     4 KiB receive buffer that the test keeps and never reads. Each sender gets its own 1 MiB
+///     tracked `Bytes`: a first `write_bytes_zc` resolves to `Ok(n)`, `0 < n < len` (bytes
+///     queued, notification pending: the skbs pin the pages until acked), a second waits for
+///     socket space and is left unresolved; the streams are dropped inside `block_on`. So 16
+///     ops are in flight at the drop (8 with their result but no notification, 8 without a
+///     result).
+///
+///     The drain cannot get the notifications (cancelling does not release the pages) and gives
+///     up at its documented bound, `SHUTDOWN_FINISH_WAIT` (10 s, only for ops marked to finish)
+///     plus `SHUTDOWN_CANCEL_WAIT` (2 s) for one ring, then leaks the op data (I5: the drop
+///     ends within 12 s). I1: no owner is dropped, before or after the drop (the knowing leak: the
+///     kernel still holds the pages); the unresolved futures return `Err`. I3: the leaked op
+///     slots hold no fd: after the drop the fd table differs from the baseline only by the `N`
+///     peer sockets the test still holds (no sender socket, no dup, no ring), and once the
+///     peers are dropped too (after a fresh runtime did a connect/accept: the process and the
+///     engine are still usable) it equals the baseline.
+#[cfg(feature = "bytes")]
+mod zc_send_without_reader {
+    use std::{
+        net::{SocketAddr, TcpStream as StdTcpStream},
+        os::fd::AsRawFd,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc, Arc,
+        },
+    };
+
+    use bytes::Bytes;
+    use futures::FutureExt;
+    use monoio::net::tcp::WriteBytesZc;
+    use socket2::{Domain, Socket, Type};
+
+    use super::*;
+
+    const N: usize = 8;
+    const LEN: usize = 1 << 20;
+
+    /// The owner of a `Bytes`'s memory; sets `dropped` when dropped.
+    struct Owner {
+        buf: Vec<u8>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl AsRef<[u8]> for Owner {
+        fn as_ref(&self) -> &[u8] {
+            &self.buf
+        }
+    }
+
+    impl Drop for Owner {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// A 1 MiB `Bytes` and the flag its owner sets when dropped.
+    fn tracked(seed: usize) -> (Bytes, Arc<AtomicBool>) {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let buf = (0..LEN).map(|i| ((i + seed) % 251) as u8).collect();
+        let bytes = Bytes::from_owner(Owner {
+            buf,
+            dropped: dropped.clone(),
+        });
+        (bytes, dropped)
+    }
+
+    /// A connected loopback pair: the sender (blocking std socket, `SO_SNDBUF` = 64 KiB) and
+    /// the peer, accepted from a listener whose `SO_RCVBUF` (4 KiB) was set before `listen`, so
+    /// the window is tiny from the handshake on.
+    fn slow_pair() -> (StdTcpStream, StdTcpStream) {
+        let listener = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        listener.set_recv_buffer_size(4096).unwrap();
+        listener
+            .bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into())
+            .unwrap();
+        listener.listen(1).unwrap();
+        let addr = listener.local_addr().unwrap().as_socket().unwrap();
+        let listener: std::net::TcpListener = listener.into();
+
+        let client = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        client.set_send_buffer_size(64 * 1024).unwrap();
+        client.connect(&addr.into()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        (client.into(), peer)
+    }
+
+    fn socket_inode(fd: i32) -> u64 {
+        // SAFETY: `libc::stat` is a plain C struct of integers (and padding): all-zero bytes
+        // are a valid value of it.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `fd` is an open descriptor the caller owns for the duration of the call, and
+        // `&mut st` is a valid, exclusive pointer to a `libc::stat` that `fstat` may write.
+        assert_eq!(unsafe { libc::fstat(fd, &mut st) }, 0);
+        st.st_ino
+    }
+
+    struct Outcome {
+        took: Duration,
+        sent: Vec<usize>,
+        results: Vec<String>,
+        base: FdSet,
+        base_counts: (usize, usize),
+        after_drop: FdSet,
+        after_drop_counts: (usize, usize),
+        peer_links: FdSet,
+        after_all: FdSet,
+    }
+
+    fn body() -> Outcome {
+        let base = fd_set();
+        let base_counts = fd_counts();
+
+        let (clients, peers): (Vec<_>, Vec<_>) = (0..N).map(|_| slow_pair()).unzip();
+        let peer_links: FdSet = peers
+            .iter()
+            .map(|p| {
+                let fd = p.as_raw_fd();
+                (fd.to_string(), format!("socket:[{}]", socket_inode(fd)))
+            })
+            .collect();
+        let (bytes, dropped): (Vec<_>, Vec<_>) = (0..N).map(tracked).unzip();
+        let any_dropped = || dropped.iter().any(|d| d.load(Ordering::SeqCst));
+
+        let mut rt = build();
+        let (pending, sent): (Vec<WriteBytesZc>, Vec<usize>) = rt.block_on(async {
+            let notifs = monoio::zero_copy_usage().notifications;
+            #[cfg(feature = "metrics")]
+            let zc_notifs = monoio::driver_stats().zc_notifs;
+            let mut streams = Vec::with_capacity(N);
+            let mut sent = Vec::with_capacity(N);
+            for (client, bytes) in clients.into_iter().zip(&bytes) {
+                let stream = TcpStream::from_std(client).unwrap();
+                let n = stream.write_bytes_zc(bytes.clone()).await.unwrap();
+                assert!(n > 0 && n < LEN, "first send: n = {n}");
+                sent.push(n);
+                streams.push(stream);
+            }
+            let mut pending: Vec<WriteBytesZc> = streams
+                .iter()
+                .zip(bytes)
+                .map(|(s, b)| s.write_bytes_zc(b))
+                .collect();
+            monoio::time::sleep(Duration::from_millis(50)).await;
+            for (i, p) in pending.iter_mut().enumerate() {
+                assert!(
+                    poll_once(p).await.is_pending(),
+                    "second send {i} resolved: the socket had room"
+                );
+            }
+            assert!(
+                !any_dropped(),
+                "an owner was dropped before the runtime drop"
+            );
+            assert_eq!(
+                monoio::zero_copy_usage().notifications,
+                notifs,
+                "a notification came: the peer took the bytes"
+            );
+            #[cfg(feature = "metrics")]
+            assert_eq!(monoio::driver_stats().zc_notifs, zc_notifs);
+            // The streams are dropped here, with both sends of each in flight.
+            drop(streams);
+            (pending, sent)
+        });
+        assert!(!any_dropped(), "an owner was dropped after block_on");
+
+        let took = timed_drop(rt);
+        eprintln!("zc_sends_to_non_reading_peers_leak_bounded: runtime drop took {took:?}");
+
+        let results = pending
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let res = p
+                    .now_or_never()
+                    .unwrap_or_else(|| panic!("second send {i} pending after the runtime drop"));
+                assert!(res.is_err(), "second send {i}: expected Err, got {res:?}");
+                format!("{res:?}")
+            })
+            .collect();
+        // I1: the knowing leak. The kernel still holds the pages, so no owner may go.
+        for (i, d) in dropped.iter().enumerate() {
+            assert!(
+                !d.load(Ordering::SeqCst),
+                "owner {i} dropped although the kernel still holds its pages"
+            );
+        }
+        let after_drop = fd_set();
+        let after_drop_counts = fd_counts();
+
+        // The process and the engine are still usable: a fresh runtime connects and accepts.
+        let mut rt = build();
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (client, accepted) = monoio::join!(TcpStream::connect(addr), listener.accept());
+            let (_client, _accepted) = (client.unwrap(), accepted.unwrap());
+            monoio::time::sleep(Duration::from_millis(1)).await;
+        });
+        let took2 = timed_drop(rt);
+        assert!(
+            took2 < Duration::from_secs(1),
+            "fresh runtime drop took {took2:?}"
+        );
+
+        drop(peers);
+        let after_all = fd_set();
+        Outcome {
+            took,
+            sent,
+            results,
+            base,
+            base_counts,
+            after_drop,
+            after_drop_counts,
+            peer_links,
+            after_all,
+        }
+    }
+
+    #[test]
+    fn zc_sends_to_non_reading_peers_leak_bounded() {
+        let _serial = serial();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(body());
+        });
+        let o = match rx.recv_timeout(Duration::from_secs(60)) {
+            Ok(o) => {
+                handle.join().unwrap();
+                o
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                std::panic::resume_unwind(handle.join().unwrap_err())
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("test body did not finish in 60 s"),
+        };
+
+        let new: FdSet = o.after_drop.difference(&o.base).cloned().collect();
+        let gone: FdSet = o.base.difference(&o.after_drop).cloned().collect();
+        eprintln!(
+            "zc_sends_to_non_reading_peers_leak_bounded: drop took {:?}, first sends {:?}, \
+             second sends (distinct) {:?}",
+            o.took,
+            o.sent,
+            o.results.iter().collect::<std::collections::BTreeSet<_>>()
+        );
+        eprintln!(
+            "  base counts {:?}, after drop {:?}; new fds after drop {new:?}; gone {gone:?}; \
+             peers {:?}",
+            o.base_counts, o.after_drop_counts, o.peer_links
+        );
+        assert!(
+            o.took <= Duration::from_secs(12),
+            "runtime drop took {:?} (bound: 10 s + 2 s for one ring)",
+            o.took
+        );
+        assert_eq!(
+            o.after_drop_counts.1, o.base_counts.1,
+            "io_uring fds after the drop != baseline"
+        );
+        assert_eq!(
+            new, o.peer_links,
+            "fds new since the baseline (after the drop) are not exactly the held peers"
+        );
+        assert_eq!(
+            o.after_all, o.base,
+            "fd table after dropping the peers != baseline"
+        );
+    }
+}
