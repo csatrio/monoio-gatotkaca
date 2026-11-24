@@ -1846,7 +1846,13 @@ impl UringInner {
         cx: &mut Context<'_>,
     ) -> Poll<CompletionMeta> {
         let inner = unsafe { &mut *this.get() };
-        let lifecycle = unsafe { inner.ops.slab.get(index).unwrap_unchecked() };
+        // `index` comes from an op future (`Op`, a chain or a send/recv op) that owns the slab
+        // entry until its drop, so it is present; a stale index panics here instead of UB.
+        let lifecycle = inner
+            .ops
+            .slab
+            .get(index)
+            .expect("poll_op: op index is not in the driver slab");
         lifecycle.poll_op(cx)
     }
 
@@ -2509,6 +2515,8 @@ fn drop_deferred(cell: &UnsafeCell<UringInner>) {
 
 #[cfg(test)]
 mod tests {
+    use std::task::{Context, Waker};
+
     use super::*;
 
     const SETUP_SINGLE_ISSUER: u32 = 1 << 12;
@@ -2527,5 +2535,21 @@ mod tests {
         let flags = setup_flags(ring.params());
         assert_eq!(flags, SETUP_COOP_TASKRUN | SETUP_SINGLE_ISSUER);
         assert!(ring.params().is_setup_single_issuer());
+    }
+
+    // R15: a stale op index is a panic, not undefined behaviour.
+    #[test]
+    #[should_panic(expected = "op index is not in the driver slab")]
+    fn poll_op_with_a_stale_index_panics() {
+        crate::builder::BUILD_THREAD_ID.set(&usize::MAX, || {
+            let driver = IoUringDriver::new_with_entries(
+                &io_uring::IoUring::builder(),
+                Some(8),
+                DriverOptions::default(),
+            )
+            .unwrap();
+            let mut cx = Context::from_waker(Waker::noop());
+            let _ = UringInner::poll_op(&driver.inner, 4242, &mut cx);
+        });
     }
 }
