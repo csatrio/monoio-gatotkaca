@@ -380,12 +380,56 @@ fn sq_free(len: usize, capacity: usize, limit: usize, n: usize) -> usize {
     capacity.min(limit.max(n)).saturating_sub(len)
 }
 
+/// The head of the kernel's `struct io_uring_params` (`include/uapi/linux/io_uring.h`, a stable
+/// ABI) up to `resv`; the ring offsets that follow are 80 bytes (`io_sqring_offsets` and
+/// `io_cqring_offsets`, 40 each).
+#[repr(C)]
+struct IoUringParamsHead {
+    sq_entries: u32,
+    cq_entries: u32,
+    flags: u32,
+    sq_thread_cpu: u32,
+    sq_thread_idle: u32,
+    features: u32,
+    wq_fd: u32,
+    resv: [u32; 3],
+}
+
+/// Size of the kernel's `struct io_uring_params`.
+const IO_URING_PARAMS_SIZE: usize = 120;
+
+// io-uring has no accessor for the setup flags, so `setup_flags` reads them through the kernel
+// layout. These fail to compile if `io_uring::Parameters` stops being the bare kernel struct
+// (a changed size, or an alignment below the mirror's) or if the head mirror is wrong.
+const _: () = {
+    assert!(std::mem::size_of::<io_uring::Parameters>() == IO_URING_PARAMS_SIZE);
+    assert!(std::mem::align_of::<io_uring::Parameters>() >= std::mem::align_of::<u32>());
+    assert!(std::mem::size_of::<IoUringParamsHead>() == 40);
+    assert!(std::mem::size_of::<IoUringParamsHead>() <= IO_URING_PARAMS_SIZE);
+    assert!(std::mem::align_of::<IoUringParamsHead>() == std::mem::align_of::<u32>());
+    assert!(std::mem::offset_of!(IoUringParamsHead, flags) == 8);
+};
+
+/// `io_uring_params.flags` of a built ring (the `IORING_SETUP_*` bits the kernel accepted).
+fn setup_flags(params: &io_uring::Parameters) -> u32 {
+    // SAFETY: `Parameters` is `#[repr(transparent)]` over the kernel's `struct io_uring_params`
+    // (documented by io-uring: "a transparent wrapper over the system structure"); the const
+    // block above checks its size (120) and alignment (at least 4). `IoUringParamsHead` is the `repr(C)`
+    // prefix of that struct (40 bytes, align 4, all `u32`, so any bit pattern is valid), and
+    // the reference lives no longer than `params`.
+    let head = unsafe { &*(params as *const io_uring::Parameters as *const IoUringParamsHead) };
+    // The fields io-uring does expose must agree with the mirror; catches a reordered struct.
+    debug_assert_eq!(head.sq_entries, params.sq_entries());
+    debug_assert_eq!(head.cq_entries, params.cq_entries());
+    debug_assert_eq!(head.flags & SETUP_SQPOLL != 0, params.is_setup_sqpoll());
+    debug_assert_eq!(head.flags & SETUP_IOPOLL != 0, params.is_setup_iopoll());
+    head.flags
+}
+
 impl EnterConfig {
     fn new(uring: &IoUring, opts: DriverOptions) -> Self {
         let params = uring.params();
-        // `Parameters` is `repr(transparent)` over `struct io_uring_params`, whose third `u32`
-        // field is `flags`.
-        let setup_flags = unsafe { *(params as *const io_uring::Parameters as *const u32).add(2) };
+        let setup_flags = setup_flags(params);
 
         // Without the TASKRUN flag, a COOP/DEFER_TASKRUN ring only runs its task work when we
         // enter, and we can't tell when that is needed. IOPOLL needs an enter to reap.
@@ -2460,5 +2504,28 @@ fn drop_deferred(cell: &UnsafeCell<UringInner>) {
     let inner = unsafe { &mut *cell.get() };
     if inner.deferred.is_empty() {
         inner.deferred = slots;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SETUP_SINGLE_ISSUER: u32 = 1 << 12;
+
+    // R22: `setup_flags` must read `io_uring_params.flags`, not a neighbouring field.
+    #[test]
+    fn setup_flags_reads_the_kernel_flags() {
+        let plain = IoUring::<squeue::Entry>::new(8).unwrap();
+        assert_eq!(setup_flags(plain.params()), 0);
+
+        let ring = IoUring::<squeue::Entry>::builder()
+            .setup_coop_taskrun()
+            .setup_single_issuer()
+            .build(8)
+            .unwrap();
+        let flags = setup_flags(ring.params());
+        assert_eq!(flags, SETUP_COOP_TASKRUN | SETUP_SINGLE_ISSUER);
+        assert!(ring.params().is_setup_single_issuer());
     }
 }
