@@ -1,12 +1,24 @@
 #[cfg(feature = "unstable")]
 use std::sync::LazyLock;
-use std::{io, sync::Mutex, task::Waker};
+use std::{io, task::Waker};
 
 use adaptif_gatotkaca_utils::{
     FastU64Map, GkReceiver, GkSender, GkTreiberChannel, GkTreiberChannelConfig,
 };
 #[cfg(not(feature = "unstable"))]
 use once_cell::sync::Lazy as LazyLock;
+
+// loom's types under `--cfg loom`, for the model tests in `thread::loom_tests`.
+#[cfg(loom)]
+use loom::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Mutex,
+};
+#[cfg(not(loom))]
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Mutex,
+};
 
 use crate::driver::{
     gk_arena::ChannelArena,
@@ -53,24 +65,165 @@ pub(crate) fn waker_queue(
 
 // Remote-waker queue of each runtime, by thread id (ids are small and unique: no hashing
 // needed).
-static WAKER_SENDER: LazyLock<Mutex<FastU64Map<WakerQueue>>> =
-    LazyLock::new(|| Mutex::new(FastU64Map::new()));
-
-macro_rules! lock {
-    ($x: ident) => {
-        $x.lock()
-            .expect("Unable to lock global map, which is unexpected")
-    };
-}
+static WAKER_SENDER: LazyLock<Registry<WakerQueue>> = LazyLock::new(Registry::new);
 
 pub(crate) fn register_waker_sender(id: usize, sender: WakerQueue) {
-    lock!(WAKER_SENDER).insert(id as u64, sender);
+    WAKER_SENDER.register(id, sender);
 }
 
 pub(crate) fn unregister_waker_sender(id: usize) {
-    lock!(WAKER_SENDER).remove(&(id as u64));
+    WAKER_SENDER.unregister(id);
 }
 
 pub(crate) fn get_waker_sender(id: usize) -> Option<WakerQueue> {
-    lock!(WAKER_SENDER).get(&(id as u64)).cloned()
+    WAKER_SENDER.get(id)
 }
+
+/// The registry of remote-waker queues ([`WAKER_SENDER`]).
+pub(crate) fn waker_registry() -> &'static Registry<WakerQueue> {
+    &WAKER_SENDER
+}
+
+/// Something of each live runtime, by runtime id, and a count of the runtimes unregistered so
+/// far, for the [`TargetCache`]s that hold things of runtimes to sweep the dead ones.
+///
+/// Runtime ids are never reused (`utils::thread_id::gen_id`), and an id is registered before
+/// anything of its runtime can be looked up: an id missing from the registry is a runtime that
+/// was dropped, for good.
+pub(crate) struct Registry<Q> {
+    queues: Mutex<FastU64Map<Q>>,
+    /// Runtimes unregistered so far, bumped under the lock by each `unregister`.
+    gone: AtomicUsize,
+}
+
+impl<Q> Registry<Q> {
+    pub(crate) fn new() -> Self {
+        Self {
+            queues: Mutex::new(FastU64Map::new()),
+            gone: AtomicUsize::new(0),
+        }
+    }
+
+    fn lock(&self) -> impl std::ops::DerefMut<Target = FastU64Map<Q>> + '_ {
+        self.queues
+            .lock()
+            .expect("Unable to lock global map, which is unexpected")
+    }
+
+    pub(crate) fn register(&self, id: usize, queue: Q) {
+        self.lock().insert(id as u64, queue);
+    }
+
+    pub(crate) fn unregister(&self, id: usize) {
+        let mut queues = self.lock();
+        queues.remove(&(id as u64));
+        // Under the lock: a sweep that loaded this count (`TargetCache::sweep` loads it before
+        // it locks) locks after this critical section, so it sees the id gone. Relaxed: the
+        // mutex orders the two, and coherence keeps a sweep that locked earlier from loading it.
+        self.gone.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn get(&self, id: usize) -> Option<Q>
+    where
+        Q: Clone,
+    {
+        self.lock().get(&(id as u64)).cloned()
+    }
+
+    /// Runtimes unregistered so far.
+    fn gone(&self) -> usize {
+        self.gone.load(Ordering::Relaxed)
+    }
+}
+
+/// A thread's cache of things of other runtimes (its `RemoteTargets`), by runtime id, with the
+/// last one used checked first. Entries of runtimes dropped since are swept out by
+/// [`sweep`](Self::sweep), which the owner runs when [`stale`](Self::stale) says a runtime was
+/// unregistered since the last sweep: one relaxed load, no lock, while none was.
+pub(crate) struct TargetCache<T> {
+    last: Option<(usize, T)>,
+    map: FastU64Map<T>,
+    /// `Registry::gone` when the last sweep started.
+    seen_gone: usize,
+}
+
+impl<T> Default for TargetCache<T> {
+    fn default() -> Self {
+        Self {
+            last: None,
+            map: FastU64Map::new(),
+            seen_gone: 0,
+        }
+    }
+}
+
+impl<T> TargetCache<T> {
+    /// The entry of runtime `id`, made by `make` (`None`: that runtime is gone) if not cached.
+    pub(crate) fn get_or_insert_with(
+        &mut self,
+        id: usize,
+        make: impl FnOnce() -> Option<T>,
+    ) -> Option<&mut T> {
+        if !matches!(&self.last, Some((last, _)) if *last == id) {
+            let target = match self.map.remove(&(id as u64)) {
+                Some(t) => t,
+                None => make()?,
+            };
+            if let Some((old, t)) = self.last.replace((id, target)) {
+                self.map.insert(old as u64, t);
+            }
+        }
+        self.last.as_mut().map(|(_, t)| t)
+    }
+
+    /// Take runtime `id`'s entry out (that runtime is gone). The caller drops it.
+    pub(crate) fn evict(&mut self, id: usize) -> Option<T> {
+        if matches!(&self.last, Some((last, _)) if *last == id) {
+            self.last.take().map(|(_, t)| t)
+        } else {
+            self.map.remove(&(id as u64))
+        }
+    }
+
+    /// A runtime was unregistered since the last sweep (some entry may be of a dead runtime).
+    #[inline]
+    pub(crate) fn stale<Q>(&self, registry: &Registry<Q>) -> bool {
+        registry.gone() != self.seen_gone
+    }
+
+    /// Take out the entries of runtimes no longer in `registry` (dropped: ids are never
+    /// reused), with one lock of it. The caller drops them, outside any borrow of the cache.
+    /// An entry of a live runtime is never taken: its id is still registered.
+    #[cold]
+    pub(crate) fn sweep<Q>(&mut self, registry: &Registry<Q>) -> Vec<T> {
+        // Loaded before the lock: an unregister after this load bumps the count again, and the
+        // next `stale` check sweeps once more.
+        let gone = registry.gone();
+        let mut dead = Vec::new();
+        if self.last.is_some() || !self.map.is_empty() {
+            let queues = registry.lock();
+            if matches!(&self.last, Some((id, _)) if !queues.contains_key(&(*id as u64))) {
+                dead.extend(self.last.take().map(|(_, t)| t));
+            }
+            let ids: Vec<u64> = self
+                .map
+                .keys()
+                .copied()
+                .filter(|id| !queues.contains_key(id))
+                .collect();
+            drop(queues);
+            dead.extend(ids.iter().filter_map(|id| self.map.remove(id)));
+        }
+        self.seen_gone = gone;
+        dead
+    }
+
+    /// Entries cached (tests).
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.map.len() + usize::from(self.last.is_some())
+    }
+}
+
+#[cfg(all(test, loom))]
+mod loom_tests;

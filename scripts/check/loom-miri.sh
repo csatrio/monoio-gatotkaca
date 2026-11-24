@@ -39,6 +39,7 @@ LOOM_GROUPS=(
   "time::driver::loom_tests 3 11"
   "driver::readiness::loom_tests 3 11"
   "driver::shared_fd::loom_tests 3 4"
+  "driver::thread::loom_tests 3 3"
 )
 
 SHIM_LOOM_PKG=(-p tokio --features full --lib)

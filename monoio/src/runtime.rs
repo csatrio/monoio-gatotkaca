@@ -187,8 +187,16 @@ impl Context {
     #[cfg(feature = "sync")]
     pub(crate) fn remote_wake(&self, id: usize, mut waker: std::task::Waker) {
         use adaptif_gatotkaca_utils::GkTrySendError;
+        // A runtime was dropped since the last sweep (one relaxed load otherwise).
+        if self
+            .remote_targets
+            .borrow()
+            .stale(crate::driver::thread::waker_registry())
+        {
+            self.sweep_remote_targets();
+        }
         let mut targets = self.remote_targets.borrow_mut();
-        let Some(target) = targets.get(id) else {
+        let Some(target) = targets.get_or_insert_with(id, || RemoteTarget::new(id)) else {
             return;
         };
         loop {
@@ -202,9 +210,12 @@ impl Context {
                 }
                 // The runtime is gone (its driver dropped the receiver).
                 Err(GkTrySendError::Closed(w)) => {
-                    targets.evict(id);
-                    // Drop the waker only after the borrow ends: dropping a task may wake.
+                    let target = targets.evict(id);
+                    // Drop the waker and the target only after the borrow ends: dropping a task
+                    // may wake, and so may the sender's drop (it drops the wakers it still
+                    // queued, its receiver being gone).
                     drop(targets);
+                    drop(target);
                     drop(w);
                     return;
                 }
@@ -212,6 +223,35 @@ impl Context {
         }
         // No fence or unpark here: the send itself wakes the driver if it published its waker
         // (see `DriverWaker`).
+    }
+
+    /// Drop the remote targets of runtimes dropped since the last sweep (#1462): their senders
+    /// and arena handles would otherwise keep each dead runtime's waker arena mapped until this
+    /// thread wakes that id again, which it never does. `true` if any was dropped.
+    ///
+    /// A target is dropped only once its runtime's id left the registry, which its driver does
+    /// when it drops, and ids are never reused: a live runtime's target stays. Dropping one
+    /// gives back this thread's sender and one handle to the arena; the arena's `Inner` and
+    /// segments are freed only with its last handle (`ChannelArena` counts them), and the
+    /// queue's other holders (its channel, the dead driver's receiver while it drains, other
+    /// threads' senders) each hold their own. Nothing in flight points into the arena on this
+    /// thread's behalf either: a wake's `MSG_RING` (`driver::doorbell::send_msg_ring`) is a
+    /// synchronous register call with a constant `user_data`, done by the time `try_send`
+    /// returns, and the eventfd and futex wakes go to the `EventWaker`, not the arena.
+    #[cfg(feature = "sync")]
+    pub(crate) fn sweep_remote_targets(&self) -> bool {
+        let registry = crate::driver::thread::waker_registry();
+        let mut targets = self.remote_targets.borrow_mut();
+        if !targets.stale(registry) {
+            return false;
+        }
+        let dead = targets.sweep(registry);
+        // Dropped after the borrow ends: a sender's drop drops the wakers it still queued (its
+        // receiver is gone), and dropping a task may wake one of another runtime.
+        drop(targets);
+        let any = !dead.is_empty();
+        drop(dead);
+        any
     }
 }
 
@@ -243,44 +283,22 @@ pub(crate) struct RemoteTarget {
     _arena: crate::driver::gk_arena::ChannelArena,
 }
 
-/// Per-thread cache of [`RemoteTarget`]s, with the last one used checked first.
+/// Per-thread cache of [`RemoteTarget`]s, with the last one used checked first. Targets of
+/// runtimes dropped since are swept out before this thread's next wake of another runtime and
+/// before its runtime parks (`Context::sweep_remote_targets`).
 #[cfg(feature = "sync")]
-#[derive(Default)]
-pub(crate) struct RemoteTargets {
-    last: Option<(usize, RemoteTarget)>,
-    map: adaptif_gatotkaca_utils::FastU64Map<RemoteTarget>,
-}
+pub(crate) type RemoteTargets = crate::driver::thread::TargetCache<RemoteTarget>;
 
 #[cfg(feature = "sync")]
-impl RemoteTargets {
-    fn get(&mut self, id: usize) -> Option<&mut RemoteTarget> {
-        if !matches!(&self.last, Some((last, _)) if *last == id) {
-            let target = match self.map.remove(&(id as u64)) {
-                Some(t) => t,
-                None => {
-                    use crate::driver::thread::get_waker_sender;
-                    let queue = get_waker_sender(id)?;
-                    RemoteTarget {
-                        // Registers this thread with the runtime's queue (one slab).
-                        sender: queue.sender().ok()?,
-                        _arena: queue.memory().clone(),
-                    }
-                }
-            };
-            if let Some((old, t)) = self.last.replace((id, target)) {
-                self.map.insert(old as u64, t);
-            }
-        }
-        self.last.as_mut().map(|(_, t)| t)
-    }
-
-    /// Forget runtime `id` (gone): its sender is dropped.
-    fn evict(&mut self, id: usize) {
-        if matches!(&self.last, Some((last, _)) if *last == id) {
-            self.last = None;
-        } else {
-            self.map.remove(&(id as u64));
-        }
+impl RemoteTarget {
+    /// The target for runtime `id`, `None` if that runtime is gone.
+    fn new(id: usize) -> Option<Self> {
+        let queue = crate::driver::thread::get_waker_sender(id)?;
+        Some(RemoteTarget {
+            // Registers this thread with the runtime's queue (one slab).
+            sender: queue.sender().ok()?,
+            _arena: queue.memory().clone(),
+        })
     }
 }
 
@@ -562,6 +580,13 @@ impl<D> Runtime<D> {
                     // The hook may have woken or spawned something (tokio's `before_park`):
                     // then only poll the driver, do not sleep.
                     let mut hook_woke = false;
+                    // Before sleeping: drop what this thread holds of runtimes dropped since
+                    // (#1462). A waker dropped with a target may have woken a task here: then
+                    // do not sleep either.
+                    #[cfg(feature = "sync")]
+                    if self.context.sweep_remote_targets() {
+                        hook_woke = !self.context.tasks.is_empty() || poll_pending();
+                    }
                     if let Some(f) = &self.context.park_hooks.on_park {
                         f();
                         hook_woke = !self.context.tasks.is_empty() || poll_pending();
