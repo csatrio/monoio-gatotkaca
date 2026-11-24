@@ -253,10 +253,11 @@ impl Doorbell {
 impl Drop for Doorbell {
     fn drop(&mut self) {
         let waker = {
-            // SAFETY: dropped from task code (the bell is `!Send` and never stored in the driver),
-            // never from inside the driver, so no other reference into its state is alive. The
-            // borrow ends with this block: the bell's waker is only taken under it and dropped
-            // after it (#1479).
+            // SAFETY: the bell is `!Send`, and it is never dropped while the driver borrows its
+            // state: from task code, or from where the driver drops what it holds (a hook, op
+            // data), which it does after its borrow (#1467). So no other reference into its state
+            // is alive. The borrow ends with this block: the bell's waker is only taken under it
+            // and dropped after it (#1479).
             let mut uring = unsafe { UringInner::borrow_mut(&self.driver.0) };
             uring.doorbells.unregister(self.addr.slot)
         };

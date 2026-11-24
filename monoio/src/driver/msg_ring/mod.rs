@@ -158,8 +158,9 @@ pub fn msg_ring_nowait(target: &RingHandle, id: u64, res: i32) -> io::Result<()>
         .user_data(NOWAIT_USER_DATA);
     CURRENT.with(|inner| {
         // SAFETY: a plain read of a counter in the single-threaded driver state. Called from task
-        // code, never from inside the driver (it calls out to nothing under its borrow, #1467),
-        // so no other reference into its state is alive; the borrow ends with the statement.
+        // code, never from inside the driver (see `driver_stats`: under its borrow the driver runs
+        // no outside code but a waker's `clone`, #1467), so no other reference into its state is
+        // alive; the borrow ends with the statement.
         let submitted = unsafe { UringInner::borrow_mut(&inner.0) }.sqes_consumed();
         let queued = inner.with_ring(|ring| {
             // SAFETY: the SQE points to no memory; its fd stays open (see the keepalive below).

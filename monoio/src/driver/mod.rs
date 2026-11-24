@@ -107,9 +107,11 @@ scoped_thread_local!(pub(crate) static CURRENT: Inner);
 #[cfg_attr(docsrs, doc(cfg(feature = "metrics")))]
 pub fn driver_stats() -> DriverStats {
     CURRENT.with(|inner| {
-        // SAFETY: called by user code on the ring's thread, never from inside the driver (it calls
-        // out to nothing under its borrow, #1467), so no other reference into its state is
-        // alive. The borrow only reads the counters and ends with the statement.
+        // SAFETY: called by user code on the ring's thread, never from inside the driver: the only
+        // code outside the driver it runs under its borrow is a waker's `clone` (wakes, drops,
+        // discards and the hook run after it, #1467; a `clone` calling back into the driver is
+        // a bug the debug check reports). So no other reference into its state is alive. The
+        // borrow only reads the counters and ends with the statement.
         unsafe { UringInner::borrow_mut(&inner.0) }.stats()
     })
 }
