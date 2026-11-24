@@ -10,6 +10,9 @@
 #   not pass quietly). Raise it when a skip is dropped or the pin moves; never lower it to make a run pass.
 # lockpin|<name>|<crate>|<version>
 #   after the fresh resolve, `cargo update -p <crate> --precise <version>` (a floating transitive that broke the suite's own tests).
+# patchrev|<name>|<repo>|<rev>
+#   the suite's own [patch.crates-io] git entries of csatrio/<repo> are rewritten to <rev> before the resolve (the suite's
+#   pin may point at an older rev than salvo ships).
 # skip|<name>|<libtest test name (substring)>|<reason>
 #   Passed as `-- --exact --skip <test name>` (`doc:<substring>` for doctests, see below). Every skip needs a reason. Allowed reasons without a decision:
 #   network access to the internet, runtime-independent upstream failures (the test uses no runtime), and known
@@ -17,6 +20,8 @@
 #   time::pause/advance/start_paused tests run. Everything else stays failing.
 #
 # POLICY: the quinn-zc and h3-zc pins equal salvo's Cargo.lock at each shim tag (move them when salvo's lock moves).
+# The h3 pin, its quinn rev (patchrev|h3|quinn-zc) and min|h3 move together when salvo's pins move.
+# Next move: h3-zc 312674c (CZ-H3-PANIC), done by GK9-VERSION.
 # Pinned versions = what crates.io resolves for salvo today. Public repos over https, our forks over ssh.
 # Never pushed to; the runner only clones/fetches.
 
@@ -36,8 +41,9 @@ suite|tokio-rustls|https://github.com/rustls/tokio-rustls|8aebb7c9556ea8024c1b97
 suite|tokio-tungstenite|git@github.com:csatrio/tokio-tungstenite-zc.git|8e56fd7c628527618d2c9eead578c8ac30704496|.|--features url,rustls-tls-webpki-roots
 # csatrio/quinn-zc at salvo's shipped pin (salvo zc-v1.1.1-2 Cargo.lock); quinn + quinn-proto; runtime-tokio + rustls-ring only (no async-std/smol runtime features)
 suite|quinn|git@github.com:csatrio/quinn-zc.git|ea5a4e9cfbc4bc62ceddeb6148de7dc258be4123|.|-p quinn -p quinn-proto --no-default-features --features runtime-tokio,rustls-ring,log
-# csatrio/h3-zc at salvo's shipped pin (salvo zc-v1.1.1-2 Cargo.lock); h3's own tests run on h3-quinn + quinn + tokio
+# csatrio/h3-zc at salvo's shipped pin (salvo zc-v1.1.1-2 Cargo.lock); h3's own tests run on h3-quinn + quinn + tokio; quinn, quinn-proto, quinn-udp resolve at quinn-zc ea5a4e9 (patchrev below), not the 1dd9d64 of h3-zc's own [patch]
 suite|h3|git@github.com:csatrio/h3-zc.git|fcb4fb6666afe0e00554b4f586f9ef9044ad12eb|.|-p h3 -p h3-quinn -p h3-datagram -p h3-webtransport
+patchrev|h3|quinn-zc|ea5a4e9cfbc4bc62ceddeb6148de7dc258be4123
 
 # ---- recorded pass counts (check.sh --deps, SH-VALIDATE-DEPS, 2026-11-20, main 6919093 + this branch) ----
 # hyper: 325 recorded with h2_connect_zero_window_then_release; it is now a known-difference skip, #1320/#1350; PM-approved, question #50/#51

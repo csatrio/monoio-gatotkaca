@@ -43,7 +43,7 @@ while [ $# -gt 0 ]; do
 done
 
 declare -a names=()
-declare -A url=() rev=() wdir=() targs=() skips=() minpass=() lockpins=()
+declare -A url=() rev=() wdir=() targs=() skips=() minpass=() lockpins=() patchrevs=()
 while IFS='|' read -r kind a b c d e; do
   case "$kind" in
     ''|'#'*) ;;
@@ -57,6 +57,10 @@ while IFS='|' read -r kind a b c d e; do
     lockpin)
       if [ -z "$b" ] || [ -z "$c" ]; then gk_fail "$LIST: lockpin of '$a' needs <crate>|<version>"; exit 2; fi
       lockpins[$a]+="$b $c"$'\n' ;;
+    patchrev)
+      case "$c" in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) ;; *) gk_fail "$LIST: patchrev of '$a' needs <repo>|<hex rev>"; exit 2 ;; esac
+      if [ -z "$b" ]; then gk_fail "$LIST: patchrev of '$a' needs <repo>|<hex rev>"; exit 2; fi
+      patchrevs[$a]+="$b $c"$'\n' ;;
     *) gk_fail "$LIST: unknown line kind '$kind'"; exit 2 ;;
   esac
 done < <(grep -v '^[[:space:]]*#' "$LIST" | grep -v '^[[:space:]]*$')
@@ -143,6 +147,14 @@ build_suite() { # name
   # find our root workspace and be rejected as a non-member. Single-package suites get an empty table
   # (idempotent; the checkout above restores the manifest when the rev changes).
   if ! grep -q '^\[workspace' "$wd/Cargo.toml"; then printf '\n[workspace]\n' >> "$wd/Cargo.toml"; fi
+  # patchrev| lines: the suite's own [patch.crates-io] git entries of <repo> (csatrio/<repo>) get <rev>, so the
+  # suite runs against the dependency rev salvo ships. Idempotent; a rev change of the suite restores the file.
+  local pr_r pr_v
+  while read -r pr_r pr_v; do
+    [ -n "$pr_r" ] || continue
+    sed -i -E "/^\[patch/,\$ s#(csatrio/$pr_r\"[^}]*rev = \")[0-9a-f]+#\1$pr_v#" "$wd/Cargo.toml"
+    grep -q "csatrio/$pr_r\".*rev = \"$pr_v\"" "$wd/Cargo.toml" || { gk_fail "$n: patchrev $pr_r $pr_v did not apply to $wd/Cargo.toml"; res[$n]="FAIL patchrev"; return 1; }
+  done <<< "${patchrevs[$n]:-}"
   # crates.io dependents: cargo's --config [patch] (no manifest edit). Tokio-repo suites: the rewritten root manifest.
   cfg=(--config "patch.crates-io.tokio.path=\"$SHIM\"" --config "patch.crates-io.tokio-macros.path=\"$SHIM_MACROS\"")
   export CARGO_TARGET_DIR="$d/target"
