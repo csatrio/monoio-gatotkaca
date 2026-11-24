@@ -2909,6 +2909,13 @@ impl UringInner {
 /// back into the driver came from that discard) is left, in order, for that outer call; this call
 /// returns once a round made no progress.
 ///
+/// The discards of one op run in CQ order only as far as nesting allows (best effort): while an
+/// outer call runs the discard of one op, a nested call (that discard calling back into the
+/// driver, whose reap brings a later CQE of a *second* op) can run the second op's later CQE
+/// before the outer call reaches that op's earlier one. Every `discard_cqe` must therefore be
+/// order-insensitive, as the current ones are (a provided buffer back to its ring, a fd
+/// closed); each pending discard holds its own `Rc` of the data, so none outlives it.
+///
 /// Not `#[cold]`: every park or submit that completed an op comes here.
 fn run_deferred_slow(cell: &UnsafeCell<UringInner>) {
     loop {
@@ -2959,7 +2966,7 @@ fn run_deferred_slow(cell: &UnsafeCell<UringInner>) {
         slots.clear();
         // SAFETY: as above; what ran has returned and nothing else borrows the state. Gives the
         // allocations back unless new work came meanwhile, and puts the busy discards in front
-        // of new ones (the CQ order).
+        // of new ones (CQ order for their op, best effort: see the doc above).
         let mut inner = unsafe { UringInner::borrow_mut(cell) };
         if inner.wakes.is_empty() {
             inner.wakes = wakes;

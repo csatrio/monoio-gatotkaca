@@ -175,7 +175,8 @@ pub(crate) trait Discard {
 /// [`Completed::discard`], and the driver runs it once it released its state. The `RefCell` is
 /// only borrowed there, outside the driver state; a discard that re-enters the driver and leads
 /// to another discard of the same op finds it borrowed and leaves that CQE for later (see
-/// `run_deferred` in `uring/mod.rs`).
+/// `run_deferred` in `uring/mod.rs`; the discards of one op keep CQ order only as far as that
+/// nesting allows, so `discard_cqe` must not depend on it).
 pub(crate) type SharedDiscard = Rc<RefCell<dyn Discard>>;
 
 /// Owns the data of a dropped multishot op until its final CQE.
