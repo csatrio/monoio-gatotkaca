@@ -858,8 +858,14 @@ impl IoUringDriver {
 
         let mut sq = inner.uring.submission();
         // SAFETY: the SQE points at `inner.timespec`, a field of the `UringInner` that outlives the
-        // ring; the caller enters right after this push and the kernel copies the timespec when it
-        // prepares the SQE, before `install_timeout` can overwrite it. `flush_space` made room.
+        // ring, so the pointer stays valid; `flush_space` made room. The kernel copies the
+        // timespec when it prepares the SQE: without SQPOLL that happens inside the enter the
+        // caller makes right after this push, before `install_timeout` can overwrite the field.
+        // With SQPOLL the SQ thread may prepare it later, and a following park could rewrite the
+        // field first (the wait then uses the newer timeout: a wrong wake time, not a memory
+        // error, since the field stays allocated). This path only runs without `ext_arg`
+        // (Linux < 5.11), which no `min-kernel-*` build accepts (`check_min_kernel` requires
+        // 6.1+), so under min-kernel-6-13 it is unreachable.
         let _ = unsafe { sq.push(&entry) };
     }
 
