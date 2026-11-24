@@ -14,6 +14,11 @@
 //!   one wakeup. A sender rings only while the receiver's `waiting` flag is set (so a thread's
 //!   sender that is dropped while the receiver is awake rings nothing), and the last
 //!   `EventSender`'s drop wakes a waiting receiver.
+//! - A thread's cached sender holds its channel (and the channel's arena) until the thread
+//!   exits or drops it: at its next send into another channel, when it drops the last
+//!   `EventSender` or the receiver of any channel, or when [`drop_dead_senders`] runs (a
+//!   multi-thread runtime's shutdown, once its workers are gone). Each drops every cached sender
+//!   into a closed channel.
 
 #[cfg(feature = "metrics")]
 use std::sync::atomic::AtomicU64;
@@ -162,7 +167,7 @@ impl EventChannelBuilder {
         let err = |e: GkTreiberChannelError| {
             io::Error::new(io::ErrorKind::OutOfMemory, format!("event_channel: {e}"))
         };
-        let chan = GkTreiberChannel::with_memory(config, arena).map_err(err)?;
+        let chan = GkTreiberChannel::with_memory(config, arena.clone()).map_err(err)?;
         let rx = chan
             .receiver_with_waker(BellWaker {
                 bell: None,
@@ -185,6 +190,7 @@ impl EventChannelBuilder {
             receiver_alive: AtomicBool::new(true),
             wake,
             close_bell: Mutex::new(None),
+            _arena: arena,
         });
         let receiver = EventReceiver {
             shared: shared.clone(),
@@ -361,6 +367,9 @@ struct Shared<T: Send + 'static> {
     /// The receiver's doorbell for the last sender's drop. Locked when the receiver binds a
     /// new doorbell and by the last sender's drop only.
     close_bell: Mutex<Option<BellAddr>>,
+    /// The channel's arena, held here too: the channel's own handles to it live in the arena's
+    /// memory, which LeakSanitizer does not scan (see `gk_arena`).
+    _arena: ChannelArena,
 }
 
 struct Queued {
@@ -437,6 +446,32 @@ impl<T: Send + 'static> AnyCached for Cached<T> {
 thread_local! {
     /// This thread's senders, by channel id.
     static SENDERS: RefCell<FastU64Map<Box<dyn AnyCached>>> = RefCell::new(FastU64Map::new());
+}
+
+/// Take this thread's cached senders into closed channels out of `cache`.
+fn take_dead(cache: &mut FastU64Map<Box<dyn AnyCached>>) -> Vec<Box<dyn AnyCached>> {
+    let dead: Vec<u64> = cache
+        .iter()
+        .filter(|(_, c)| c.is_dead())
+        .map(|(&id, _)| id)
+        .collect();
+    dead.iter().filter_map(|id| cache.remove(id)).collect()
+}
+
+/// Drop this thread's cached senders into closed channels (receiver or every `EventSender`
+/// gone). Each holds its channel's `Shared` and arena. Does nothing while the cache is borrowed
+/// (a cached sender's drop that drops a message whose `Drop` gets here) or torn down.
+pub(crate) fn drop_dead_senders() {
+    let dead = SENDERS
+        .try_with(|cache| {
+            cache
+                .try_borrow_mut()
+                .map(|mut cache| take_dead(&mut cache))
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    // Outside the borrow: dropping a sender may drop messages, whose `Drop` may send.
+    drop(dead);
 }
 
 /// What a send did with the value.
@@ -534,12 +569,7 @@ impl<T: Send + 'static> EventSender<T> {
                     let tx = shared.chan.sender().ok()?;
                     // Senders into closed channels go now (dropped below, outside the borrow:
                     // dropping one may drop messages, whose `Drop` may send).
-                    let dead: Vec<u64> = cache
-                        .iter()
-                        .filter(|(_, c)| c.is_dead())
-                        .map(|(&id, _)| id)
-                        .collect();
-                    evicted.extend(dead.iter().filter_map(|id| cache.remove(id)));
+                    evicted.extend(take_dead(&mut cache));
                     cache.insert(
                         shared.id,
                         Box::new(Cached {
@@ -615,9 +645,8 @@ impl<T: Send + 'static> Drop for EventSender<T> {
     fn drop(&mut self) {
         // The last sender wakes a waiting receiver, so it can return `None`. SeqCst on both
         // sides: either we see `waiting`, or the receiver sees `senders == 0` after setting it.
-        if self.shared.senders.fetch_sub(1, Ordering::SeqCst) == 1
-            && self.shared.wake.waiting.load(Ordering::SeqCst)
-        {
+        let last = self.shared.senders.fetch_sub(1, Ordering::SeqCst) == 1;
+        if last && self.shared.wake.waiting.load(Ordering::SeqCst) {
             // Rung at most once (`ring_if_waiting` clears the flag).
             let bell = self
                 .shared
@@ -626,6 +655,10 @@ impl<T: Send + 'static> Drop for EventSender<T> {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             Wake::ring_if_waiting(&self.shared.wake, bell.as_ref());
+        }
+        if last {
+            // The channel is closed: this thread's cached sender into it goes now.
+            drop_dead_senders();
         }
     }
 }
@@ -897,6 +930,8 @@ impl<T: Send + 'static> Drop for EventReceiver<T> {
         if self.read.is_some() {
             self.shared.wake.signal_fallback();
         }
+        // The channel is closed: this thread's cached sender into it goes now.
+        drop_dead_senders();
     }
 }
 

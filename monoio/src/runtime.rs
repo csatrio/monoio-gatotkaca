@@ -238,6 +238,9 @@ pub(crate) fn wake_remote(id: usize, waker: std::task::Waker) {
 #[cfg(feature = "sync")]
 pub(crate) struct RemoteTarget {
     sender: crate::driver::thread::WakerSender,
+    /// The queue's arena, held here too: the sender's handles to it live in the arena's memory,
+    /// which LeakSanitizer does not scan (see `gk_arena`).
+    _arena: crate::driver::gk_arena::ChannelArena,
 }
 
 /// Per-thread cache of [`RemoteTarget`]s, with the last one used checked first.
@@ -256,9 +259,11 @@ impl RemoteTargets {
                 Some(t) => t,
                 None => {
                     use crate::driver::thread::get_waker_sender;
+                    let queue = get_waker_sender(id)?;
                     RemoteTarget {
                         // Registers this thread with the runtime's queue (one slab).
-                        sender: get_waker_sender(id)?.sender().ok()?,
+                        sender: queue.sender().ok()?,
+                        _arena: queue.memory().clone(),
                     }
                 }
             };

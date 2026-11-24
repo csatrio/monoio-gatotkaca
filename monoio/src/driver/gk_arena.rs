@@ -25,6 +25,10 @@
 //! - Every clone shares the mapping. A channel keeps a clone in its shared state and in every
 //!   sender's thread channel, so senders cached by other threads keep the memory mapped after
 //!   the receiver and the factory are gone.
+//! - Those clones live in the arena's own memory, which LeakSanitizer does not scan (anonymous
+//!   mmaps are not roots): an arena whose only handles are there looks leaked to it while it is
+//!   still in use. So whoever holds a channel, sender or receiver outside the arena (the event
+//!   channel's `Shared`, the driver, a `RemoteTarget`) keeps a clone of the arena next to it.
 
 use std::{
     alloc::Layout,

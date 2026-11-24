@@ -1605,6 +1605,10 @@ impl Runtime {
                         }
                     }
                 }
+                // The workers' control channels are closed now: this thread's cached senders
+                // into them (from `block_on`, `spawn` and the shutdown above) hold the channels
+                // and their arenas until it sends into another channel or exits otherwise.
+                crate::driver::drop_dead_senders();
             }
         }
         // A drop gives the pool a short grace to stop its idle threads (so `on_thread_stop` has

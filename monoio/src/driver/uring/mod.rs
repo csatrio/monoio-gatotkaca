@@ -551,6 +551,11 @@ pub(crate) struct UringInner {
     #[cfg(feature = "sync")]
     _waker_keepalive: super::thread::WakerSender,
 
+    // The remote-waker queue's arena, held here too: the queue's own handles to it live in the
+    // arena's memory, which LeakSanitizer does not scan (see `gk_arena`).
+    #[cfg(feature = "sync")]
+    _waker_arena: super::gk_arena::ChannelArena,
+
     // Uring support ext_arg
     ext_arg: bool,
 
@@ -659,6 +664,7 @@ impl IoUringDriver {
         // Unbounded: nodes live in a lazily mapped arena that grows as needed.
         let (waker_queue, waker_rx, waker_keepalive) =
             super::thread::waker_queue(shared_waker.clone())?;
+        let waker_arena = waker_queue.memory().clone();
 
         let inner = Rc::new(UnsafeCell::new(UringInner {
             ops: Ops::new(),
@@ -671,6 +677,7 @@ impl IoUringDriver {
             eventfd_read_dst: Box::new([0_u8; 8]),
             waker_rx,
             _waker_keepalive: waker_keepalive,
+            _waker_arena: waker_arena,
             external: Default::default(),
             sqes_consumed: 0,
             #[cfg(feature = "metrics")]

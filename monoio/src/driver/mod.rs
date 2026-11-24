@@ -27,6 +27,7 @@ use std::{
 };
 
 pub(crate) use self::fixed_files::register_fixed_files;
+pub(crate) use self::msg_ring::drop_dead_senders;
 use self::op::{CompletionMeta, Op, OpAble};
 #[doc(hidden)]
 pub use self::uring::layout;
