@@ -16,6 +16,7 @@
 #   shim differences decided in SH-RT (each such skip names it). The paused clock is supported by the shim, so
 #   time::pause/advance/start_paused tests run. Everything else stays failing.
 #
+# POLICY: the quinn-zc and h3-zc pins equal salvo's Cargo.lock at each shim tag (move them when salvo's lock moves).
 # Pinned versions = what crates.io resolves for salvo today. Public repos over https, our forks over ssh.
 # Never pushed to; the runner only clones/fetches.
 
@@ -33,10 +34,10 @@ suite|tokio-stream|https://github.com/tokio-rs/tokio|bc0933ccffb62e010d3ccb497ab
 suite|tokio-rustls|https://github.com/rustls/tokio-rustls|8aebb7c9556ea8024c1b974b84a4a6f2e306889a|.|
 # csatrio/tokio-tungstenite-zc origin/main (its [patch.crates-io] puts tungstenite on the private tungstenite-zc: kept)
 suite|tokio-tungstenite|git@github.com:csatrio/tokio-tungstenite-zc.git|8e56fd7c628527618d2c9eead578c8ac30704496|.|--features url,rustls-tls-webpki-roots
-# csatrio/quinn-zc origin/main; runtime-tokio + rustls-ring only (no async-std/smol runtime features)
-suite|quinn|git@github.com:csatrio/quinn-zc.git|93349bc4d2120e5385249b628dad1a36194f7528|.|-p quinn --no-default-features --features runtime-tokio,rustls-ring,log
-# csatrio/h3-zc origin/main; h3's own tests run on h3-quinn + quinn (crates.io 0.11, h3-zc has no [patch] to quinn-zc) + tokio
-suite|h3|git@github.com:csatrio/h3-zc.git|56cad7df61cba8829cd25d3dd45e53bfb8e12004|.|-p h3 -p h3-quinn
+# csatrio/quinn-zc at salvo's shipped pin (salvo zc-v1.1.1-2 Cargo.lock); quinn + quinn-proto; runtime-tokio + rustls-ring only (no async-std/smol runtime features)
+suite|quinn|git@github.com:csatrio/quinn-zc.git|ea5a4e9cfbc4bc62ceddeb6148de7dc258be4123|.|-p quinn -p quinn-proto --no-default-features --features runtime-tokio,rustls-ring,log
+# csatrio/h3-zc at salvo's shipped pin (salvo zc-v1.1.1-2 Cargo.lock); h3's own tests run on h3-quinn + quinn + tokio
+suite|h3|git@github.com:csatrio/h3-zc.git|fcb4fb6666afe0e00554b4f586f9ef9044ad12eb|.|-p h3 -p h3-quinn -p h3-datagram -p h3-webtransport
 
 # ---- recorded pass counts (check.sh --deps, SH-VALIDATE-DEPS, 2026-11-20, main 6919093 + this branch) ----
 # hyper: 325 recorded with h2_connect_zero_window_then_release; it is now a known-difference skip, #1320/#1350; PM-approved, question #50/#51
@@ -49,8 +50,8 @@ min|tokio-util|418
 min|tokio-stream|184
 min|tokio-rustls|22
 min|tokio-tungstenite|8
-min|quinn|29
-min|h3|258
+min|quinn|384
+min|h3|285
 
 # ---- skips (one per line; the reason is mandatory) ----
 
