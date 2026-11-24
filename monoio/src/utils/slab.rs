@@ -131,7 +131,9 @@ impl<T> Slab<T> {
         }
     }
 
-    /// Shared access to the value of `key`, if occupied.
+    /// Shared access to the value of `key`, if occupied. Only the tests use it since the tick
+    /// no longer prefetches the task of a waker (#1467: wakes run after the reap).
+    #[cfg(test)]
     #[inline]
     pub(crate) fn peek(&self, key: usize) -> Option<&T> {
         let entry = self.entry_ptr(key)?;

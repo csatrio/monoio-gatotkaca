@@ -404,15 +404,6 @@ impl MaybeFdLifecycle {
         Self { lifecycle }
     }
 
-    /// The waker of a single-shot op whose future waits for it, if any.
-    #[inline]
-    pub(crate) fn waiting_waker(&self) -> Option<&Waker> {
-        match &self.lifecycle {
-            Lifecycle::Waiting(_, waker) => Some(waker),
-            _ => None,
-        }
-    }
-
     /// Whether the kernel may still post a CQE for this op, or read or write its data: every
     /// state but a final result (`Completed`, `Notified`) and a multishot op whose final CQE is
     /// in. The driver's shutdown waits for these and never frees the data of one.

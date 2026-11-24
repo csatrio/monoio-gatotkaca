@@ -125,7 +125,7 @@ const PUSH_RETRIES: usize = 8;
 const CQE_BATCH: usize = 32;
 /// How many CQEs ahead `tick` prefetches op slots.
 const PREFETCH_AHEAD: usize = 4;
-/// How many CQEs ahead `tick` prefetches the task an op will wake (its slot must be in cache).
+/// How many wakes ahead `run_deferred` prefetches the task a collected waker will wake.
 const PREFETCH_TASK_AHEAD: usize = 2;
 
 /// The file a cancel-by-fd targets.
@@ -1163,10 +1163,6 @@ impl UringInner {
             for i in 0..batch.len() {
                 if let Some(ahead) = batch.get(i + PREFETCH_AHEAD) {
                     self.ops.prefetch(ahead.user_data());
-                }
-                // Its slot was prefetched a few CQEs ago: prefetch the task it will wake.
-                if let Some(ahead) = batch.get(i + PREFETCH_TASK_AHEAD) {
-                    self.ops.prefetch_task(ahead.user_data());
                 }
                 let cqe = &batch[i];
                 self.handle_cqe(cqe, small_io_max);
@@ -2746,20 +2742,6 @@ impl Ops {
         }
     }
 
-    /// Prefetch the task (header) the waker of a driver op CQE would wake.
-    #[inline]
-    fn prefetch_task(&self, user_data: u64) {
-        if user_data >> 61 == 0 {
-            if let Some(waker) = self
-                .slab
-                .peek(user_data as usize)
-                .and_then(MaybeFdLifecycle::waiting_waker)
-            {
-                crate::utils::slab::prefetch_read(waker.data());
-            }
-        }
-    }
-
     // Insert a new operation
     #[inline]
     pub(crate) fn insert(&mut self, is_fd: bool, kind: OpKind) -> usize {
@@ -2926,8 +2908,8 @@ impl UringInner {
 /// A CQE whose op data is busy (a `run_deferred` up the stack is discarding with it, and the call
 /// back into the driver came from that discard) is left, in order, for that outer call; this call
 /// returns once a round made no progress.
-#[cold]
-#[inline(never)]
+///
+/// Not `#[cold]`: every park or submit that completed an op comes here.
 fn run_deferred_slow(cell: &UnsafeCell<UringInner>) {
     loop {
         let (mut wakes, mut discards, mut slots) = {
@@ -2944,9 +2926,21 @@ fn run_deferred_slow(cell: &UnsafeCell<UringInner>) {
             )
         };
         let mut progress = !wakes.is_empty() || !slots.is_empty();
-        for (waker, cqe_res) in wakes.drain(..) {
+        // With many ops completing at once the tasks are cold: prefetch the task (header) a
+        // waker wakes a few wakes before waking it.
+        for (waker, _) in wakes.iter().take(PREFETCH_TASK_AHEAD) {
+            crate::utils::slab::prefetch_read(waker.data());
+        }
+        let mut drain = wakes.drain(..);
+        while let Some((waker, cqe_res)) = drain.next() {
+            // `as_slice()[0]` is the next wake: index `PREFETCH_TASK_AHEAD - 1` is the one
+            // `PREFETCH_TASK_AHEAD` after this.
+            if let Some((ahead, _)) = drain.as_slice().get(PREFETCH_TASK_AHEAD - 1) {
+                crate::utils::slab::prefetch_read(ahead.data());
+            }
             wake_with_hint(waker, cqe_res);
         }
+        drop(drain);
         let mut busy = Vec::new();
         for (data, cqe) in discards.drain(..) {
             let ran = match data.try_borrow_mut() {
