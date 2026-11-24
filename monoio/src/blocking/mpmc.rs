@@ -15,6 +15,8 @@
 //! its one free list per block size and its byte counter shared by every thread.) Runtimes beyond
 //! `max_lanes` share one locked queue.
 
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 use std::{
     cell::UnsafeCell,
     mem::MaybeUninit,
@@ -125,7 +127,14 @@ pub(crate) struct MpmcQueue<J> {
     poll: Duration,
 }
 
+// SAFETY: only the raw `home` pointers of the nodes (into `homes`, which the queue owns and never
+// reallocates) keep this from being auto `Send`. Moving the queue moves the jobs it owns, hence
+// `J: Send`; nothing in it is tied to a thread.
 unsafe impl<J: Send> Send for MpmcQueue<J> {}
+// SAFETY: every `&self` path is synchronised: the lanes and chains of `GkTreiberMpmc` are atomic
+// (a worker takes a node once), each `Home::returned` is an atomic stack (workers push with CAS,
+// the lane's producer swaps), `inject` is a `Mutex`, and `push`/`drain_lane` on a lane's
+// `UnsafeCell` are `unsafe`, one thread per lane. Jobs cross threads by value, hence `J: Send`.
 unsafe impl<J: Send> Sync for MpmcQueue<J> {}
 
 impl<J> MpmcQueue<J> {
@@ -211,7 +220,10 @@ pub(crate) enum MpmcLane<J> {
     Inject,
 }
 
-// The home pointer points into the queue, which outlives its lanes; one thread at a time.
+// SAFETY: the `home` pointer points into the queue, which outlives its lanes, and only atomics
+// are reached through it; the `UnsafeCell` state is used by one thread at a time (`push` and
+// `drain_lane` contract), so the lane may move to another thread. Its cached nodes hold no job;
+// its queued jobs are `J: Send`.
 unsafe impl<J: Send> Send for MpmcLane<J> {}
 
 pub(crate) enum MpmcBatch<'a, J> {
@@ -294,8 +306,10 @@ impl<J: Send + 'static> JobQueue<J> for MpmcQueue<J> {
 
     unsafe fn drain_lane(&self, lane: &MpmcLane<J>, f: &mut dyn FnMut(J)) {
         match lane {
-            // Safety: as for `push`.
             MpmcLane::Lane(lane) => {
+                // SAFETY: as for `push`: the caller guarantees one thread at a time on the lane,
+                // so the `&mut` to its state is unique; `drain` hands each node out once, holding
+                // its job, as `into_job` requires.
                 unsafe { (*lane.get()).lane.drain(|node| f(into_job(node))) };
             }
             MpmcLane::Inject => {
@@ -339,6 +353,7 @@ mod tests {
         let q = MpmcQueue::<u32>::new(2, 4, Duration::from_micros(50));
         let lane = q.register();
         for i in 0..8 {
+            // SAFETY: only this thread uses `lane`.
             unsafe { q.push(&lane, i) };
         }
         assert_eq!(take_all(&q), (0..8).collect::<Vec<_>>());
@@ -346,9 +361,12 @@ mod tests {
         let MpmcLane::Lane(state) = &lane else {
             panic!("expected a lane");
         };
+        // SAFETY: the shared read of the lane state only copies `home` out and ends at once (no
+        // push is running); `home` points into `q.homes`, which outlives `returned`.
         let returned = unsafe { &(*(*state.get()).home).returned };
         assert!(!returned.load(Acquire).is_null());
         for i in 0..8 {
+            // SAFETY: only this thread uses `lane`.
             unsafe { q.push(&lane, 10 + i) };
         }
         assert!(
@@ -364,6 +382,7 @@ mod tests {
         let q = MpmcQueue::<Arc<()>>::new(1, 4, Duration::from_micros(50));
         let lane = q.register();
         for _ in 0..6 {
+            // SAFETY: only this thread uses `lane`.
             unsafe { q.push(&lane, counter.clone()) };
         }
         // Take some (their nodes come home), leave the rest queued.
@@ -386,9 +405,11 @@ mod tests {
         let q = MpmcQueue::<u32>::new(1, 4, Duration::from_micros(50));
         let lane = q.register();
         for i in 0..5 {
+            // SAFETY: only this thread uses `lane`.
             unsafe { q.push(&lane, i) };
         }
         let mut got = Vec::new();
+        // SAFETY: only this thread uses `lane`.
         unsafe { q.drain_lane(&lane, &mut |j| got.push(j)) };
         assert_eq!(got, [0, 1, 2, 3, 4]);
         assert!(!q.has_work());

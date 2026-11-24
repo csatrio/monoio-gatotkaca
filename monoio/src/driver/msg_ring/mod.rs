@@ -9,6 +9,8 @@
 //! - [`event_channel`]: a lock-free channel from any thread (ring or not) to a runtime thread,
 //!   woken with `MSG_RING` from ring threads and through an eventfd otherwise.
 
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 mod event_channel;
 
 use std::{
@@ -154,13 +156,16 @@ pub fn msg_ring_nowait(target: &RingHandle, id: u64, res: i32) -> io::Result<()>
         .flags(squeue::Flags::SKIP_SUCCESS)
         .user_data(NOWAIT_USER_DATA);
     CURRENT.with(|inner| {
+        // SAFETY: a plain read of a counter in the single-threaded driver state. The driver is
+        // not borrowed here (it calls out only to wakers, which just queue tasks, and to the
+        // hook after releasing its state), and no runtime code runs inside this closure.
         let submitted = unsafe { (*inner.0.get()).sqes_consumed() };
-        // The driver is not borrowed here: no runtime code runs inside this closure.
         let queued = inner.with_ring(|ring| {
             // SAFETY: the SQE points to no memory; its fd stays open (see the keepalive below).
             if unsafe { ring.submission().push(&sqe) }.is_err() {
                 // Full: flush to the kernel ourselves, then retry once.
                 ring.submit()?;
+                // SAFETY: the same SQE as above, with the same guarantees.
                 if unsafe { ring.submission().push(&sqe) }.is_err() {
                     return Err(io::Error::from_raw_os_error(libc::EBUSY));
                 }

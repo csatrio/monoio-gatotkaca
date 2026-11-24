@@ -1,3 +1,5 @@
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 use std::{
     cell::{Cell, Ref, RefCell, UnsafeCell},
     fmt,
@@ -718,13 +720,12 @@ where
     }
 }
 
-// SAFETY: the aliasing rules on `Stream`. The session, used by both sides, is behind a
-// `RefCell` and only borrowed in synchronous `with_session` scopes, never across an await;
-// the read side's future touches only `rd`, the session and `IO`'s read side (`SharedReader`);
-// the write side's future only `wr`, the session and `IO`'s write side (`SharedWriter`), so one
-// future per side may be polled interleaved. `Stream` is `!Sync` (`UnsafeCell`), so that only
-// happens on one thread. The read side never writes: a TLS error's alert is left to the write
-// half (`send_alert` is ignored here).
+// SAFETY: aliasing rules on `Stream`. The shared session is a `RefCell` borrowed only inside
+// synchronous `with_session` scopes; a read-side future uses only `rd`, the session and `IO`'s
+// read side (`SharedReader`), a write-side one only `wr`, the session and `IO`'s write side
+// (`SharedWriter`): one per side may interleave. The safe `&self` methods and `Debug` touch only
+// the session (`RefCell`), `coalesce` (`Cell`) and `IO`'s own `Debug`. `Stream` is `!Sync`. The
+// read side never writes (a TLS error's alert is left to the write half).
 unsafe impl<IO: Split, C, SD: SideData + 'static> Split for Stream<IO, C>
 where
     C: DerefMut + Deref<Target = ConnectionCommon<SD>>,

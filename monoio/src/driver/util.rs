@@ -20,14 +20,21 @@ pub(super) fn timespec(duration: std::time::Duration) -> io_uring::types::Timesp
 #[macro_export]
 macro_rules! syscall {
     ($fn: ident @FD ( $($arg: expr),* $(,)* ) ) => {{
+        // SAFETY: the caller of the macro must pass arguments valid for `libc::$fn` (pointers to
+        // live memory of the right size, flags it accepts); a bad fd number is not UB, the call
+        // fails with an error code (-1 and `errno`), turned into `Err` below.
         let res = unsafe { libc::$fn($($arg, )*) };
         if res == -1 {
             Err(std::io::Error::last_os_error())
         } else {
+            // SAFETY: `res` is the fd the successful call just returned, owned by the result.
             Ok(unsafe { $crate::driver::op::MaybeFd::new_fd(res as u32) })
         }
     }};
     ($fn: ident @NON_FD ( $($arg: expr),* $(,)* ) ) => {{
+        // SAFETY: the caller of the macro must pass arguments valid for `libc::$fn` (pointers to
+        // live memory of the right size, flags it accepts); a bad fd number is not UB, the call
+        // fails with an error code (-1 and `errno`), turned into `Err` below.
         let res = unsafe { libc::$fn($($arg, )*) };
         if res == -1 {
             Err(std::io::Error::last_os_error())
@@ -36,6 +43,9 @@ macro_rules! syscall {
         }
     }};
     ($fn: ident @RAW ( $($arg: expr),* $(,)* ) ) => {{
+        // SAFETY: the caller of the macro must pass arguments valid for `libc::$fn` (pointers to
+        // live memory of the right size, flags it accepts); a bad fd number is not UB, the call
+        // fails with an error code (-1 and `errno`), turned into `Err` below.
         let res = unsafe { libc::$fn($($arg, )*) };
         if res == -1 {
             Err(std::io::Error::last_os_error())

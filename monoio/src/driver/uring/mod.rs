@@ -1,5 +1,7 @@
 //! Monoio Uring Driver.
 
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 use std::{
     cell::UnsafeCell,
     io,
@@ -25,6 +27,8 @@ use super::{
 use crate::utils::slab::Slab;
 
 mod ignored;
+// TODO(CZ-UNSAFE-DOCS): lifecycle.rs has no SAFETY notes yet (follow-up issue)
+#[allow(clippy::undocumented_unsafe_blocks)]
 mod lifecycle;
 pub(crate) use ignored::IgnoredData;
 #[cfg(feature = "sync")]
@@ -531,6 +535,9 @@ fn register_ring_fd(fd: RawFd) -> io::Result<i32> {
         resv: 0,
         data: fd as u64,
     };
+    // SAFETY: `io_uring_register(IORING_REGISTER_RING_FDS)` with `nr_args = 1` reads and writes one
+    // `struct io_uring_rsrc_update`; `up` is a live mutable local of that `repr(C)` layout that
+    // outlives the call, and `fd` is the ring fd just built (a bad fd only makes the call fail).
     let ret = unsafe {
         libc::syscall(
             libc::SYS_io_uring_register,
@@ -693,6 +700,8 @@ impl IoUringDriver {
         // Create eventfd and register it to the ring.
         let waker = {
             let fd = crate::syscall!(eventfd@RAW(0, libc::EFD_CLOEXEC))?;
+            // SAFETY: `fd` was just returned by `eventfd` (checked for errors above) and nothing
+            // else owns it, so the `File` takes sole ownership and closes it once.
             unsafe {
                 use std::os::unix::io::FromRawFd;
                 std::fs::File::from_raw_fd(fd)
@@ -761,6 +770,10 @@ impl IoUringDriver {
     #[cfg(feature = "metrics")]
     #[cfg_attr(docsrs, doc(cfg(feature = "metrics")))]
     pub fn stats(&self) -> DriverStats {
+        // SAFETY: the driver is single-threaded (`Rc`, `!Send`) and this public method is called by
+        // user code, never while the driver borrows its state (park/tick/reap); the borrow only
+        // reads the counters and ends with the expression, nothing in it calls back into the
+        // driver.
         unsafe { (*self.inner.get()).stats() }
     }
 
@@ -769,12 +782,20 @@ impl IoUringDriver {
     #[cfg(feature = "metrics")]
     #[cfg_attr(docsrs, doc(cfg(feature = "metrics")))]
     pub fn reset_stats(&self) {
+        // SAFETY: the driver is single-threaded (`Rc`, `!Send`) and this public method is called by
+        // user code, never while the driver borrows its state (park/tick/reap); the borrow only
+        // resets the counters and ends with the expression, nothing in it calls back into the
+        // driver.
         unsafe { (*self.inner.get()).reset_stats() }
     }
 
     /// Whether the ring fd is registered (asked with `RuntimeBuilder::register_ring_fd` and
     /// supported by the kernel, 5.18+).
     pub fn is_ring_fd_registered(&self) -> bool {
+        // SAFETY: the driver is single-threaded (`Rc`, `!Send`) and this public method is called by
+        // user code, never while the driver borrows its state (park/tick/reap); the borrow only
+        // reads one config field and ends with the expression, nothing in it calls back into the
+        // driver.
         unsafe { (*self.inner.get()).cfg.ring_index >= 0 }
     }
 
@@ -809,6 +830,9 @@ impl IoUringDriver {
         .user_data(EVENTFD_USERDATA);
 
         let mut sq = inner.uring.submission();
+        // SAFETY: the SQE points at the futex word in the `Arc`ed `shared_waker` or at the boxed
+        // `eventfd_read_dst`, both owned by `UringInner` until the ring is gone (`final_drain`
+        // leaks the box if the read is still in flight); `flush_space` made room for it.
         let _ = unsafe { sq.push(&entry) };
         inner.eventfd_installed = true;
     }
@@ -820,10 +844,18 @@ impl IoUringDriver {
             .user_data(TIMEOUT_USERDATA);
 
         let mut sq = inner.uring.submission();
+        // SAFETY: the SQE points at `inner.timespec`, a field of the `UringInner` that outlives the
+        // ring; the caller enters right after this push and the kernel copies the timespec when it
+        // prepares the SQE, before `install_timeout` can overwrite it. `flush_space` made room.
         let _ = unsafe { sq.push(&entry) };
     }
 
     fn inner_park(&self, timeout: Option<Duration>) -> io::Result<()> {
+        // SAFETY: `park` is called by the runtime between task polls, so no other reference into
+        // the driver state is alive (single thread, `Rc`). Wakers run under this borrow (foreign
+        // wakers here, op wakers in `tick`); they only queue tasks. The borrow ends before
+        // `drop_deferred`/`deliver`, which run op-data drops and CQE hooks that call back into the
+        // driver.
         let inner = unsafe { &mut *self.inner.get() };
 
         #[allow(unused_mut)]
@@ -959,6 +991,10 @@ impl Driver for IoUringDriver {
     }
 
     fn submit(&self) -> io::Result<()> {
+        // SAFETY: called by the runtime between task polls, so no other reference into the driver
+        // state is alive. `tick` wakes wakers under this borrow (they only queue tasks); the
+        // borrow's last use is before `drop_deferred`/`deliver`, which may call back into the
+        // driver.
         let inner = unsafe { &mut *self.inner.get() };
         if inner.nothing_to_enter() {
             // No enter, but the kernel may still pick buffers from task work.
@@ -973,6 +1009,9 @@ impl Driver for IoUringDriver {
         // Foreign wakers: a ready queue that never empties never parks, so drain them here too.
         #[cfg(feature = "sync")]
         {
+            // SAFETY: the borrow above is dead (last used before `drop_deferred`), and `deliver`
+            // has returned; foreign wakers only queue tasks, so nothing re-enters while this one is
+            // alive.
             let inner = unsafe { &mut *self.inner.get() };
             while let Some(w) = inner.waker_rx.try_recv() {
                 w.wake();
@@ -1347,7 +1386,9 @@ impl UringInner {
         } else {
             self.stats.enter_submit += 1;
         });
-        // `arg` (and the timespec it points to) outlives the call.
+        // SAFETY: `io_uring_enter` on our ring fd (or its registered index with `REGISTERED_RING`);
+        // `arg_ptr` is null or points to `arg`, a live `repr(C)` `io_uring_getevents_arg` of
+        // `arg_size` bytes whose `ts` points to `*ts`, and both outlive the call.
         let ret = unsafe {
             libc::syscall(
                 libc::SYS_io_uring_enter,
@@ -1500,7 +1541,10 @@ impl UringInner {
         let index = self.ops.insert(T::RET_IS_FD, T::KIND);
         let sqe = sqe.user_data(index as _);
 
-        // Can't fail: there is room; if it does, free the slot again.
+        // SAFETY: the SQE points into `data` (built by its `uring_op`); the caller keeps `data` in
+        // the op handle until the CQE and, if it drops it earlier, hands it to the slot
+        // (`drop_op`), which keeps it until the last CQE. Can't fail: there is room; if it does,
+        // free the slot again.
         let pushed = unsafe { sq.push(&sqe) };
         drop(sq);
         if pushed.is_err() {
@@ -1543,7 +1587,9 @@ impl UringInner {
             i += 1;
             sqe.user_data(index as _)
         });
-        // Can't fail: there is room for all; if it does, free the slots again.
+        // SAFETY: the SQEs come from `raw::submit_chain`, whose contract makes every pointer point
+        // into heap memory of the `data` that `ChainOp` then owns until the CQEs (or hands to the
+        // slots on drop). Can't fail: there is room for all; if it does, free the slots again.
         let pushed = unsafe { sq.push_multiple(&sqes) };
         drop(sq);
         if pushed.is_err() {
@@ -1593,7 +1639,9 @@ impl UringInner {
         #[cfg(feature = "metrics")]
         let opcode = (sqe.get_opcode() as usize).min(63);
 
-        // Can't fail: there is room for both; if it does, free the slot again.
+        // SAFETY: the op SQE points into `data`, kept by the caller as for `push_op`; the link
+        // timeout points at `ts`, which the callers keep boxed with the op data until it completed
+        // (see the doc above). Can't fail: there is room for both; if it does, free the slot again.
         let pushed = unsafe { sq.push_multiple(&[sqe, timeout]) };
         drop(sq);
         if pushed.is_err() {
@@ -1637,7 +1685,9 @@ impl UringInner {
         #[cfg(feature = "metrics")]
         let opcodes = (head.get_opcode(), tail.get_opcode());
 
-        // Can't fail: there is room for both; if it does, free the slot again.
+        // SAFETY: both SQEs point into `data` (`head_sqe`, `uring_op`), which the caller keeps
+        // until the pair's one CQE or hands to the slot on drop (`drop_shared`). Can't fail: there
+        // is room for both; if it does, free the slot again.
         let pushed = unsafe { sq.push_multiple(&[head, tail]) };
         drop(sq);
         if pushed.is_err() {
@@ -1660,6 +1710,9 @@ impl UringInner {
         this: &Rc<UnsafeCell<UringInner>>,
         data: &mut T,
     ) -> io::Result<usize> {
+        // SAFETY: called from an op future/handle of a task (or the runtime), never from inside
+        // park/tick/reap, so no other reference into the driver state is alive (single thread,
+        // `Rc`). A reap to make room may wake wakers under it (they only queue tasks).
         let inner = unsafe { &mut *this.get() };
         inner.push_pair(data)
     }
@@ -1691,7 +1744,9 @@ impl UringInner {
                 sqe.user_data(index as u64)
             }
         });
-        // Can't fail: there is room for all; if it does, free the slot again.
+        // SAFETY: the SQEs come from `raw::submit_chain` (pointers into heap memory of the `data`
+        // that `ChainOp` owns until the chain's CQE, or hands to the slot on drop). Can't fail:
+        // there is room for all; if it does, free the slot again.
         let pushed = unsafe { sq.push_multiple(&sqes) };
         drop(sq);
         if pushed.is_err() {
@@ -1715,6 +1770,9 @@ impl UringInner {
         this: &Rc<UnsafeCell<UringInner>>,
         sqes: [squeue::Entry; N],
     ) -> io::Result<usize> {
+        // SAFETY: called from an op future/handle of a task (or the runtime), never from inside
+        // park/tick/reap, so no other reference into the driver state is alive. A reap to make room
+        // may wake wakers under it (they only queue tasks).
         let inner = unsafe { &mut *this.get() };
         inner.push_shared_chain(sqes)
     }
@@ -1740,6 +1798,9 @@ impl UringInner {
     /// kernel is running (the others answer `-ENOENT`, which nobody reads), so every value is
     /// tried. Counts lost cancels instead of failing, like [`push_cancel`](Self::push_cancel).
     pub(crate) fn cancel_shared(this: &Rc<UnsafeCell<UringInner>>, index: usize, members: usize) {
+        // SAFETY: called from `drop_shared` after `drop_op` released its borrow (or from a chain
+        // handle), never from inside park/tick/reap, so no other reference into the driver state is
+        // alive. A reap to make room may wake wakers under it (they only queue tasks).
         let inner = unsafe { &mut *this.get() };
         let _ = inner.push_cancel_shared(index, members);
     }
@@ -1776,6 +1837,9 @@ impl UringInner {
         this: &Rc<UnsafeCell<UringInner>>,
         sqes: [squeue::Entry; N],
     ) -> io::Result<[usize; N]> {
+        // SAFETY: called from `ChainOp::submit_in`, task code, never from inside park/tick/reap, so
+        // no other reference into the driver state is alive. A reap to make room may wake wakers
+        // under it (they only queue tasks).
         let inner = unsafe { &mut *this.get() };
         inner.push_chain(sqes)
     }
@@ -1788,6 +1852,9 @@ impl UringInner {
         mut data: T,
         ts: *const Timespec,
     ) -> Result<Op<T>, (io::Error, T)> {
+        // SAFETY: called from an op future/handle of a task (or the runtime), never from inside
+        // park/tick/reap, so no other reference into the driver state is alive. A reap to make room
+        // may wake wakers under it (they only queue tasks).
         let inner = unsafe { &mut *this.get() };
         match inner.push_op_with_timeout(&mut data, ts) {
             Ok(index) => Ok(Op {
@@ -1836,6 +1903,10 @@ impl UringInner {
         this: &Rc<UnsafeCell<UringInner>>,
         data: &mut T,
     ) -> io::Result<usize> {
+        // SAFETY: called from an op future/handle of a task (or the runtime), never from inside
+        // park/tick/reap, so no other reference into the driver state is alive. A reap to make room
+        // may wake wakers under it (they only queue tasks); `uring_op` (buffer code) runs under it
+        // too and must not reach the driver.
         let inner = unsafe { &mut *this.get() };
         inner.push_op(data)
     }
@@ -1845,6 +1916,9 @@ impl UringInner {
         index: usize,
         cx: &mut Context<'_>,
     ) -> Poll<CompletionMeta> {
+        // SAFETY: called from an op future's `poll`, task code, never from inside park/tick/reap,
+        // so no other reference into the driver state is alive; `poll_op` only clones the task's
+        // waker under the borrow.
         let inner = unsafe { &mut *this.get() };
         // `index` comes from an op future (`Op`, a chain or a send/recv op) that owns the slab
         // entry until its drop, so it is present; a stale index panics here instead of UB.
@@ -1924,6 +1998,8 @@ impl UringInner {
         index: usize,
         cx: &mut Context<'_>,
     ) -> Poll<ZcFirst> {
+        // SAFETY: called from a zero-copy send's `poll`, task code, never from inside the driver,
+        // so no other reference into its state is alive; the slot only clones/replaces a waker.
         let inner = unsafe { &mut *this.get() };
         match inner.ops.slab.get(index) {
             Some(slot) => slot.poll_zc_first(cx),
@@ -1945,6 +2021,9 @@ impl UringInner {
         index: usize,
         cx: &mut Context<'_>,
     ) -> Poll<()> {
+        // SAFETY: called from a zero-copy send's `poll`, task code, never from inside the driver,
+        // so no other reference into its state is alive; the slot only stores a waker or frees
+        // itself.
         let inner = unsafe { &mut *this.get() };
         match inner.ops.slab.get(index) {
             Some(slot) => slot.poll_zc_notif(cx),
@@ -1954,6 +2033,8 @@ impl UringInner {
 
     /// Two-step zero-copy send: whether the notification arrived, see `Ref::zc_released`.
     pub(crate) fn zc_released(this: &Rc<UnsafeCell<UringInner>>, index: usize) -> bool {
+        // SAFETY: called from a zero-copy send, task code, never from inside the driver, so no
+        // other reference into its state is alive; the borrow only reads the slot state.
         let inner = unsafe { &mut *this.get() };
         match inner.ops.slab.get(index) {
             Some(slot) => slot.zc_released(),
@@ -1968,6 +2049,9 @@ impl UringInner {
         this: &Rc<UnsafeCell<UringInner>>,
         target: CancelTarget,
     ) -> io::Result<()> {
+        // SAFETY: called from task code (`cancel_fd` users), never from inside park/tick/reap, so
+        // no other reference into the driver state is alive. `reserve_sqe` may reap and wake wakers
+        // under it (they only queue tasks).
         let inner = unsafe { &mut *this.get() };
         inner.reserve_sqe()?;
         let builder = match target {
@@ -1977,7 +2061,8 @@ impl UringInner {
         let cancel = opcode::AsyncCancel2::new(builder.all())
             .build()
             .user_data(u64::MAX);
-        // Can't fail: `reserve_sqe` made room.
+        // SAFETY: an `AsyncCancel2` by fd carries the fd number only and points at no memory. Can't
+        // fail: `reserve_sqe` made room.
         unsafe { inner.uring.submission().push(&cancel) }
             .map_err(|_| io::Error::from_raw_os_error(libc::EBUSY))?;
         metric!(inner.stats.cancel_fd_pushed += 1);
@@ -2029,6 +2114,9 @@ impl UringInner {
         index: usize,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Cqe>> {
+        // SAFETY: called from a multishot handle's `poll`, task code, never from inside the driver,
+        // so no other reference into its state is alive. Under the borrow the slot pops a CQE,
+        // stores a waker, or frees itself (no op data: the handle keeps that).
         let inner = unsafe { &mut *this.get() };
         match inner.ops.slab.get(index) {
             Some(slot) => slot.poll_multi(cx),
@@ -2043,6 +2131,8 @@ impl UringInner {
         index: usize,
         cx: &mut Context<'_>,
     ) -> Poll<Option<(Cqe, Option<lifecycle::Taken>)>> {
+        // SAFETY: as in `poll_multi`: task code, no other reference into the driver state is alive.
+        // Freeing the slot drops what is left in it (no op data: the handle keeps that).
         let inner = unsafe { &mut *this.get() };
         match inner.ops.slab.get(index) {
             Some(slot) => slot.poll_multi_taken(cx),
@@ -2057,6 +2147,8 @@ impl UringInner {
         index: usize,
         pre: lifecycle::PreTake,
     ) {
+        // SAFETY: called right after the submit by the multishot handle, task code, never from
+        // inside the driver, so no other reference into its state is alive; only a field is stored.
         let inner = unsafe { &mut *this.get() };
         if let Some(slot) = inner.ops.slab.get(index) {
             slot.set_pretake(pre);
@@ -2065,6 +2157,8 @@ impl UringInner {
 
     /// Coalesce the queued CQEs of the multishot op at `index`, see `Ref::set_coalesce`.
     pub(crate) fn set_coalesce(this: &Rc<UnsafeCell<UringInner>>, index: usize) {
+        // SAFETY: called right after the submit by the multishot handle, task code, never from
+        // inside the driver, so no other reference into its state is alive; only a flag is set.
         let inner = unsafe { &mut *this.get() };
         if let Some(slot) = inner.ops.slab.get(index) {
             slot.set_coalesce();
@@ -2081,6 +2175,10 @@ impl UringInner {
         index: usize,
         data: &mut Option<T>,
     ) {
+        // SAFETY: called from the drop of a multishot handle, never from inside park/tick/reap, so
+        // no other reference into the driver state is alive. Under the borrow the slot drops its
+        // waker and pre-taken buffers and runs `discard_cqe` of the op data; `push_cancel` may reap
+        // and wake.
         let inner = unsafe { &mut *this.get() };
         if let Some(slot) = inner.ops.slab.get(index) {
             if !slot.drop_multi(data) {
@@ -2096,6 +2194,9 @@ impl UringInner {
         index: usize,
         data: &mut T,
     ) -> bool {
+        // SAFETY: called by the multishot handle (task code), never from inside the driver, so no
+        // other reference into its state is alive. Under the borrow `discard_cqe` of the op data
+        // runs and the slot (CQEs, pre-taken buffers) is dropped.
         let inner = unsafe { &mut *this.get() };
         match inner.ops.slab.get(index) {
             Some(slot) => slot.finish_multi(data),
@@ -2105,6 +2206,8 @@ impl UringInner {
 
     /// Whether the kernel posted the final CQE of the multishot op at `index`.
     pub(crate) fn multi_finished(this: &Rc<UnsafeCell<UringInner>>, index: usize) -> bool {
+        // SAFETY: called by the multishot handle (task code), never from inside the driver, so no
+        // other reference into its state is alive; the borrow only reads the slot state.
         let inner = unsafe { &mut *this.get() };
         match inner.ops.slab.get(index) {
             Some(slot) => slot.multi_finished(),
@@ -2114,6 +2217,8 @@ impl UringInner {
 
     #[cfg(feature = "sync")]
     pub(crate) fn unpark(this: &Rc<UnsafeCell<UringInner>>) -> waker::UnparkHandle {
+        // SAFETY: called by the runtime (`Driver::unpark`), never while the driver borrows its
+        // state mutably; a shared borrow that only clones a `Weak` of `shared_waker`.
         let inner = unsafe { &*this.get() };
         let weak = std::sync::Arc::downgrade(&inner.shared_waker);
         waker::UnparkHandle(weak)
@@ -2393,6 +2498,8 @@ impl UringInner {
 
 impl AsRawFd for IoUringDriver {
     fn as_raw_fd(&self) -> RawFd {
+        // SAFETY: user code calls this on the driver handle, never while the driver borrows its
+        // state (single thread); a shared borrow that only reads the ring fd.
         unsafe { (*self.inner.get()).uring.as_raw_fd() }
     }
 }
@@ -2429,6 +2536,9 @@ impl Drop for UringInner {
                 resv: 0,
                 data: 0,
             };
+            // SAFETY: `io_uring_register(IORING_UNREGISTER_RING_FDS)` with `nr_args = 1` reads one
+            // `struct io_uring_rsrc_update`; `up` is a live `repr(C)` local of that layout, and the
+            // ring fd is still open (`self.uring` is dropped below).
             unsafe {
                 libc::syscall(
                     libc::SYS_io_uring_register,
@@ -2439,6 +2549,9 @@ impl Drop for UringInner {
                 )
             };
         }
+        // SAFETY: `uring` is dropped exactly once, here, as the last use in `drop`; `final_drain`
+        // leaked the data of ops still in flight, so closing the ring frees nothing the kernel
+        // uses.
         unsafe {
             ManuallyDrop::drop(&mut self.uring);
         }
@@ -2497,8 +2610,10 @@ impl Ops {
 /// Drop the finished slots of dropped ops. Called by the driver once it holds no state, since
 /// the drops may call back into it (e.g. a `SharedFd` closing through the ring).
 fn drop_deferred(cell: &UnsafeCell<UringInner>) {
-    // No other reference to the driver state is alive here.
     let mut slots = {
+        // SAFETY: called by the driver once it holds no borrow of its state (after `tick`, after
+        // the shutdown's borrow ends), so no other reference into it is alive; the borrow ends with
+        // this block, before the slot drops (which may call back into the driver).
         let inner = unsafe { &mut *cell.get() };
         if inner.deferred.is_empty() {
             return;
@@ -2506,7 +2621,8 @@ fn drop_deferred(cell: &UnsafeCell<UringInner>) {
         std::mem::take(&mut inner.deferred)
     };
     slots.clear();
-    // Keep the allocation, unless the drops deferred new slots meanwhile.
+    // SAFETY: the borrow above ended, and the slot drops have returned; nothing else borrows the
+    // state. Keep the allocation, unless the drops deferred new slots meanwhile.
     let inner = unsafe { &mut *cell.get() };
     if inner.deferred.is_empty() {
         inner.deferred = slots;
