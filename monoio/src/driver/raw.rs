@@ -481,7 +481,7 @@ pub(super) fn deliver(cell: &std::cell::UnsafeCell<UringInner>) {
     let (mut hook, epoch, mut batch) = {
         // SAFETY: the driver state is a single-threaded `Rc<UnsafeCell<_>>`; the driver calls
         // `deliver` after its last use of its own `&mut UringInner` (park/submit, after
-        // `drop_deferred`), so no other reference into the state is alive. This borrow ends with
+        // `run_deferred`), so no other reference into the state is alive. This borrow ends with
         // the block, before the hook runs; it calls out to nothing (the moved `Vec`s hold `Cqe`s).
         let ext = unsafe { &mut (*cell.get()).external };
         if ext.pending.is_empty() {

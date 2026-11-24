@@ -89,14 +89,19 @@ impl Doorbells {
     /// Ring the bell at `slot`. A stale message for a freed (or reused) slot is a spurious
     /// wakeup at most; bell users re-check their state.
     pub(crate) fn ring(&mut self, slot: u32) {
-        if let Some(bell) = self.bells.get_mut(slot as usize) {
-            if bell.live {
-                bell.rung = true;
-                if let Some(w) = bell.waker.take() {
-                    w.wake();
-                }
-            }
+        if let Some(w) = self.ring_take(slot) {
+            w.wake();
         }
+    }
+
+    /// [`ring`](Self::ring), handing the bell's waker out instead of waking it.
+    fn ring_take(&mut self, slot: u32) -> Option<Waker> {
+        let bell = self.bells.get_mut(slot as usize)?;
+        if !bell.live {
+            return None;
+        }
+        bell.rung = true;
+        bell.waker.take()
     }
 
     /// Take the wakers of all bells without waking them (the driver's shutdown: a later ring
@@ -105,17 +110,21 @@ impl Doorbells {
         out.extend(self.bells.iter_mut().filter_map(|bell| bell.waker.take()));
     }
 
-    /// Route a CQE with a bell prefix. Called from the tick.
-    pub(crate) fn complete(&mut self, user_data: u64, res: i32) {
+    /// Route a CQE with a bell prefix. Called from the tick, under the driver's borrow of its
+    /// state: the waker of a rung bell is handed out, for the driver to wake after that borrow.
+    #[must_use]
+    pub(crate) fn complete(&mut self, user_data: u64, res: i32) -> Option<Waker> {
         let slot = (user_data & SLOT_MASK) as u32;
         if user_data & !SLOT_MASK == BELL_PREFIX {
-            self.ring(slot);
-        } else if let Some(pending) = self.pending.get_mut(slot as usize).and_then(Option::take) {
+            return self.ring_take(slot);
+        }
+        if let Some(pending) = self.pending.get_mut(slot as usize).and_then(Option::take) {
             self.free_pending.push(slot);
             if res < 0 {
                 pending.fallback.signal_fallback();
             }
         }
+        None
     }
 
     fn add_pending(&mut self, pending: PendingBell) -> u32 {

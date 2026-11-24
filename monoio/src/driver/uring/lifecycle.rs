@@ -20,8 +20,10 @@
 //! state's tag.
 
 use std::{
+    cell::RefCell,
     collections::VecDeque,
     io,
+    rc::Rc,
     task::{Context, Poll, Waker},
 };
 
@@ -163,9 +165,18 @@ impl Lifecycle {
 }
 
 /// Releases what a CQE carries, for a multishot op whose handle is gone.
-trait Discard {
+pub(crate) trait Discard {
     fn discard(&mut self, cqe: Cqe);
 }
+
+/// The data of a dropped multishot op ([`Discarder`]), shared by its slot and the CQEs the
+/// driver still has to discard with it: [`Ref::complete`] never runs `discard_cqe` (op code that
+/// may call back into the driver) itself, it hands the data out with the CQE in
+/// [`Completed::discard`], and the driver runs it once it released its state. The `RefCell` is
+/// only borrowed there, outside the driver state; a discard that re-enters the driver and leads
+/// to another discard of the same op finds it borrowed and leaves that CQE for later (see
+/// `run_deferred` in `uring/mod.rs`).
+pub(crate) type SharedDiscard = Rc<RefCell<dyn Discard>>;
 
 /// Owns the data of a dropped multishot op until its final CQE.
 struct Discarder<T>(T);
@@ -226,8 +237,9 @@ struct MultiState {
     /// masks), so the queue holds at most one such CQE plus the final one. For readiness
     /// polls, whose consumer only wants the union of the events since it last looked.
     coalesce: bool,
-    /// Set once the handle is dropped: owns the op data and discards every further CQE.
-    ignored: Option<Box<dyn Discard>>,
+    /// Set once the handle is dropped: owns the op data, with which every further CQE is
+    /// discarded (by the driver, see [`SharedDiscard`]).
+    ignored: Option<SharedDiscard>,
 }
 
 /// An op slot: 64 bytes, with and without `metrics` (see the module docs).
@@ -280,16 +292,94 @@ pub(crate) struct Dropped {
     pub(crate) kept_inline: Option<bool>,
 }
 
-/// What [`Ref::complete`] leaves to the driver.
+/// What [`Ref::complete`] leaves to the driver. Everything in it may run code that calls back
+/// into the driver (a task's waker, op data), so the driver runs or drops it only once it no
+/// longer holds its own state (`run_deferred` in `uring/mod.rs`).
 #[derive(Default)]
 pub(crate) struct Completed {
     /// A finished slot holding the data of a dropped op. Drop it once the driver no longer holds
     /// its own state: the drop may call back into the driver (a `SharedFd` closing, ...).
     pub(crate) deferred: Option<MaybeFdLifecycle>,
+    /// The waker of whoever waits for the op: to be woken (not here, under the driver's
+    /// borrow, since a waker may call back into the driver).
+    pub(crate) wake: Option<Waker>,
+    /// A CQE of a dropped multishot op, to be discarded with its data.
+    pub(crate) discard: Option<(SharedDiscard, Cqe)>,
     /// For a multishot op: the length of its CQE queue after this CQE. Only for the multishot
     /// counters (and tests).
     #[cfg(any(test, feature = "metrics"))]
     pub(crate) queued: Option<usize>,
+}
+
+/// What one step of [`Ref::drop_multi`] leaves to the caller.
+pub(crate) enum DropMulti {
+    /// Moved out of the slot: run [`MultiLeftovers::release`] once the driver state is
+    /// released, then take the next step.
+    Leftovers(MultiLeftovers),
+    /// The last step. `slot`: the freed slot of a finished op, to drop once the driver state is
+    /// released. `cancel`: the op still runs and keeps the data until its final CQE; push a
+    /// cancel.
+    Done {
+        slot: Option<MaybeFdLifecycle>,
+        cancel: bool,
+    },
+}
+
+/// What a multishot slot held for its handle (moved out by [`Ref::drop_multi`] or
+/// [`Ref::finish_multi`]). Dropping any of it may call back into the driver (a waker, a buffer
+/// going back to its ring, the slot's `PreTake` ring handle), and discarding a CQE runs op code,
+/// so [`release`](Self::release) runs only once the driver state is no longer borrowed.
+#[derive(Default)]
+pub(crate) struct MultiLeftovers {
+    waker: Option<Waker>,
+    /// Buffers pre-taken for the CQEs that were queued: dropping them gives them back.
+    taken: VecDeque<Taken>,
+    /// Queued CQEs whose buffers were not pre-taken: discarded with the op data.
+    discard: VecDeque<Cqe>,
+    /// The freed slot of a finished op.
+    slot: Option<MaybeFdLifecycle>,
+}
+
+impl MultiLeftovers {
+    /// Move the waker, the pre-taken buffers and the queued CQEs out of `state`. With a
+    /// `PreTake` the buffers of the queued CQEs are in `taken` already, so the CQEs are not
+    /// discarded (dropping `taken` releases the buffers).
+    fn take(state: &mut MultiState) -> Self {
+        let taken = std::mem::take(&mut state.taken);
+        let mut discard = std::mem::take(&mut state.queue);
+        if state.pretake.is_some() {
+            discard.clear();
+        }
+        Self {
+            waker: state.waker.take(),
+            taken,
+            discard,
+            slot: None,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.waker.is_none() && self.taken.is_empty() && self.discard.is_empty()
+    }
+
+    /// Drop the waker and the pre-taken buffers, discard the queued CQEs with `data` (or drop
+    /// them without data), then drop the freed slot. Call it only when the driver state is not
+    /// borrowed: all of these may call back into the driver.
+    pub(crate) fn release<T: OpAble>(self, data: Option<&mut T>) {
+        let Self {
+            waker,
+            taken,
+            discard,
+            slot,
+        } = self;
+        drop(waker);
+        drop(taken);
+        match data {
+            Some(data) => discard.into_iter().for_each(|cqe| data.discard_cqe(cqe)),
+            None => drop(discard),
+        }
+        drop(slot);
+    }
 }
 
 impl MaybeFdLifecycle {
@@ -423,7 +513,9 @@ impl MaybeFdLifecycle {
 }
 
 impl Ref<'_, MaybeFdLifecycle> {
-    /// Handle one CQE of this operation.
+    /// Handle one CQE of this operation. Wakes nobody and runs no op code: the waker to wake
+    /// and a CQE to discard come back in [`Completed`], for the driver to run once it no longer
+    /// borrows its state.
     ///
     /// # Safety
     /// `res` must come from the kernel for this operation, since it may be a fd.
@@ -436,8 +528,8 @@ impl Ref<'_, MaybeFdLifecycle> {
         if !more {
             let slot: *mut Lifecycle = &mut self.lifecycle;
             // SAFETY: `slot` points to the live state of this occupied slot. The shared borrow
-            // ends before the state is overwritten; a moved-out waker is not dropped again, and
-            // `Waiting`/`Submitted` own nothing else.
+            // ends before the state is overwritten; a moved-out waker is not dropped again (it is
+            // handed to the caller), and `Waiting`/`Submitted` own nothing else.
             //
             // The meta is copied last, right before the write, with nothing in between that
             // could change memory (building an error result may call out): the compiler then
@@ -450,8 +542,10 @@ impl Ref<'_, MaybeFdLifecycle> {
                         let meta = *meta;
                         std::ptr::write(slot, Lifecycle::Completed(meta, result, flags));
                         metric!(crate::runtime_stats::note_op_completed());
-                        waker.wake();
-                        return Completed::default();
+                        return Completed {
+                            wake: Some(waker),
+                            ..Completed::default()
+                        };
                     }
                     Lifecycle::Submitted(meta) => {
                         let result = Self::result(res, meta.is_fd());
@@ -500,17 +594,13 @@ impl Ref<'_, MaybeFdLifecycle> {
         let meta = this.lifecycle.meta();
         if let Lifecycle::Multi(_, state) = &mut this.lifecycle {
             let cqe = Cqe::new(res, flags);
-            if let Some(ignored) = state.ignored.as_mut() {
-                ignored.discard(cqe);
-                if more {
-                    return Completed {
-                        deferred: None,
-                        #[cfg(any(test, feature = "metrics"))]
-                        queued: Some(0),
-                    };
-                }
+            if let Some(ignored) = state.ignored.as_ref() {
+                // Discarded by the driver once it released its state (op code).
+                let discard = Some((ignored.clone(), cqe));
                 return Completed {
-                    deferred: Some(this.remove()),
+                    deferred: (!more).then(|| this.remove()),
+                    wake: None,
+                    discard,
                     #[cfg(any(test, feature = "metrics"))]
                     queued: Some(0),
                 };
@@ -527,11 +617,10 @@ impl Ref<'_, MaybeFdLifecycle> {
                 _ => state.queue.push_back(cqe),
             }
             state.finished |= !more;
-            if let Some(waker) = state.waker.take() {
-                waker.wake();
-            }
             return Completed {
                 deferred: None,
+                wake: state.waker.take(),
+                discard: None,
                 #[cfg(any(test, feature = "metrics"))]
                 queued: Some(state.queue.len()),
             };
@@ -613,22 +702,25 @@ impl Ref<'_, MaybeFdLifecycle> {
         match next {
             Some(next) => {
                 *lifecycle = next;
-                if let Some(waker) = wake {
-                    metric!(crate::runtime_stats::note_op_completed());
-                    waker.wake();
-                }
+                metric!(if wake.is_some() {
+                    crate::runtime_stats::note_op_completed();
+                });
                 Completed {
-                    // A finished slot of its own, holding only the guard: `drop_deferred` drops
+                    // A finished slot of its own, holding only the guard: `run_deferred` drops
                     // it like the data of a dropped op.
                     deferred: fd_guard.map(|guard| MaybeFdLifecycle {
                         lifecycle: Lifecycle::Ignored(meta, IgnoredData::new(guard)),
                     }),
+                    wake,
+                    discard: None,
                     #[cfg(any(test, feature = "metrics"))]
                     queued: None,
                 }
             }
             None => Completed {
                 deferred: Some(this.remove()),
+                wake: None,
+                discard: None,
                 #[cfg(any(test, feature = "metrics"))]
                 queued: None,
             },
@@ -921,49 +1013,55 @@ impl Ref<'_, MaybeFdLifecycle> {
         Poll::Pending
     }
 
-    /// The handle of a multishot op is dropped: discard the queued CQEs, then free the slot if
-    /// the op is finished (returns true) or keep `data` in it until the final CQE (false).
-    pub(crate) fn drop_multi<T: OpAble + 'static>(mut self, data: &mut Option<T>) -> bool {
+    /// One step of dropping the handle of a multishot op. Runs no op code and drops nothing
+    /// that could call back into the driver: what has to go comes back in [`DropMulti`].
+    ///
+    /// While the slot still holds a waker, pre-taken buffers or queued CQEs, they are moved out
+    /// ([`DropMulti::Leftovers`]: the caller discards the CQEs with `data` and drops the rest
+    /// once it released the driver state, then calls again, since more CQEs may have come
+    /// meanwhile). Then the slot is freed if the op is finished ([`DropMulti::Done`] with the
+    /// slot), or keeps `data` until the final CQE (`Done` with `cancel`).
+    pub(crate) fn drop_multi<T: OpAble + 'static>(mut self, data: &mut Option<T>) -> DropMulti {
         let Lifecycle::Multi(_, state) = &mut self.lifecycle else {
-            return true;
+            return DropMulti::Done {
+                slot: None,
+                cancel: false,
+            };
         };
-        state.waker = None;
-        if state.pretake.is_some() {
-            // Already taken: dropping them releases the buffers.
-            state.taken.clear();
-            state.queue.clear();
-        }
-        match data.as_mut() {
-            Some(data) => state.queue.drain(..).for_each(|cqe| data.discard_cqe(cqe)),
-            None => state.queue.clear(),
+        let leftovers = MultiLeftovers::take(state);
+        if !leftovers.is_empty() {
+            return DropMulti::Leftovers(leftovers);
         }
         if state.finished {
-            self.remove();
-            return true;
+            return DropMulti::Done {
+                slot: Some(self.remove()),
+                cancel: false,
+            };
         }
-        state.ignored = Some(match data.take() {
-            Some(data) => Box::new(Discarder(data)),
-            None => Box::new(Discarder(NoData)),
-        });
-        false
+        let discarder: SharedDiscard = match data.take() {
+            Some(data) => Rc::new(RefCell::new(Discarder(data))),
+            None => Rc::new(RefCell::new(Discarder(NoData))),
+        };
+        state.ignored = Some(discarder);
+        DropMulti::Done {
+            slot: None,
+            cancel: true,
+        }
     }
 
-    /// If the kernel is done with a multishot op: discard the CQEs not taken yet, free the slot
-    /// and return true.
-    pub(crate) fn finish_multi<T: OpAble>(mut self, data: &mut T) -> bool {
+    /// If the kernel is done with a multishot op: free its slot and hand out what it still
+    /// held ([`MultiLeftovers`], with the slot), for the caller to discard with the op data and
+    /// drop once it released the driver state. `None` while the op runs.
+    pub(crate) fn finish_multi(mut self) -> Option<MultiLeftovers> {
         let Lifecycle::Multi(_, state) = &mut self.lifecycle else {
-            return true;
+            return Some(MultiLeftovers::default());
         };
         if !state.finished {
-            return false;
+            return None;
         }
-        if state.pretake.is_some() {
-            state.taken.clear();
-            state.queue.clear();
-        }
-        state.queue.drain(..).for_each(|cqe| data.discard_cqe(cqe));
-        self.remove();
-        true
+        let mut leftovers = MultiLeftovers::take(state);
+        leftovers.slot = Some(self.remove());
+        Some(leftovers)
     }
 
     /// Take the provided buffers of every later CQE of this multishot op at reap time. Set it
@@ -1016,6 +1114,68 @@ mod tests {
 
     const IORING_CQE_F_NOTIF: u32 = 8;
 
+    impl Completed {
+        /// What the driver does with it once it released its state: wake, discard.
+        fn run(mut self) -> Self {
+            if let Some(waker) = self.wake.take() {
+                waker.wake();
+            }
+            if let Some((data, cqe)) = self.discard.take() {
+                data.borrow_mut().discard(cqe);
+            }
+            self
+        }
+    }
+
+    trait CompleteRun {
+        /// [`Ref::complete`], then [`Completed::run`].
+        unsafe fn complete_run(self, res: i32, flags: u32) -> Completed;
+    }
+
+    impl CompleteRun for Ref<'_, MaybeFdLifecycle> {
+        unsafe fn complete_run(self, res: i32, flags: u32) -> Completed {
+            // SAFETY: forwarded from the caller (`res` comes from the kernel for this op, or is
+            // a test value for an op that does not return a fd).
+            unsafe { self.complete(res, flags) }.run()
+        }
+    }
+
+    /// Drop a multishot handle as the driver does: every step, releasing the leftovers in
+    /// between. `true` if the slot was freed, `false` if it keeps the data (cancel).
+    fn drop_multi_now<T: OpAble + 'static>(
+        slab: &mut Slab<MaybeFdLifecycle>,
+        key: usize,
+        data: &mut Option<T>,
+    ) -> bool {
+        loop {
+            let Some(slot) = slab.get(key) else {
+                return true;
+            };
+            match slot.drop_multi(data) {
+                DropMulti::Leftovers(left) => left.release(data.as_mut()),
+                DropMulti::Done { slot, cancel } => {
+                    drop(slot);
+                    return !cancel;
+                }
+            }
+        }
+    }
+
+    /// `finish_multi` as the driver does it: `true` (leftovers released) if finished.
+    fn finish_multi_now<T: OpAble>(
+        slab: &mut Slab<MaybeFdLifecycle>,
+        key: usize,
+        data: &mut T,
+    ) -> bool {
+        match slab.get(key).unwrap().finish_multi() {
+            Some(left) => {
+                left.release(Some(data));
+                true
+            }
+            None => false,
+        }
+    }
+
     fn vtable_ref() -> &'static RawWakerVTable {
         &RawWakerVTable::new(
             |ptr| {
@@ -1060,11 +1220,11 @@ mod tests {
 
         // First CQE with MORE flag
         let r = slab.get(key).unwrap();
-        unsafe { r.complete(42, IORING_CQE_F_MORE) };
+        unsafe { r.complete_run(42, IORING_CQE_F_MORE) };
 
         // Notification CQE
         let r = slab.get(key).unwrap();
-        unsafe { r.complete(0, IORING_CQE_F_NOTIF) };
+        unsafe { r.complete_run(0, IORING_CQE_F_NOTIF) };
 
         // Poll should return Ready with the result from the first CQE
         let (waker, _flag) = flag_waker();
@@ -1097,7 +1257,7 @@ mod tests {
         // First CQE with MORE: Waiting → WaitingMore (should NOT wake)
         woken.store(false, Ordering::SeqCst);
         let r = slab.get(key).unwrap();
-        unsafe { r.complete(100, IORING_CQE_F_MORE) };
+        unsafe { r.complete_run(100, IORING_CQE_F_MORE) };
         assert!(!woken.load(Ordering::SeqCst), "should not wake on MORE CQE");
 
         // Poll again: WaitingMore → still Pending
@@ -1107,7 +1267,7 @@ mod tests {
         // Notification CQE: WaitingMore → Completed, wakes
         woken.store(false, Ordering::SeqCst);
         let r = slab.get(key).unwrap();
-        unsafe { r.complete(0, IORING_CQE_F_NOTIF) };
+        unsafe { r.complete_run(0, IORING_CQE_F_NOTIF) };
         assert!(woken.load(Ordering::SeqCst), "should wake on NOTIF CQE");
 
         // Final poll: Completed → Ready
@@ -1130,7 +1290,7 @@ mod tests {
 
         // First CQE with MORE
         let r = slab.get(key).unwrap();
-        unsafe { r.complete(10, IORING_CQE_F_MORE) };
+        unsafe { r.complete_run(10, IORING_CQE_F_MORE) };
 
         // Drop the op (future dropped before notification)
         let r = slab.get(key).unwrap();
@@ -1142,7 +1302,7 @@ mod tests {
 
         // Notification CQE arrives — should clean up the slot
         let r = slab.get(key).unwrap();
-        unsafe { r.complete(0, IORING_CQE_F_NOTIF) };
+        unsafe { r.complete_run(0, IORING_CQE_F_NOTIF) };
 
         // Slot should have been removed
         assert!(slab.get(key).is_none());
@@ -1164,7 +1324,7 @@ mod tests {
 
         // First CQE with MORE: Waiting → WaitingMore
         let r = slab.get(key).unwrap();
-        unsafe { r.complete(20, IORING_CQE_F_MORE) };
+        unsafe { r.complete_run(20, IORING_CQE_F_MORE) };
 
         // Drop the op
         let r = slab.get(key).unwrap();
@@ -1176,7 +1336,7 @@ mod tests {
 
         // Notification CQE arrives — should clean up the slot
         let r = slab.get(key).unwrap();
-        unsafe { r.complete(0, IORING_CQE_F_NOTIF) };
+        unsafe { r.complete_run(0, IORING_CQE_F_NOTIF) };
 
         // Slot should have been removed
         assert!(slab.get(key).is_none());
@@ -1190,7 +1350,7 @@ mod tests {
 
         // Complete without MORE flag
         let r = slab.get(key).unwrap();
-        unsafe { r.complete(7, 0) };
+        unsafe { r.complete_run(7, 0) };
 
         // Poll should return Ready
         let (waker, _flag) = flag_waker();
@@ -1221,7 +1381,7 @@ mod tests {
         // Complete: Waiting → Completed, wakes
         woken.store(false, Ordering::SeqCst);
         let r = slab.get(key).unwrap();
-        unsafe { r.complete(99, 0) };
+        unsafe { r.complete_run(99, 0) };
         assert!(woken.load(Ordering::SeqCst));
 
         // Poll: Completed → Ready
@@ -1241,12 +1401,12 @@ mod tests {
         let key = insert_lifecycle(&mut slab);
         // An unexpected multishot on a single op: the first result is kept, the op ends with
         // the CQE without F_MORE.
-        unsafe { slab.get(key).unwrap().complete(1, IORING_CQE_F_MORE) };
-        unsafe { slab.get(key).unwrap().complete(2, IORING_CQE_F_MORE) };
-        unsafe { slab.get(key).unwrap().complete(3, 0) };
+        unsafe { slab.get(key).unwrap().complete_run(1, IORING_CQE_F_MORE) };
+        unsafe { slab.get(key).unwrap().complete_run(2, IORING_CQE_F_MORE) };
+        unsafe { slab.get(key).unwrap().complete_run(3, 0) };
         // Stray CQE for the completed op.
-        unsafe { slab.get(key).unwrap().complete(4, 0) };
-        unsafe { slab.get(key).unwrap().complete(5, IORING_CQE_F_NOTIF) };
+        unsafe { slab.get(key).unwrap().complete_run(4, 0) };
+        unsafe { slab.get(key).unwrap().complete_run(5, IORING_CQE_F_NOTIF) };
         let (waker, _flag) = flag_waker();
         let mut cx = Context::from_waker(&waker);
         match slab.get(key).unwrap().poll_op(&mut cx) {
@@ -1260,7 +1420,7 @@ mod tests {
         unsafe {
             slab.get(key)
                 .unwrap()
-                .complete(-libc::EINVAL, IORING_CQE_F_NOTIF)
+                .complete_run(-libc::EINVAL, IORING_CQE_F_NOTIF)
         };
         match slab.get(key).unwrap().poll_op(&mut cx) {
             Poll::Ready(meta) => assert!(meta.result.is_err()),
@@ -1278,7 +1438,7 @@ mod tests {
         assert!(dropped.cancel);
         assert_eq!(dropped.kept_inline, Some(true));
         assert!(data.is_none());
-        let done = unsafe { slab.get(key).unwrap().complete(0, 0) };
+        let done = unsafe { slab.get(key).unwrap().complete_run(0, 0) };
         assert!(done.deferred.is_some());
         assert!(slab.get(key).is_none());
     }
@@ -1297,7 +1457,7 @@ mod tests {
         let mut cx = Context::from_waker(&waker);
 
         assert!(slab.get(key).unwrap().poll_zc_first(&mut cx).is_pending());
-        unsafe { slab.get(key).unwrap().complete(42, IORING_CQE_F_MORE) };
+        unsafe { slab.get(key).unwrap().complete_run(42, IORING_CQE_F_MORE) };
         assert!(woken.swap(false, Ordering::SeqCst), "the result wakes");
         match slab.get(key).unwrap().poll_zc_first(&mut cx) {
             Poll::Ready(first) => {
@@ -1309,9 +1469,9 @@ mod tests {
         assert!(!slab.get(key).unwrap().zc_released());
         assert!(slab.get(key).unwrap().poll_zc_notif(&mut cx).is_pending());
         // A stray F_MORE CQE changes nothing.
-        unsafe { slab.get(key).unwrap().complete(0, IORING_CQE_F_MORE) };
+        unsafe { slab.get(key).unwrap().complete_run(0, IORING_CQE_F_MORE) };
         assert!(!woken.load(Ordering::SeqCst));
-        unsafe { slab.get(key).unwrap().complete(0, IORING_CQE_F_NOTIF) };
+        unsafe { slab.get(key).unwrap().complete_run(0, IORING_CQE_F_NOTIF) };
         assert!(woken.load(Ordering::SeqCst), "the notification wakes");
         assert!(slab.get(key).unwrap().zc_released());
         assert!(slab.get(key).unwrap().poll_zc_notif(&mut cx).is_ready());
@@ -1327,8 +1487,8 @@ mod tests {
         let mut cx = Context::from_waker(&waker);
 
         let key = insert_zc(&mut slab);
-        unsafe { slab.get(key).unwrap().complete(7, IORING_CQE_F_MORE) };
-        unsafe { slab.get(key).unwrap().complete(0, IORING_CQE_F_NOTIF) };
+        unsafe { slab.get(key).unwrap().complete_run(7, IORING_CQE_F_MORE) };
+        unsafe { slab.get(key).unwrap().complete_run(0, IORING_CQE_F_NOTIF) };
         match slab.get(key).unwrap().poll_zc_first(&mut cx) {
             Poll::Ready(first) => {
                 assert_eq!(first.meta.result.unwrap().into_inner(), 7);
@@ -1340,7 +1500,7 @@ mod tests {
 
         let key = insert_zc(&mut slab);
         assert!(slab.get(key).unwrap().poll_zc_first(&mut cx).is_pending());
-        unsafe { slab.get(key).unwrap().complete(-libc::EPIPE, 0) };
+        unsafe { slab.get(key).unwrap().complete_run(-libc::EPIPE, 0) };
         match slab.get(key).unwrap().poll_zc_first(&mut cx) {
             Poll::Ready(first) => {
                 assert_eq!(
@@ -1366,23 +1526,23 @@ mod tests {
 
         // Dropped while waiting for the notification.
         let key = insert_zc(&mut slab);
-        unsafe { slab.get(key).unwrap().complete(1, IORING_CQE_F_MORE) };
+        unsafe { slab.get(key).unwrap().complete_run(1, IORING_CQE_F_MORE) };
         assert!(slab.get(key).unwrap().poll_zc_first(&mut cx).is_ready());
         let mut data = Some(count.clone());
         let dropped = slab.get(key).unwrap().drop_op(&mut data);
         assert!(!dropped.cancel);
         assert_eq!(dropped.kept_inline, Some(true));
         assert_eq!(std::rc::Rc::strong_count(&count), 2);
-        let done = unsafe { slab.get(key).unwrap().complete(0, IORING_CQE_F_NOTIF) };
+        let done = unsafe { slab.get(key).unwrap().complete_run(0, IORING_CQE_F_NOTIF) };
         assert!(slab.get(key).is_none());
         drop(done);
         assert_eq!(std::rc::Rc::strong_count(&count), 1);
 
         // Dropped after the notification.
         let key = insert_zc(&mut slab);
-        unsafe { slab.get(key).unwrap().complete(1, IORING_CQE_F_MORE) };
+        unsafe { slab.get(key).unwrap().complete_run(1, IORING_CQE_F_MORE) };
         assert!(slab.get(key).unwrap().poll_zc_first(&mut cx).is_ready());
-        unsafe { slab.get(key).unwrap().complete(0, IORING_CQE_F_NOTIF) };
+        unsafe { slab.get(key).unwrap().complete_run(0, IORING_CQE_F_NOTIF) };
         let mut data = Some(count.clone());
         let dropped = slab.get(key).unwrap().drop_op(&mut data);
         assert!(!dropped.cancel);
@@ -1394,7 +1554,7 @@ mod tests {
         assert!(slab.get(key).unwrap().poll_zc_first(&mut cx).is_pending());
         let dropped = slab.get(key).unwrap().drop_op(&mut data);
         assert!(dropped.cancel);
-        unsafe { slab.get(key).unwrap().complete(-libc::ECANCELED, 0) };
+        unsafe { slab.get(key).unwrap().complete_run(-libc::ECANCELED, 0) };
         assert!(slab.get(key).is_none());
     }
 
@@ -1461,7 +1621,7 @@ mod tests {
         assert!(!fd.can_send_now());
 
         // The send result: the guard leaves the slot for the deferred list; the buffer stays.
-        let done = unsafe { slab.get(key).unwrap().complete(5, IORING_CQE_F_MORE) };
+        let done = unsafe { slab.get(key).unwrap().complete_run(5, IORING_CQE_F_MORE) };
         assert!(
             slab.get(key).is_some(),
             "the slot waits for the notification"
@@ -1483,7 +1643,7 @@ mod tests {
         );
 
         // The notification frees the slot and the buffer.
-        let done = unsafe { slab.get(key).unwrap().complete(0, IORING_CQE_F_NOTIF) };
+        let done = unsafe { slab.get(key).unwrap().complete_run(0, IORING_CQE_F_NOTIF) };
         assert!(slab.get(key).is_none());
         drop(done);
         assert_eq!(std::rc::Rc::strong_count(&buf), 1);
@@ -1503,7 +1663,7 @@ mod tests {
         assert!(!IgnoredData::fits::<FakeZc<8>>());
         let (fd, data) = fake_zc::<8>(&buf);
         let key = insert_zc(&mut slab);
-        let done = unsafe { slab.get(key).unwrap().complete(5, IORING_CQE_F_MORE) };
+        let done = unsafe { slab.get(key).unwrap().complete_run(5, IORING_CQE_F_MORE) };
         assert!(done.deferred.is_none(), "an undropped op keeps its data");
         let mut data = Some(data);
         let dropped = slab
@@ -1517,7 +1677,7 @@ mod tests {
         drop(dropped);
         assert!(fd.can_send_now(), "the socket guard is gone at the drop");
         assert_eq!(std::rc::Rc::strong_count(&buf), 2);
-        drop(unsafe { slab.get(key).unwrap().complete(0, IORING_CQE_F_NOTIF) });
+        drop(unsafe { slab.get(key).unwrap().complete_run(0, IORING_CQE_F_NOTIF) });
         assert!(slab.get(key).is_none());
         assert_eq!(std::rc::Rc::strong_count(&buf), 1);
 
@@ -1525,7 +1685,7 @@ mod tests {
         let (fd, mut data) = fake_zc::<0>(&buf);
         let key = insert_zc(&mut slab);
         assert!(slab.get(key).unwrap().poll_zc_first(&mut cx).is_pending());
-        drop(unsafe { slab.get(key).unwrap().complete(5, IORING_CQE_F_MORE) });
+        drop(unsafe { slab.get(key).unwrap().complete_run(5, IORING_CQE_F_MORE) });
         assert!(slab.get(key).unwrap().poll_zc_first(&mut cx).is_ready());
         drop(data.take_fd_guard());
         assert!(fd.can_send_now());
@@ -1536,7 +1696,7 @@ mod tests {
             .drop_op_with(&mut data, IgnoredData::new_op::<FakeZc<0>>);
         assert!(!dropped.cancel && dropped.fd_guard.is_none());
         assert_eq!(std::rc::Rc::strong_count(&buf), 2);
-        drop(unsafe { slab.get(key).unwrap().complete(0, IORING_CQE_F_NOTIF) });
+        drop(unsafe { slab.get(key).unwrap().complete_run(0, IORING_CQE_F_NOTIF) });
         assert_eq!(std::rc::Rc::strong_count(&buf), 1);
     }
 
@@ -1556,7 +1716,7 @@ mod tests {
             .unwrap()
             .drop_op_with(&mut data, IgnoredData::new_op::<FakeZc<0>>);
         assert!(dropped.cancel && dropped.fd_guard.is_none());
-        let done = unsafe { slab.get(key).unwrap().complete(-libc::EPIPE, 0) };
+        let done = unsafe { slab.get(key).unwrap().complete_run(-libc::EPIPE, 0) };
         assert!(slab.get(key).is_none());
         assert!(!fd.can_send_now() && std::rc::Rc::strong_count(&buf) == 2);
         drop(done);
@@ -1592,13 +1752,13 @@ mod tests {
         let mut data = Some([0u64; 32]);
         let dropped = slab.get(key).unwrap().drop_op(&mut data);
         assert_eq!(dropped.kept_inline, Some(false));
-        unsafe { slab.get(key).unwrap().complete(0, 0) };
+        unsafe { slab.get(key).unwrap().complete_run(0, 0) };
 
         let key = insert_lifecycle(&mut slab);
         let mut none: Option<Vec<u8>> = None;
         let dropped = slab.get(key).unwrap().drop_op(&mut none);
         assert_eq!(dropped.kept_inline, Some(true));
-        unsafe { slab.get(key).unwrap().complete(0, 0) };
+        unsafe { slab.get(key).unwrap().complete_run(0, 0) };
         assert!(slab.get(key).is_none());
     }
 
@@ -1664,7 +1824,7 @@ mod tests {
         check(&mut slab, key, OpKind::Single);
         assert!(slab.get(key).unwrap().poll_op(&mut cx).is_pending());
         check(&mut slab, key, OpKind::Single);
-        unsafe { slab.get(key).unwrap().complete(-libc::EINVAL, 0) };
+        unsafe { slab.get(key).unwrap().complete_run(-libc::EINVAL, 0) };
         check(&mut slab, key, OpKind::Single);
         assert!(slab.get(key).unwrap().poll_op(&mut cx).is_ready());
 
@@ -1676,7 +1836,7 @@ mod tests {
             Some(true)
         );
         check(&mut slab, key, OpKind::Single);
-        let done = unsafe { slab.get(key).unwrap().complete(-libc::ECANCELED, 0) };
+        let done = unsafe { slab.get(key).unwrap().complete_run(-libc::ECANCELED, 0) };
         assert!(done.deferred.unwrap().lifecycle.meta().is_fd());
 
         // Zero-copy: WaitingFirst -> CompletedMore -> AwaitNotif -> Notified.
@@ -1686,18 +1846,18 @@ mod tests {
         unsafe {
             slab.get(key)
                 .unwrap()
-                .complete(-libc::EINVAL, IORING_CQE_F_MORE)
+                .complete_run(-libc::EINVAL, IORING_CQE_F_MORE)
         };
         check(&mut slab, key, OpKind::ZeroCopy);
         assert!(slab.get(key).unwrap().poll_zc_first(&mut cx).is_ready());
         check(&mut slab, key, OpKind::ZeroCopy);
-        unsafe { slab.get(key).unwrap().complete(0, IORING_CQE_F_NOTIF) };
+        unsafe { slab.get(key).unwrap().complete_run(0, IORING_CQE_F_NOTIF) };
         check(&mut slab, key, OpKind::ZeroCopy);
         assert!(slab.get(key).unwrap().poll_zc_notif(&mut cx).is_ready());
 
         // Multishot.
         let key = slab.insert(MaybeFdLifecycle::new(true, OpKind::Multishot));
-        unsafe { slab.get(key).unwrap().complete(1, IORING_CQE_F_MORE) };
+        unsafe { slab.get(key).unwrap().complete_run(1, IORING_CQE_F_MORE) };
         check(&mut slab, key, OpKind::Multishot);
     }
 
@@ -1718,7 +1878,7 @@ mod tests {
         assert!(slab.get(key).unwrap().poll_op(&mut cx).is_pending());
         assert!(slab.get(key).unwrap().take_waker().is_some());
         assert!(slab.get(key).unwrap().take_waker().is_none(), "taken once");
-        unsafe { slab.get(key).unwrap().complete(5, 0) };
+        unsafe { slab.get(key).unwrap().complete_run(5, 0) };
         assert!(!woken.load(Ordering::SeqCst));
         assert!(!slab.get(key).unwrap().kernel_owned());
         match slab.get(key).unwrap().poll_op(&mut cx) {
@@ -1729,10 +1889,10 @@ mod tests {
         // WaitingMore -> (take) -> CompletedMore: still in flight until the final CQE.
         let key = insert_lifecycle(&mut slab);
         assert!(slab.get(key).unwrap().poll_op(&mut cx).is_pending());
-        unsafe { slab.get(key).unwrap().complete(1, IORING_CQE_F_MORE) };
+        unsafe { slab.get(key).unwrap().complete_run(1, IORING_CQE_F_MORE) };
         assert!(slab.get(key).unwrap().take_waker().is_some());
         assert!(slab.get(key).unwrap().kernel_owned());
-        unsafe { slab.get(key).unwrap().complete(0, 0) };
+        unsafe { slab.get(key).unwrap().complete_run(0, 0) };
         assert!(!woken.load(Ordering::SeqCst));
         assert!(!slab.get(key).unwrap().kernel_owned());
         assert!(slab.get(key).unwrap().poll_op(&mut cx).is_ready());
@@ -1744,7 +1904,7 @@ mod tests {
         assert!(data.is_none());
         assert!(slab.get(key).unwrap().kernel_owned());
         assert!(slab.get(key).unwrap().take_waker().is_none());
-        let done = unsafe { slab.get(key).unwrap().complete(-libc::ECANCELED, 0) };
+        let done = unsafe { slab.get(key).unwrap().complete_run(-libc::ECANCELED, 0) };
         assert!(done.deferred.is_some());
         assert!(slab.get(key).is_none());
     }
@@ -1760,24 +1920,24 @@ mod tests {
         let key = insert_zc(&mut slab);
         assert!(slab.get(key).unwrap().poll_zc_first(&mut cx).is_pending());
         assert!(slab.get(key).unwrap().take_waker().is_some());
-        unsafe { slab.get(key).unwrap().complete(42, IORING_CQE_F_MORE) };
+        unsafe { slab.get(key).unwrap().complete_run(42, IORING_CQE_F_MORE) };
         assert!(!woken.load(Ordering::SeqCst));
         assert!(
             slab.get(key).unwrap().kernel_owned(),
             "the notification is still due"
         );
-        unsafe { slab.get(key).unwrap().complete(0, IORING_CQE_F_NOTIF) };
+        unsafe { slab.get(key).unwrap().complete_run(0, IORING_CQE_F_NOTIF) };
         assert!(!slab.get(key).unwrap().kernel_owned());
 
         let key = insert_zc(&mut slab);
         assert!(slab.get(key).unwrap().poll_zc_first(&mut cx).is_pending());
-        unsafe { slab.get(key).unwrap().complete(42, IORING_CQE_F_MORE) };
+        unsafe { slab.get(key).unwrap().complete_run(42, IORING_CQE_F_MORE) };
         assert!(woken.swap(false, Ordering::SeqCst));
         assert!(slab.get(key).unwrap().poll_zc_first(&mut cx).is_ready());
         assert!(slab.get(key).unwrap().poll_zc_notif(&mut cx).is_pending());
         assert!(slab.get(key).unwrap().kernel_owned());
         assert!(slab.get(key).unwrap().take_waker().is_some());
-        unsafe { slab.get(key).unwrap().complete(0, IORING_CQE_F_NOTIF) };
+        unsafe { slab.get(key).unwrap().complete_run(0, IORING_CQE_F_NOTIF) };
         assert!(!woken.load(Ordering::SeqCst));
         assert!(!slab.get(key).unwrap().kernel_owned());
     }
@@ -1792,10 +1952,10 @@ mod tests {
         let key = slab.insert(MaybeFdLifecycle::new(false, OpKind::Multishot));
         assert!(slab.get(key).unwrap().poll_multi(&mut cx).is_pending());
         assert!(slab.get(key).unwrap().take_waker().is_some());
-        unsafe { slab.get(key).unwrap().complete(1, IORING_CQE_F_MORE) };
+        unsafe { slab.get(key).unwrap().complete_run(1, IORING_CQE_F_MORE) };
         assert!(!woken.load(Ordering::SeqCst));
         assert!(slab.get(key).unwrap().kernel_owned());
-        unsafe { slab.get(key).unwrap().complete(-libc::ECANCELED, 0) };
+        unsafe { slab.get(key).unwrap().complete_run(-libc::ECANCELED, 0) };
         assert!(!slab.get(key).unwrap().kernel_owned());
     }
 
@@ -1820,7 +1980,7 @@ mod tests {
             slab.get(key).unwrap().take_waker();
             assert!(slab.get(key).unwrap().finish_on_shutdown());
             assert_eq!(slab.get(key).unwrap().lifecycle.meta().is_fd(), is_fd);
-            unsafe { slab.get(key).unwrap().complete(-libc::ECANCELED, 0) };
+            unsafe { slab.get(key).unwrap().complete_run(-libc::ECANCELED, 0) };
             assert!(slab.get(key).unwrap().finish_on_shutdown());
             assert_eq!(slab.get(key).unwrap().lifecycle.meta().is_fd(), is_fd);
             assert!(slab.get(key).unwrap().poll_op(&mut cx).is_ready());
@@ -1868,12 +2028,12 @@ mod tests {
         let mut cx = Context::from_waker(&waker);
         assert!(slab.get(key).unwrap().poll_multi(&mut cx).is_pending());
 
-        let done = unsafe { slab.get(key).unwrap().complete(1, IORING_CQE_F_MORE) };
+        let done = unsafe { slab.get(key).unwrap().complete_run(1, IORING_CQE_F_MORE) };
         assert_eq!(done.queued, Some(1));
         assert!(woken.load(Ordering::SeqCst));
-        let done = unsafe { slab.get(key).unwrap().complete(2, IORING_CQE_F_MORE) };
+        let done = unsafe { slab.get(key).unwrap().complete_run(2, IORING_CQE_F_MORE) };
         assert_eq!(done.queued, Some(2));
-        unsafe { slab.get(key).unwrap().complete(-libc::ECANCELED, 0) };
+        unsafe { slab.get(key).unwrap().complete_run(-libc::ECANCELED, 0) };
         assert!(slab.get(key).unwrap().multi_finished());
 
         let next = |slab: &mut Slab<MaybeFdLifecycle>, cx: &mut Context<'_>| match slab
@@ -1898,18 +2058,18 @@ mod tests {
         let mut slab = Slab::new();
         let key = slab.insert(MaybeFdLifecycle::new(false, OpKind::Multishot));
         let count = std::rc::Rc::new(std::cell::Cell::new(0));
-        unsafe { slab.get(key).unwrap().complete(1, IORING_CQE_F_MORE) };
-        unsafe { slab.get(key).unwrap().complete(2, IORING_CQE_F_MORE) };
+        unsafe { slab.get(key).unwrap().complete_run(1, IORING_CQE_F_MORE) };
+        unsafe { slab.get(key).unwrap().complete_run(2, IORING_CQE_F_MORE) };
 
         let mut data = Some(Counting(count.clone()));
-        assert!(!slab.get(key).unwrap().drop_multi(&mut data));
+        assert!(!drop_multi_now(&mut slab, key, &mut data));
         assert!(data.is_none());
         assert_eq!(count.get(), 2);
 
-        let done = unsafe { slab.get(key).unwrap().complete(3, IORING_CQE_F_MORE) };
+        let done = unsafe { slab.get(key).unwrap().complete_run(3, IORING_CQE_F_MORE) };
         assert!(done.deferred.is_none());
         assert_eq!(count.get(), 3);
-        let done = unsafe { slab.get(key).unwrap().complete(-libc::ECANCELED, 0) };
+        let done = unsafe { slab.get(key).unwrap().complete_run(-libc::ECANCELED, 0) };
         assert_eq!(count.get(), 4);
         assert!(slab.get(key).is_none());
         // The data lives until the deferred slot is dropped.
@@ -1929,15 +2089,15 @@ mod tests {
         let mut cx = Context::from_waker(&waker);
         assert!(slab.get(key).unwrap().poll_multi(&mut cx).is_pending());
 
-        let done = unsafe { slab.get(key).unwrap().complete(0x1, IORING_CQE_F_MORE) };
+        let done = unsafe { slab.get(key).unwrap().complete_run(0x1, IORING_CQE_F_MORE) };
         assert_eq!(done.queued, Some(1));
         assert!(woken.swap(false, Ordering::SeqCst));
-        let done = unsafe { slab.get(key).unwrap().complete(0x4, IORING_CQE_F_MORE) };
+        let done = unsafe { slab.get(key).unwrap().complete_run(0x4, IORING_CQE_F_MORE) };
         assert_eq!(done.queued, Some(1), "merged into the queued CQE");
-        let done = unsafe { slab.get(key).unwrap().complete(0x1, IORING_CQE_F_MORE) };
+        let done = unsafe { slab.get(key).unwrap().complete_run(0x1, IORING_CQE_F_MORE) };
         assert_eq!(done.queued, Some(1));
         // The final CQE is never merged.
-        let done = unsafe { slab.get(key).unwrap().complete(0x2, 0) };
+        let done = unsafe { slab.get(key).unwrap().complete_run(0x2, 0) };
         assert_eq!(done.queued, Some(2));
 
         let mut next = || match slab.get(key).unwrap().poll_multi(&mut cx) {
@@ -1952,14 +2112,14 @@ mod tests {
         // error result is kept apart.
         let key = slab.insert(MaybeFdLifecycle::new(false, OpKind::Multishot));
         slab.get(key).unwrap().set_coalesce();
-        unsafe { slab.get(key).unwrap().complete(0x1, IORING_CQE_F_MORE) };
+        unsafe { slab.get(key).unwrap().complete_run(0x1, IORING_CQE_F_MORE) };
         let done = unsafe {
             slab.get(key)
                 .unwrap()
-                .complete(-libc::EINVAL, IORING_CQE_F_MORE)
+                .complete_run(-libc::EINVAL, IORING_CQE_F_MORE)
         };
         assert_eq!(done.queued, Some(2));
-        let done = unsafe { slab.get(key).unwrap().complete(0x1, IORING_CQE_F_MORE) };
+        let done = unsafe { slab.get(key).unwrap().complete_run(0x1, IORING_CQE_F_MORE) };
         assert_eq!(done.queued, Some(3));
     }
 
@@ -1970,11 +2130,133 @@ mod tests {
         let key = slab.insert(MaybeFdLifecycle::new(false, OpKind::Multishot));
         let count = std::rc::Rc::new(std::cell::Cell::new(0));
         let mut data = Counting(count.clone());
-        unsafe { slab.get(key).unwrap().complete(1, IORING_CQE_F_MORE) };
-        assert!(!slab.get(key).unwrap().finish_multi(&mut data));
-        unsafe { slab.get(key).unwrap().complete(0, 0) };
-        assert!(slab.get(key).unwrap().finish_multi(&mut data));
+        unsafe { slab.get(key).unwrap().complete_run(1, IORING_CQE_F_MORE) };
+        assert!(!finish_multi_now(&mut slab, key, &mut data));
+        unsafe { slab.get(key).unwrap().complete_run(0, 0) };
+        assert!(finish_multi_now(&mut slab, key, &mut data));
         assert_eq!(count.get(), 2);
         assert!(slab.get(key).is_none());
+    }
+
+    /// #1467: `complete` wakes nobody under the driver's borrow; the waker comes back in
+    /// `Completed` and the task is woken only when the driver runs it.
+    #[test]
+    fn complete_hands_the_waker_out() {
+        let mut slab = Slab::new();
+        let (waker, woken) = flag_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        // Single-shot, fast path.
+        let key = insert_lifecycle(&mut slab);
+        assert!(slab.get(key).unwrap().poll_op(&mut cx).is_pending());
+        // SAFETY: a test result for an op that does not return a fd.
+        let done = unsafe { slab.get(key).unwrap().complete(3, 0) };
+        assert!(!woken.load(Ordering::SeqCst), "woken under the borrow");
+        assert!(done.wake.is_some());
+        done.run();
+        assert!(woken.swap(false, Ordering::SeqCst));
+
+        // Zero-copy, slow path: the notification wakes the waiter.
+        let key = insert_zc(&mut slab);
+        assert!(slab.get(key).unwrap().poll_op(&mut cx).is_pending());
+        // SAFETY: as above.
+        let done = unsafe { slab.get(key).unwrap().complete(5, IORING_CQE_F_MORE) };
+        assert!(done.wake.is_none(), "the result alone does not wake");
+        // SAFETY: as above.
+        let done = unsafe { slab.get(key).unwrap().complete(0, IORING_CQE_F_NOTIF) };
+        assert!(!woken.load(Ordering::SeqCst), "woken under the borrow");
+        done.run();
+        assert!(woken.swap(false, Ordering::SeqCst));
+
+        // Multishot.
+        let key = slab.insert(MaybeFdLifecycle::new(false, OpKind::Multishot));
+        assert!(slab.get(key).unwrap().poll_multi(&mut cx).is_pending());
+        // SAFETY: as above.
+        let done = unsafe { slab.get(key).unwrap().complete(1, IORING_CQE_F_MORE) };
+        assert!(!woken.load(Ordering::SeqCst), "woken under the borrow");
+        done.run();
+        assert!(woken.load(Ordering::SeqCst));
+    }
+
+    /// #1467: the CQEs of a dropped multishot op are discarded by the driver after its borrow,
+    /// not by `complete`; the data stays alive (shared) until the last of them ran.
+    #[test]
+    fn dropped_multishot_hands_discards_out() {
+        let mut slab = Slab::new();
+        let key = slab.insert(MaybeFdLifecycle::new(false, OpKind::Multishot));
+        let count = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut data = Some(Counting(count.clone()));
+        assert!(!drop_multi_now(&mut slab, key, &mut data));
+
+        // SAFETY: a test result for an op that does not return a fd.
+        let more = unsafe { slab.get(key).unwrap().complete(7, IORING_CQE_F_MORE) };
+        // SAFETY: as above.
+        let last = unsafe { slab.get(key).unwrap().complete(-libc::ECANCELED, 0) };
+        assert_eq!(count.get(), 0, "discarded under the borrow");
+        assert!(slab.get(key).is_none());
+        let (shared, cqe) = more.discard.as_ref().unwrap();
+        assert_eq!(cqe.res(), 7);
+        // The slot that went with the final CQE and both CQEs share the data.
+        assert_eq!(std::rc::Rc::strong_count(shared), 3);
+        drop(last.deferred);
+        more.run();
+        assert_eq!(count.get(), 1);
+        let last = Completed {
+            discard: last.discard,
+            ..Completed::default()
+        };
+        last.run();
+        assert_eq!(count.get(), 2);
+        assert_eq!(std::rc::Rc::strong_count(&count), 1, "the data is gone");
+    }
+
+    /// #1467: dropping a multishot handle moves its waker and queued CQEs out of the slot
+    /// (step by step) instead of dropping or discarding them under the driver's borrow.
+    #[test]
+    fn drop_multi_moves_leftovers_out() {
+        let mut slab = Slab::new();
+        let count = std::rc::Rc::new(std::cell::Cell::new(0));
+
+        // A slot that holds the poller's waker.
+        let key = slab.insert(MaybeFdLifecycle::new(false, OpKind::Multishot));
+        let (waker, woken) = flag_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(slab.get(key).unwrap().poll_multi(&mut cx).is_pending());
+        let held = Arc::strong_count(&woken);
+        let mut data = Some(Counting(count.clone()));
+        let left = match slab.get(key).unwrap().drop_multi(&mut data) {
+            DropMulti::Leftovers(left) => left,
+            DropMulti::Done { .. } => panic!("the waker must come out first"),
+        };
+        assert_eq!(Arc::strong_count(&woken), held, "dropped under the borrow");
+        left.release(data.as_mut());
+        assert_eq!(Arc::strong_count(&woken), held - 1);
+        assert!(!woken.load(Ordering::SeqCst), "dropped, not woken");
+        match slab.get(key).unwrap().drop_multi(&mut data) {
+            DropMulti::Done { slot, cancel } => assert!(slot.is_none() && cancel),
+            DropMulti::Leftovers(_) => panic!("nothing left in the slot"),
+        }
+        assert!(data.is_none(), "the slot keeps the data until the final CQE");
+
+        // A slot with queued CQEs, finished.
+        let key = slab.insert(MaybeFdLifecycle::new(false, OpKind::Multishot));
+        // SAFETY: test results for an op that does not return a fd.
+        drop(unsafe { slab.get(key).unwrap().complete(1, IORING_CQE_F_MORE) });
+        // SAFETY: as above.
+        drop(unsafe { slab.get(key).unwrap().complete(2, 0) });
+        let mut data = Some(Counting(count.clone()));
+        let left = match slab.get(key).unwrap().drop_multi(&mut data) {
+            DropMulti::Leftovers(left) => left,
+            DropMulti::Done { .. } => panic!("the queued CQEs must come out first"),
+        };
+        assert_eq!(count.get(), 0, "discarded under the borrow");
+        left.release(data.as_mut());
+        assert_eq!(count.get(), 2);
+        match slab.get(key).unwrap().drop_multi(&mut data) {
+            DropMulti::Done { slot, cancel } => assert!(slot.is_some() && !cancel),
+            DropMulti::Leftovers(_) => panic!("nothing left in the slot"),
+        }
+        assert!(slab.get(key).is_none());
+        assert!(data.is_some(), "a finished op does not keep the data");
     }
 }
