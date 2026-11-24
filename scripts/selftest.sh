@@ -146,6 +146,21 @@ if [ "$TT_OUT" = "args:--test-threads 1 a b" ]; then gk_ok "test-timeout: argume
 else gk_fail "test-timeout: arguments not passed through: '$TT_OUT'"; fails=$((fails + 1)); fi
 tt 3 no "failing binary keeps its rc" "$tb/fast-fail"
 
+# --- tag/version consistency (check/tag-version.sh): good and bad fixtures
+tv() { # <shim ver> <macros ver> <tags> -> rc
+  mkdir -p "$tmp/tv/tokio-shim" "$tmp/tv/tokio-shim-macros"
+  printf '[package]\nname="tokio"\nversion = "%s"\n' "$1" > "$tmp/tv/tokio-shim/Cargo.toml"
+  printf '[package]\nname="tokio-macros"\nversion = "%s"\n' "$2" > "$tmp/tv/tokio-shim-macros/Cargo.toml"
+  GK_TAG_VERSION_TAGS="$3" "$GK_SCRIPTS_DIR/check/tag-version.sh" "$tmp/tv" >"$tmp/tv/out.log" 2>&1
+}
+tvx() { local want="$1" desc="$2"; shift 2; local rc=0; tv "$@" || rc=$?
+  if { [ "$want" = pass ] && [ $rc = 0 ]; } || { [ "$want" = fail ] && [ $rc = 1 ]; }; then gk_ok "tag-version: $desc"
+  else gk_fail "tag-version: $desc (wanted $want, rc=$rc)"; fails=$((fails + 1)); fi; }
+tvx pass "matching versions"        "1.54.1+gk.5" "2.7.2+gk.5" "tokio-shim-v1.54.1-gk.5"
+tvx pass "no shim tag on HEAD"      "1.54.1+gk.1" "2.7.2+gk.1" ""
+tvx fail "shim version is stale"    "1.54.1+gk.1" "2.7.2+gk.5" "tokio-shim-v1.54.1-gk.5"
+tvx fail "macros version is stale"  "1.54.1+gk.5" "2.7.2+gk.1" "tokio-shim-v1.54.1-gk.5"
+
 "$GK_SCRIPTS_DIR/zc-check.sh" --selftest || fails=$((fails + 1))
 [ $fails = 0 ] && gk_info "selftest: all good" || gk_info "selftest: $fails failure(s)"
 exit $((fails > 0))

@@ -6,13 +6,13 @@
 # another run holds it). `--zc` also runs the zero-copy proof (scripts/zc-check.sh --require); required
 # for IO-path changes. `--deps` runs the dependency suites on the shim (scripts/check/deps-suites.sh)
 # and the shim's zero-copy proof (scripts/check/strace-zc.sh); `--tag` (before every release or shim
-# tag) = `--zc --deps`.
+# tag) = `--zc --deps` + `tagver` (tag/version consistency, scripts/check/tag-version.sh).
 set -uo pipefail
 . "$(dirname "$0")/lib/common.sh"
 cd "$GK_ROOT" || exit 1
 
 ALL=(kernel fmt clippy test loom-miri tree shim subset)
-only=""; skip=""; fail_fast=0; zc=0; deps=0; passthru=()
+only=""; skip=""; fail_fast=0; zc=0; deps=0; tagver=0; passthru=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --only) only="$2"; shift 2 ;;
@@ -20,7 +20,7 @@ while [ $# -gt 0 ]; do
     --fail-fast) fail_fast=1; shift ;;
     --zc) zc=1; shift ;;
     --deps) deps=1; shift ;;
-    --tag) zc=1; deps=1; shift ;;
+    --tag) zc=1; deps=1; tagver=1; shift ;;
     -h|--help) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     --) shift; passthru=("$@"); break ;;
     *) gk_fail "unknown argument: $1"; exit 2 ;;
@@ -28,12 +28,14 @@ while [ $# -gt 0 ]; do
 done
 # Reject unknown step names (a typo in --only must not end in "all checks passed" with nothing run).
 for s in ${only//,/ } ${skip//,/ }; do
-  case " ${ALL[*]} zc deps strace " in *" $s "*) ;; *) gk_fail "unknown step '$s' (steps: ${ALL[*]} zc deps strace)"; exit 2 ;; esac
+  case " ${ALL[*]} zc deps strace tagver " in *" $s "*) ;; *) gk_fail "unknown step '$s' (steps: ${ALL[*]} zc deps strace tagver)"; exit 2 ;; esac
 done
 case ",$only," in *,zc,*) zc=1 ;; esac
+case ",$only," in *,tagver,*) tagver=1 ;; esac
 case ",$only," in *,deps,*|*,strace,*) deps=1 ;; esac
 [ $zc = 1 ] && ALL+=(zc)
 [ $deps = 1 ] && ALL+=(deps strace)
+[ $tagver = 1 ] && ALL+=(tagver)
 
 selected() {
   local s="$1"
@@ -73,4 +75,5 @@ step subset "$GK_SCRIPTS_DIR/check/tokio-subset.sh"
 [ $zc = 1 ] && step zc "$GK_SCRIPTS_DIR/zc-check.sh" --require
 [ $deps = 1 ] && step deps "$GK_SCRIPTS_DIR/check/deps-suites.sh"
 [ $deps = 1 ] && step strace "$GK_SCRIPTS_DIR/check/strace-zc.sh"
+[ $tagver = 1 ] && step tagver "$GK_SCRIPTS_DIR/check/tag-version.sh"
 summary_and_exit

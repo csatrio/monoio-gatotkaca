@@ -23,7 +23,7 @@ tokio-macros = { git = "ssh://git@github.com/csatrio/monoio-gatotkaca-zc.git", t
 * This workspace patches itself the same way (root `Cargo.toml`), so anything built here that depends on
   `tokio` uses the shim.
 * The version satisfies every `tokio` requirement in the tree (tokio-util needs `>= 1.51`). `+gk.N` counts
-  shim revisions on the 1.54.1 base (Cargo ignores build metadata when resolving).
+  shim revisions on the 1.54.1 base (Cargo ignores build metadata when resolving). Bump both versions (`tokio-shim/Cargo.toml` to `<X>+gk.N`, `tokio-shim-macros/Cargo.toml` to `…+gk.N`) in the commit that is tagged `tokio-shim-v<X>-gk.N`; `scripts/check.sh --tag` fails on a mismatch.
 
 ## What is in it
 
