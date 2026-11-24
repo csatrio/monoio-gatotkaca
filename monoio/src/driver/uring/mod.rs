@@ -3328,6 +3328,107 @@ mod tests {
             });
         }
 
+        thread_local! {
+            /// Panic messages `reenter_caught` caught (see there).
+            static CAUGHT: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        }
+
+        /// [`reenter`], with a panic caught and recorded for the test to assert on: the debug
+        /// check's "re-entrant borrow" panic unwinding out of a waker the driver drops would
+        /// unwind through `block_on` and abort the test binary (a panic in a drop while
+        /// unwinding) instead of failing the one test.
+        fn reenter_caught() {
+            if let Err(payload) = std::panic::catch_unwind(reenter) {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "(non-string panic)".to_string());
+                CAUGHT.with(|c| c.borrow_mut().push(msg));
+            }
+        }
+
+        /// Fail the test if a re-entry from a waker panicked.
+        fn assert_no_caught_panic() {
+            let caught = CAUGHT.with(|c| std::mem::take(&mut *c.borrow_mut()));
+            assert!(
+                caught.is_empty(),
+                "a waker's call into the driver panicked: {caught:?}"
+            );
+        }
+
+        /// Like [`reentering_waker`], but a panic of the re-entry is caught ([`reenter_caught`]).
+        fn catching_waker() -> Waker {
+            static VTABLE: RawWakerVTable = RawWakerVTable::new(
+                |_| RawWaker::new(std::ptr::null(), &VTABLE),
+                |_| reenter_caught(),
+                |_| reenter_caught(),
+                |_| reenter_caught(),
+            );
+            // SAFETY: the vtable's functions ignore the (null) data pointer, and `clone` returns a
+            // waker with the same vtable; nothing is shared across threads (the test's thread).
+            unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+        }
+
+        /// Run `f` on a runtime whose driver `reenter` calls into.
+        fn with_runtime(f: impl FnOnce()) {
+            let mut rt = crate::RuntimeBuilder::<crate::IoUringDriver>::new()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                crate::driver::CURRENT.with(|inner| {
+                    DRIVER.with(|d| *d.borrow_mut() = Some(inner.0.clone()));
+                });
+                REENTERED.with(|n| n.set(0));
+                CAUGHT.with(|c| c.borrow_mut().clear());
+                f();
+                DRIVER.with(|d| d.borrow_mut().take());
+            });
+        }
+
+        /// A doorbell polled with a waker that does not match the one it holds
+        /// (`Doorbell::poll`): the waker it replaces is dropped after the borrow, and its drop
+        /// may call into the driver (#1479).
+        #[test]
+        fn doorbell_poll_drops_the_replaced_waker_after_the_borrow() {
+            with_runtime(|| {
+                let bell = crate::driver::doorbell::Doorbell::register().unwrap();
+                let waker = catching_waker();
+                // The bell keeps a clone of `waker`.
+                assert!(bell.poll(&mut Context::from_waker(&waker)).is_pending());
+                let before = reentered();
+                // A waker that does not `will_wake` the kept one: the clone is replaced.
+                assert!(bell
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending());
+                assert!(reentered() > before, "the replaced waker was dropped");
+                assert_no_caught_panic();
+                drop(bell);
+                drop(waker);
+                assert_no_caught_panic();
+            });
+        }
+
+        /// A doorbell dropped while it holds a waker (`Drop for Doorbell`): the waker is dropped
+        /// after the borrow, and its drop may call into the driver (#1479).
+        #[test]
+        fn doorbell_drop_drops_its_waker_after_the_borrow() {
+            with_runtime(|| {
+                let bell = crate::driver::doorbell::Doorbell::register().unwrap();
+                let waker = catching_waker();
+                assert!(bell.poll(&mut Context::from_waker(&waker)).is_pending());
+                let before = reentered();
+                drop(bell);
+                assert!(reentered() > before, "the bell's waker was dropped");
+                assert_no_caught_panic();
+                // The slot is free again: a new bell reuses it, with no waker left in it.
+                let bell = crate::driver::doorbell::Doorbell::register().unwrap();
+                drop(bell);
+                drop(waker);
+                assert_no_caught_panic();
+            });
+        }
+
         /// Multishot op: the waker (woken by the tick; dropped by `drop_multi`) and
         /// `discard_cqe` (of the CQEs queued when the handle is dropped, and of those the tick
         /// reaps after) call into the driver.
