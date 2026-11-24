@@ -696,6 +696,100 @@ mod tests {
             );
         }
     }
+    /// A long-lived runtime wakes a task of each of several short-lived runtimes on other
+    /// threads, each dropped after the wake (#1462). The long-lived runtime's cached target of
+    /// a dropped runtime (its sender and arena handle) is swept at its next wake of another
+    /// runtime, and the last one before it parks: the live arenas return to the baseline
+    /// instead of growing by one per dropped runtime. Child process, as above.
+    #[cfg(feature = "sync")]
+    #[test]
+    fn remote_targets_of_dropped_runtimes_are_swept() {
+        use std::{
+            future::poll_fn,
+            sync::mpsc,
+            task::{Poll, Waker},
+        };
+
+        const CHILD: &str = "GK_ARENA_SWEEP_CHILD";
+        const NAME: &str = "driver::gk_arena::tests::remote_targets_of_dropped_runtimes_are_swept";
+        const ROUNDS: usize = 6;
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact", "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "child run failed:\n{stdout}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        // The live count once it equals `want` (threads that outlive a drop get a moment).
+        let settled = |want: usize| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while LIVE_ARENAS.load(Ordering::Relaxed) != want
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            LIVE_ARENAS.load(Ordering::Relaxed)
+        };
+        let mut long = crate::RuntimeBuilder::<crate::IoUringDriver>::new()
+            .enable_timer()
+            .build()
+            .unwrap();
+        let baseline = LIVE_ARENAS.load(Ordering::Relaxed);
+        assert!(baseline > 0);
+        for round in 0..ROUNDS {
+            let (tx, rx) = mpsc::channel::<Waker>();
+            let short = std::thread::spawn(move || {
+                let mut rt = crate::RuntimeBuilder::<crate::IoUringDriver>::new()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    // A task of this runtime that hands its waker out and ends once woken.
+                    let mut sent = false;
+                    crate::spawn(poll_fn(move |cx| {
+                        if sent {
+                            return Poll::Ready(());
+                        }
+                        sent = true;
+                        tx.send(cx.waker().clone()).unwrap();
+                        Poll::Pending
+                    }))
+                    .await
+                    .unwrap();
+                });
+            });
+            let waker = rx.recv().unwrap();
+            // Woken from the long-lived runtime: it caches a target of the short-lived one.
+            // Before that, the wake sweeps the target of the runtime dropped last round.
+            long.block_on(async move { waker.wake() });
+            short.join().unwrap();
+            // The short-lived runtime is gone; the long-lived one holds only its arena (one).
+            assert_eq!(
+                settled(baseline + 1),
+                baseline + 1,
+                "round {round}: arenas of dropped runtimes still held"
+            );
+        }
+        // A park sweeps the last one.
+        long.block_on(async { crate::time::sleep(std::time::Duration::from_millis(1)).await });
+        assert_eq!(
+            settled(baseline),
+            baseline,
+            "the last dropped runtime's arena is still held after a park"
+        );
+        drop(long);
+        assert_eq!(
+            settled(0),
+            0,
+            "arenas left after the long-lived runtime's drop"
+        );
+    }
 }
 
 /// Run by miri (scripts/check/loom-miri.sh), which reports leaks: arena handles alone, without
