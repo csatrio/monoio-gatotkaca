@@ -3,7 +3,8 @@ use std::sync::LazyLock;
 use std::{io, task::Waker};
 
 use adaptif_gatotkaca_utils::{
-    FastU64Map, GkReceiver, GkSender, GkTreiberChannel, GkTreiberChannelConfig,
+    crossbeam_utils::CachePadded, FastU64Map, GkReceiver, GkSender, GkTreiberChannel,
+    GkTreiberChannelConfig,
 };
 #[cfg(not(feature = "unstable"))]
 use once_cell::sync::Lazy as LazyLock;
@@ -92,22 +93,34 @@ pub(crate) fn waker_registry() -> &'static Registry<WakerQueue> {
 /// was dropped, for good.
 pub(crate) struct Registry<Q> {
     queues: Mutex<FastU64Map<Q>>,
-    /// Runtimes unregistered so far, bumped under the lock by each `unregister`.
-    gone: AtomicUsize,
+    /// Runtimes unregistered so far, bumped under the lock by each `unregister`. On its own
+    /// cache line: every remote wake loads it, and every lookup writes the mutex.
+    gone: CachePadded<AtomicUsize>,
 }
 
 impl<Q> Registry<Q> {
     pub(crate) fn new() -> Self {
         Self {
             queues: Mutex::new(FastU64Map::new()),
-            gone: AtomicUsize::new(0),
+            gone: CachePadded::new(AtomicUsize::new(0)),
         }
     }
 
     fn lock(&self) -> impl std::ops::DerefMut<Target = FastU64Map<Q>> + '_ {
-        self.queues
-            .lock()
-            .expect("Unable to lock global map, which is unexpected")
+        self.lock_if(true).expect("waited for the lock")
+    }
+
+    /// The lock; `wait = false`: `None` if it is taken, without waiting.
+    fn lock_if(&self, wait: bool) -> Option<impl std::ops::DerefMut<Target = FastU64Map<Q>> + '_> {
+        const POISONED: &str = "Unable to lock global map, which is unexpected";
+        if wait {
+            return Some(self.queues.lock().expect(POISONED));
+        }
+        match self.queues.try_lock() {
+            Ok(queues) => Some(queues),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+            Err(std::sync::TryLockError::Poisoned(_)) => panic!("{POISONED}"),
+        }
     }
 
     pub(crate) fn register(&self, id: usize, queue: Q) {
@@ -194,25 +207,27 @@ impl<T> TargetCache<T> {
     /// Take out the entries of runtimes no longer in `registry` (dropped: ids are never
     /// reused), with one lock of it. The caller drops them, outside any borrow of the cache.
     /// An entry of a live runtime is never taken: its id is still registered.
+    ///
+    /// `wait = false` (a wake): if the registry is locked, nothing is taken and the cache stays
+    /// stale, for the next wake or park to sweep; a wake never waits for the lock here.
     #[cold]
-    pub(crate) fn sweep<Q>(&mut self, registry: &Registry<Q>) -> Vec<T> {
+    pub(crate) fn sweep<Q>(&mut self, registry: &Registry<Q>, wait: bool) -> Vec<T> {
         // Loaded before the lock: an unregister after this load bumps the count again, and the
         // next `stale` check sweeps once more.
         let gone = registry.gone();
         let mut dead = Vec::new();
         if self.last.is_some() || !self.map.is_empty() {
-            let queues = registry.lock();
+            let Some(queues) = registry.lock_if(wait) else {
+                return dead;
+            };
             if matches!(&self.last, Some((id, _)) if !queues.contains_key(&(*id as u64))) {
                 dead.extend(self.last.take().map(|(_, t)| t));
             }
-            let ids: Vec<u64> = self
-                .map
-                .keys()
-                .copied()
-                .filter(|id| !queues.contains_key(id))
-                .collect();
-            drop(queues);
-            dead.extend(ids.iter().filter_map(|id| self.map.remove(id)));
+            dead.extend(
+                self.map
+                    .extract_if(|id, _| !queues.contains_key(id))
+                    .map(|(_, t)| t),
+            );
         }
         self.seen_gone = gone;
         dead

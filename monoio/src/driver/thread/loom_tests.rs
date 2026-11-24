@@ -24,10 +24,11 @@ fn setup(ids: &[usize]) -> (Arc<Registry<usize>>, TargetCache<usize>) {
     (registry, cache)
 }
 
-/// The owner's sweep point: sweep if stale, return what was taken.
+/// The owner's sweep point: sweep if stale (a park: waiting for the lock), return what was
+/// taken.
 fn sweep_if_stale(cache: &mut TargetCache<usize>, registry: &Registry<usize>) -> Vec<usize> {
     if cache.stale(registry) {
-        cache.sweep(registry)
+        cache.sweep(registry, true)
     } else {
         Vec::new()
     }
@@ -104,5 +105,32 @@ fn sweep_vs_register() {
 
         assert_eq!(dead, [1]);
         assert_eq!(cache.len(), usize::from(cached));
+    });
+}
+
+/// A wake's sweep (`try_lock`, no wait) while another thread unregisters a runtime under the
+/// lock: a sweep that finds the lock taken leaves the cache stale, so a later wake still
+/// sweeps the dead runtime's entry; a live one's is never taken.
+#[test]
+fn try_sweep_vs_unregister() {
+    loom::model(|| {
+        let (registry, mut cache) = setup(&[1, 2]);
+        let r = registry.clone();
+        let t = thread::spawn(move || r.unregister(1));
+
+        let mut dead = Vec::new();
+        if cache.stale(&registry) {
+            dead.extend(cache.sweep(&registry, false));
+        }
+        assert!(!dead.contains(&2), "a live runtime's entry was swept");
+        t.join().unwrap();
+        // Uncontended now: the next wake's sweep takes the lock.
+        if cache.stale(&registry) {
+            dead.extend(cache.sweep(&registry, false));
+        }
+
+        assert_eq!(dead, [1]);
+        assert_eq!(cache.len(), 1);
+        assert!(!cache.stale(&registry));
     });
 }

@@ -193,7 +193,7 @@ impl Context {
             .borrow()
             .stale(crate::driver::thread::waker_registry())
         {
-            self.sweep_remote_targets();
+            self.sweep_remote_targets(false);
         }
         let mut targets = self.remote_targets.borrow_mut();
         let Some(target) = targets.get_or_insert_with(id, || RemoteTarget::new(id)) else {
@@ -227,7 +227,8 @@ impl Context {
 
     /// Drop the remote targets of runtimes dropped since the last sweep (#1462): their senders
     /// and arena handles would otherwise keep each dead runtime's waker arena mapped until this
-    /// thread wakes that id again, which it never does. `true` if any was dropped.
+    /// thread wakes that id again, which it never does. `true` if any was dropped. `wait`:
+    /// wait for the registry's lock (a park); a wake does not (`TargetCache::sweep`).
     ///
     /// A target is dropped only once its runtime's id left the registry, which its driver does
     /// when it drops, and ids are never reused: a live runtime's target stays. Dropping one
@@ -239,13 +240,13 @@ impl Context {
     /// synchronous register call with a constant `user_data`, done by the time `try_send`
     /// returns, and the eventfd and futex wakes go to the `EventWaker`, not the arena.
     #[cfg(feature = "sync")]
-    pub(crate) fn sweep_remote_targets(&self) -> bool {
+    pub(crate) fn sweep_remote_targets(&self, wait: bool) -> bool {
         let registry = crate::driver::thread::waker_registry();
         let mut targets = self.remote_targets.borrow_mut();
         if !targets.stale(registry) {
             return false;
         }
-        let dead = targets.sweep(registry);
+        let dead = targets.sweep(registry, wait);
         // Dropped after the borrow ends: a sender's drop drops the wakers it still queued (its
         // receiver is gone), and dropping a task may wake one of another runtime.
         drop(targets);
@@ -584,7 +585,7 @@ impl<D> Runtime<D> {
                     // (#1462). A waker dropped with a target may have woken a task here: then
                     // do not sleep either.
                     #[cfg(feature = "sync")]
-                    if self.context.sweep_remote_targets() {
+                    if self.context.sweep_remote_targets(true) {
                         hook_woke = !self.context.tasks.is_empty() || poll_pending();
                     }
                     if let Some(f) = &self.context.park_hooks.on_park {
