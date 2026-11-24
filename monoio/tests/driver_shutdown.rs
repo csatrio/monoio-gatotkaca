@@ -377,6 +377,7 @@ fn staged_write_lands_at_runtime_drop() {
 
 /// 5b. I1, I3: an owned-mode write (`write_all_at_owned`) whose future was dropped (an orphan)
 ///     while its op is in flight also reaches the file when the runtime is dropped.
+#[cfg(feature = "bytes")]
 #[test]
 fn owned_write_lands_at_runtime_drop() {
     const LEN: usize = 4 << 20;
