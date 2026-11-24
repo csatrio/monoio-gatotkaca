@@ -27,8 +27,6 @@ use super::{
 use crate::utils::slab::Slab;
 
 mod ignored;
-// TODO(CZ-UNSAFE-DOCS): lifecycle.rs has no SAFETY notes yet (follow-up issue)
-#[allow(clippy::undocumented_unsafe_blocks)]
 mod lifecycle;
 pub(crate) use ignored::IgnoredData;
 #[cfg(feature = "sync")]
