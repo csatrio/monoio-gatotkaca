@@ -233,8 +233,8 @@ impl<T> TargetCache<T> {
         dead
     }
 
-    /// Entries cached (tests).
-    #[cfg(test)]
+    /// Entries cached (the loom models).
+    #[cfg(all(test, loom))]
     pub(crate) fn len(&self) -> usize {
         self.map.len() + usize::from(self.last.is_some())
     }
