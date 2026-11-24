@@ -97,11 +97,17 @@ struct BlockHeader {
 
 impl_gk_rc!(Inner);
 
+/// `Inner`s alive in this process (tests only).
+#[cfg(test)]
+pub(crate) static LIVE_ARENAS: AtomicUsize = AtomicUsize::new(0);
+
 impl ChannelArena {
     /// An arena that maps `initial` bytes on its first allocation (rounded up to a page) and
     /// at most `limit` bytes in all. Nothing is mapped until then.
     pub(crate) fn new(initial: usize, limit: usize) -> Self {
         let page = page_size();
+        #[cfg(test)]
+        LIVE_ARENAS.fetch_add(1, Ordering::Relaxed);
         Self(gk_new(Inner {
             ref_count: AtomicU32::new(1),
             segments: std::array::from_fn(|_| AtomicPtr::new(ptr::null_mut())),
@@ -127,6 +133,12 @@ impl ChannelArena {
     #[allow(dead_code)]
     pub(crate) fn mapped(&self) -> usize {
         self.0.mapped.load(Ordering::Relaxed)
+    }
+
+    /// Handles to this arena (this one included).
+    #[cfg(test)]
+    pub(crate) fn ref_count(&self) -> u32 {
+        self.0.ref_count.load(Ordering::Acquire)
     }
 
     /// Size and alignment a block really takes, and its free-list key.
@@ -373,6 +385,8 @@ unsafe impl GkChannelMemory for ChannelArena {
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        #[cfg(test)]
+        LIVE_ARENAS.fetch_sub(1, Ordering::Relaxed);
         for k in 0..MAX_SEGMENTS {
             if let Some((seg, len)) = self.segment(k) {
                 // SAFETY: mapped by `map` with this length; the last handle is gone, so no
@@ -609,5 +623,96 @@ mod tests {
         drop(chan2.receiver().unwrap());
         assert_eq!(chan2.sender().err(), Some(GkTreiberChannelError::CLOSED));
         drop(tx);
+    }
+
+    /// Building and dropping multi-thread runtimes (the engine's builder, and the tokio-style
+    /// one the shim uses, with a `block_on` and a spawn from this thread) frees every arena:
+    /// control channels and remote-waker queues (#1461). `LIVE_ARENAS` counts the whole process,
+    /// so the check runs alone, in a child process of this test binary.
+    #[cfg(feature = "sync")]
+    #[test]
+    fn runtime_drop_frees_every_arena() {
+        const CHILD: &str = "GK_ARENA_LEAK_CHILD";
+        const NAME: &str = "driver::gk_arena::tests::runtime_drop_frees_every_arena";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact", "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "child run failed:\n{stdout}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        // Threads that outlive a drop (none should) get a moment.
+        let settled = || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while LIVE_ARENAS.load(Ordering::Relaxed) != 0 && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            LIVE_ARENAS.load(Ordering::Relaxed)
+        };
+        assert_eq!(settled(), 0, "arenas alive before the first runtime");
+        for i in 0..4 {
+            let rt = crate::RuntimeBuilder::<crate::IoUringDriver>::new()
+                .enable_timer()
+                .multi_thread()
+                .worker_threads(2)
+                .build()
+                .unwrap();
+            assert!(LIVE_ARENAS.load(Ordering::Relaxed) > 0);
+            drop(rt);
+            assert_eq!(
+                settled(),
+                0,
+                "engine runtime {i}: arenas left after its drop"
+            );
+
+            let rt = crate::multi_thread::compat::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let n = rt.block_on(async { crate::multi_thread::compat::spawn(async { 7 }).await });
+            assert_eq!(n.unwrap(), 7);
+            drop(rt);
+            assert_eq!(
+                settled(),
+                0,
+                "tokio-style runtime {i}: arenas left after its drop"
+            );
+        }
+    }
+}
+
+/// Run by miri (scripts/check/loom-miri.sh), which reports leaks: arena handles alone, without
+/// a ring or a channel.
+#[cfg(test)]
+mod miri_tests {
+    use super::*;
+
+    /// Clones on other threads, a block carved and given back through different clones: when the
+    /// last handle drops, `Inner` and its segment are freed (miri fails the test on a leak).
+    #[test]
+    fn new_clone_drop() {
+        let arena = ChannelArena::new(4096, 1 << 20);
+        let clones: Vec<ChannelArena> = (0..3).map(|_| arena.clone()).collect();
+        assert_eq!(arena.ref_count(), 4);
+        let t = std::thread::spawn(move || {
+            let layout = Layout::from_size_align(40, 8).unwrap();
+            let p = clones[0].allocate(layout).unwrap();
+            // SAFETY: allocated just above with this layout, from a clone of this arena.
+            unsafe { clones[1].deallocate(p, layout) };
+            assert_eq!(clones[2].in_use(), 0);
+            drop(clones);
+        });
+        t.join().unwrap();
+        assert_eq!(arena.ref_count(), 1);
+        // Never mapped: dropped as well.
+        drop(ChannelArena::new(4096, 1 << 20).clone());
     }
 }

@@ -594,6 +594,12 @@ impl<T: Send + 'static> EventSender<T> {
     pub fn is_closed(&self) -> bool {
         !self.shared.receiver_alive.load(Ordering::Acquire)
     }
+
+    /// The channel's arena.
+    #[cfg(test)]
+    fn arena(&self) -> ChannelArena {
+        self.shared.chan.memory().clone()
+    }
 }
 
 impl<T: Send + 'static> Clone for EventSender<T> {
@@ -899,5 +905,36 @@ impl<T: Send + 'static> fmt::Debug for EventReceiver<T> {
         f.debug_struct("EventReceiver")
             .field("armed", &self.read.is_some())
             .finish_non_exhaustive()
+    }
+}
+
+/// Run by miri (scripts/check/loom-miri.sh), which reports leaks; no ring (the eventfd only).
+#[cfg(test)]
+mod miri_tests {
+    use super::*;
+
+    /// A send caches this thread's sender into the channel; once the channel is closed (both
+    /// orders of dropping the last `EventSender` and the receiver) that sender goes, so nothing
+    /// but the test's own handle holds the arena (#1461).
+    #[test]
+    fn closed_channel_releases_cached_sender() {
+        for receiver_first in [true, false] {
+            let (tx, rx) = EventChannelBuilder::new().build::<u32>().unwrap();
+            let arena = tx.arena();
+            tx.send(1).unwrap();
+            assert!(SENDERS.with(|c| c.borrow().contains_key(&tx.shared.id)));
+            if receiver_first {
+                drop(rx);
+                drop(tx);
+            } else {
+                drop(tx);
+                drop(rx);
+            }
+            assert_eq!(
+                arena.ref_count(),
+                1,
+                "receiver first: {receiver_first}: the arena is still held"
+            );
+        }
     }
 }
