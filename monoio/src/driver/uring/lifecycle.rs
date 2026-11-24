@@ -30,8 +30,8 @@ use crate::{
     driver::{
         buf_ring::{BufRing, Bundle, SelectedBuf},
         op::{CompletionMeta, MaybeFd, OpAble, OpKind},
-        shared_fd::TxFd,
         raw::Cqe,
+        shared_fd::TxFd,
     },
     utils::slab::{Ref, Slab},
 };
@@ -1395,6 +1395,192 @@ mod tests {
         assert!(dropped.cancel);
         unsafe { slab.get(key).unwrap().complete(-libc::ECANCELED, 0) };
         assert!(slab.get(key).is_none());
+    }
+
+    /// Zero-copy op data for the tests: a socket guard and a buffer (an `Rc` whose count shows
+    /// whether it is still alive). `PAD` words make it large enough to be boxed.
+    struct FakeZc<const PAD: usize> {
+        fd: Option<TxFd>,
+        buf: std::rc::Rc<()>,
+        _pad: [u64; PAD],
+    }
+
+    impl<const PAD: usize> OpAble for FakeZc<PAD> {
+        const KIND: OpKind = OpKind::ZeroCopy;
+        fn uring_op(&mut self) -> io_uring::squeue::Entry {
+            io_uring::opcode::Nop::new().build()
+        }
+        fn take_fd_guard(&mut self) -> Option<TxFd> {
+            self.fd.take()
+        }
+    }
+
+    /// A socket stand-in (`/dev/null`; `SharedFd` closes it when dropped), and zero-copy op
+    /// data holding its guard and `buf`.
+    fn fake_zc<const PAD: usize>(
+        buf: &std::rc::Rc<()>,
+    ) -> (crate::driver::shared_fd::SharedFd, FakeZc<PAD>) {
+        use std::os::fd::IntoRawFd;
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let fd = crate::driver::shared_fd::SharedFd::new_without_register(file.into_raw_fd());
+        let data = FakeZc {
+            fd: Some(TxFd::new(fd.clone())),
+            buf: buf.clone(),
+            _pad: [0; PAD],
+        };
+        (fd, data)
+    }
+
+    /// #1464: a zero-copy send dropped before its result gives up its socket guard at the
+    /// result CQE (through the deferred slots, after the driver's borrow) and keeps its buffer
+    /// until the notification. Before the fix the guard (and with it the socket) stayed until
+    /// the notification, which a peer that stops reading delays for ever.
+    #[test]
+    fn zc_dropped_before_result_releases_socket_at_result() {
+        let mut slab = Slab::new();
+        let buf = std::rc::Rc::new(());
+        let (fd, data) = fake_zc::<0>(&buf);
+        assert!(
+            !fd.can_send_now(),
+            "the op's guard counts as a send in flight"
+        );
+
+        let key = insert_zc(&mut slab);
+        let mut data = Some(data);
+        let dropped = slab
+            .get(key)
+            .unwrap()
+            .drop_op_with(&mut data, IgnoredData::new_op::<FakeZc<0>>);
+        assert!(dropped.cancel);
+        assert!(
+            dropped.fd_guard.is_none(),
+            "no result yet: the op keeps its socket"
+        );
+        assert_eq!(dropped.kept_inline, Some(true));
+        assert!(!fd.can_send_now());
+
+        // The send result: the guard leaves the slot for the deferred list; the buffer stays.
+        let done = unsafe { slab.get(key).unwrap().complete(5, IORING_CQE_F_MORE) };
+        assert!(
+            slab.get(key).is_some(),
+            "the slot waits for the notification"
+        );
+        assert!(done.deferred.is_some(), "the guard is deferred");
+        assert!(
+            !fd.can_send_now(),
+            "not dropped while the driver state is borrowed"
+        );
+        drop(done);
+        assert!(
+            fd.can_send_now(),
+            "the socket guard is gone at the send result"
+        );
+        assert_eq!(
+            std::rc::Rc::strong_count(&buf),
+            2,
+            "the buffer waits for the notification"
+        );
+
+        // The notification frees the slot and the buffer.
+        let done = unsafe { slab.get(key).unwrap().complete(0, IORING_CQE_F_NOTIF) };
+        assert!(slab.get(key).is_none());
+        drop(done);
+        assert_eq!(std::rc::Rc::strong_count(&buf), 1);
+    }
+
+    /// #1464: a zero-copy send dropped after its result (`CompletedMore`, or `AwaitNotif` of
+    /// the two-step future, which took the guard itself) hands its guard to the caller at once;
+    /// boxed op data the same way.
+    #[test]
+    fn zc_dropped_after_result_releases_socket_at_drop() {
+        let mut slab = Slab::new();
+        let buf = std::rc::Rc::new(());
+        let (waker, _woken) = flag_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        // `Op` path, boxed data: result CQE (`CompletedMore`), then the drop.
+        assert!(!IgnoredData::fits::<FakeZc<8>>());
+        let (fd, data) = fake_zc::<8>(&buf);
+        let key = insert_zc(&mut slab);
+        let done = unsafe { slab.get(key).unwrap().complete(5, IORING_CQE_F_MORE) };
+        assert!(done.deferred.is_none(), "an undropped op keeps its data");
+        let mut data = Some(data);
+        let dropped = slab
+            .get(key)
+            .unwrap()
+            .drop_op_with(&mut data, IgnoredData::new_op::<FakeZc<8>>);
+        assert!(!dropped.cancel);
+        assert_eq!(dropped.kept_inline, Some(false));
+        assert!(dropped.fd_guard.is_some());
+        assert!(!fd.can_send_now());
+        drop(dropped);
+        assert!(fd.can_send_now(), "the socket guard is gone at the drop");
+        assert_eq!(std::rc::Rc::strong_count(&buf), 2);
+        drop(unsafe { slab.get(key).unwrap().complete(0, IORING_CQE_F_NOTIF) });
+        assert!(slab.get(key).is_none());
+        assert_eq!(std::rc::Rc::strong_count(&buf), 1);
+
+        // Two-step path: the future took the guard at the result; the drop finds none.
+        let (fd, mut data) = fake_zc::<0>(&buf);
+        let key = insert_zc(&mut slab);
+        assert!(slab.get(key).unwrap().poll_zc_first(&mut cx).is_pending());
+        drop(unsafe { slab.get(key).unwrap().complete(5, IORING_CQE_F_MORE) });
+        assert!(slab.get(key).unwrap().poll_zc_first(&mut cx).is_ready());
+        drop(data.take_fd_guard());
+        assert!(fd.can_send_now());
+        let mut data = Some(data);
+        let dropped = slab
+            .get(key)
+            .unwrap()
+            .drop_op_with(&mut data, IgnoredData::new_op::<FakeZc<0>>);
+        assert!(!dropped.cancel && dropped.fd_guard.is_none());
+        assert_eq!(std::rc::Rc::strong_count(&buf), 2);
+        drop(unsafe { slab.get(key).unwrap().complete(0, IORING_CQE_F_NOTIF) });
+        assert_eq!(std::rc::Rc::strong_count(&buf), 1);
+    }
+
+    /// A failed zero-copy send (one CQE, no `F_MORE`) of a dropped op releases everything at
+    /// that CQE; data stored without `new_op` (not an op's, e.g. a chain's) never gives up a
+    /// guard, it is only dropped whole.
+    #[test]
+    fn zc_failed_or_plain_data() {
+        let mut slab = Slab::new();
+        let buf = std::rc::Rc::new(());
+
+        let (fd, data) = fake_zc::<0>(&buf);
+        let key = insert_zc(&mut slab);
+        let mut data = Some(data);
+        let dropped = slab
+            .get(key)
+            .unwrap()
+            .drop_op_with(&mut data, IgnoredData::new_op::<FakeZc<0>>);
+        assert!(dropped.cancel && dropped.fd_guard.is_none());
+        let done = unsafe { slab.get(key).unwrap().complete(-libc::EPIPE, 0) };
+        assert!(slab.get(key).is_none());
+        assert!(!fd.can_send_now() && std::rc::Rc::strong_count(&buf) == 2);
+        drop(done);
+        assert!(fd.can_send_now() && std::rc::Rc::strong_count(&buf) == 1);
+
+        let (fd, data) = fake_zc::<0>(&buf);
+        let mut plain = IgnoredData::new(data);
+        assert!(
+            plain.take_fd_guard().is_none(),
+            "plain data has no guard to give"
+        );
+        assert!(!fd.can_send_now());
+        drop(plain);
+        assert!(fd.can_send_now() && std::rc::Rc::strong_count(&buf) == 1);
+
+        let (fd, data) = fake_zc::<8>(&buf);
+        let mut op = IgnoredData::new_op(data);
+        assert!(
+            op.take_fd_guard().is_some(),
+            "boxed op data gives its guard"
+        );
+        assert!(op.take_fd_guard().is_none(), "only once");
+        assert!(fd.can_send_now() && std::rc::Rc::strong_count(&buf) == 2);
+        drop(op);
+        assert_eq!(std::rc::Rc::strong_count(&buf), 1);
     }
 
     /// Large op data is boxed, small data stays inline.

@@ -385,7 +385,10 @@ impl<T: IoBuf> OpAble for SendZc<T> {
         const FLAGS: i32 = libc::MSG_NOSIGNAL;
 
         let (ptr, len) = (self.buf.read_ptr(), self.buf.bytes_init() as _);
-        let fd = self.fd.as_ref().expect("the socket guard is only taken after the send result");
+        let fd = self
+            .fd
+            .as_ref()
+            .expect("the socket guard is only taken after the send result");
         sqe_fd!(fd, |fd| opcode::SendZc::new(fd, ptr, len)
             .flags(FLAGS)
             .zc_flags(super::send_zc::zc_flags())

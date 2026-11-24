@@ -83,15 +83,18 @@ fn pattern(len: usize, seed: u32) -> Vec<u8> {
         .collect()
 }
 
-/// The owner of a `Bytes`'s memory: sets `dropped` when the memory is freed.
+/// The owner of a `Bytes`'s memory: sets `dropped` when the memory is freed. The bytes start at
+/// a page boundary (`off`).
 struct Owner {
     data: Vec<u8>,
+    off: usize,
+    len: usize,
     dropped: Arc<AtomicBool>,
 }
 
 impl AsRef<[u8]> for Owner {
     fn as_ref(&self) -> &[u8] {
-        &self.data
+        &self.data[self.off..self.off + self.len]
     }
 }
 
@@ -101,13 +104,27 @@ impl Drop for Owner {
     }
 }
 
-/// A `Bytes` of `data` and the flag its owner sets when dropped.
+/// A `Bytes` of `data`, page-aligned, and the flag its owner sets when dropped.
+///
+/// Page-aligned because of the slow peer (`std_pair`, 4 KiB receive buffer): with zero-copy
+/// pages at an offset past 0x800, every 2 KiB segment spans two pages, its truesize no longer
+/// fits that window, and the kernel sends it only on persist-timer probes, about 10 KB/s: the
+/// notification of a 1 MiB send then takes minutes (#1464; it depended on where earlier tests
+/// left the allocator, so the tests passed alone and failed in one process).
 fn tracked(data: Vec<u8>) -> (Bytes, Arc<AtomicBool>) {
+    const PAGE: usize = 4096;
     let dropped = Arc::new(AtomicBool::new(false));
+    let len = data.len();
+    let mut buf = vec![0; len + PAGE];
+    let off = buf.as_ptr().align_offset(PAGE);
+    buf[off..off + len].copy_from_slice(&data);
     let bytes = Bytes::from_owner(Owner {
-        data,
+        data: buf,
+        off,
+        len,
         dropped: dropped.clone(),
     });
+    assert_eq!(bytes.as_ptr() as usize % PAGE, 0);
     (bytes, dropped)
 }
 
@@ -878,6 +895,70 @@ fn drop_cancels_send_waiting_for_space() {
     });
 }
 
+/// 11b. (#1464) A zc send that has its result does not keep a dropped stream's socket open:
+///      with a peer that does not read (4 KiB window), the send result comes (the bytes are
+///      queued) but the notification does not. Once the stream is dropped, no fd points at the
+///      socket within 3 s (before the fix the ring's duplicate fd stayed with the op until the
+///      notification, which a peer that never reads never sends: no FIN, socket and buffer
+///      kept for good), while the lent buffer stays alive. The peer then reads the bytes and
+///      EOF, and the notification drops the buffer.
+#[test]
+fn dropped_stream_closes_while_the_notification_is_pending() {
+    run(async {
+        use std::os::fd::AsRawFd;
+        let (client, peer) = std_pair(Some(8 * MIB), true);
+        let mut s = TcpStream::from_std(client).unwrap();
+        let link = socket_link(s.as_raw_fd());
+        let data = pattern(MIB, 47);
+        let (bytes, dropped) = tracked(data.clone());
+        assert!(s.zc_lender().lend(&bytes));
+        let base = stats();
+
+        let n = tokio::time::timeout(Duration::from_secs(10), s.write(&bytes))
+            .await
+            .expect("write timed out")
+            .unwrap();
+        assert!(n > 0 && n <= data.len(), "n = {n}");
+        assert_eq!(stats().sends, base.sends + 1);
+        assert_eq!(fds_of(&link), 2, "the stream's fd and the ring's duplicate");
+
+        drop(bytes);
+        drop(s);
+        let closed = wait_until(Duration::from_secs(3), || fds_of(&link) == 0).await;
+        assert!(
+            closed,
+            "the socket is still open 3 s after the stream was dropped ({} fds; notifs {:?})",
+            fds_of(&link),
+            stats()
+        );
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "owner dropped while the kernel holds its pages"
+        );
+        assert_eq!(
+            stats().notifs,
+            base.notifs,
+            "notification while the peer does not read"
+        );
+
+        let rx = read_to_eof_on_thread(peer, Duration::ZERO);
+        let (got, eof) = recv(&rx, Duration::from_secs(15)).await;
+        assert!(eof, "no EOF after the drop ({} bytes read)", got.len());
+        assert_eq!(got.len(), n);
+        assert!(got[..] == data[..n], "peer data differs");
+        let ok = wait_until(Duration::from_secs(5), || {
+            dropped.load(Ordering::SeqCst) && stats().notifs == base.notifs + 1
+        })
+        .await;
+        assert!(
+            ok,
+            "after the peer read: dropped={} base {base:?} now {:?}",
+            dropped.load(Ordering::SeqCst),
+            stats()
+        );
+    });
+}
+
 /// 12. An empty write while a zc send is in flight returns `Ok(0)` at once (`poll_write_vectored`
 ///     with no slices or only empty ones, `poll_write` of `&[]`) and leaves the send recorded: the
 ///     retry with the same bytes gets its count, with no second submission.
@@ -1005,7 +1086,7 @@ fn unknown_send_result_is_not_resent() {
     let home = runtime();
     let (client, peer) = std_pair(Some(64 * KIB), true);
     let mut s = home.block_on(async { TcpStream::from_std(client).unwrap() });
-    let a = Bytes::from(pattern(MIB, 46));
+    let (a, _) = tracked(pattern(MIB, 46));
     assert!(s.zc_lender().lend(&a));
     let bufs = [IoSlice::new(&a)];
 

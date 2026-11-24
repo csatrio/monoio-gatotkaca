@@ -120,7 +120,10 @@ impl<T: IoBuf> OpAble for SendZcBuf<T> {
         // buffer reports that short count, like `write`.
         let len = self.buf.bytes_init().min(MAX_ZC_LEN) as u32;
         let ptr = self.buf.read_ptr();
-        let fd = self.fd.as_ref().expect("the socket guard is only taken after the send result");
+        let fd = self
+            .fd
+            .as_ref()
+            .expect("the socket guard is only taken after the send result");
         sqe_fd!(fd, |fd| opcode::SendZc::new(fd, ptr, len)
             .buf_index(self.buf_index)
             .flags(NOSIGNAL)
@@ -344,7 +347,10 @@ impl<T: IoVecBuf> OpAble for SendMsgZc<T> {
         hdr.msg_iov = self.buf_vec.read_iovec_ptr() as *mut _;
         hdr.msg_iovlen = self.buf_vec.read_iovec_len() as _;
         let msg = self.msg.as_ptr();
-        let fd = self.fd.as_ref().expect("the socket guard is only taken after the send result");
+        let fd = self
+            .fd
+            .as_ref()
+            .expect("the socket guard is only taken after the send result");
         sqe_fd!(fd, |fd| opcode::SendMsgZc::new(fd, msg)
             .flags(NOSIGNAL as u32)
             .ioprio(zc_flags())
