@@ -12,7 +12,10 @@
 //! 1. **Owned only.** `SEND_ZC` is only ever submitted on a `Bytes::slice` of a lent (owned) clone,
 //!    never on the caller's borrowed slice. A slice qualifies only if `[ptr, ptr + len)` lies inside
 //!    `[e.ptr, e.ptr + e.len)` of a lent entry `e` that the registry holds: the clone keeps that
-//!    memory alive and unchanged, so the range *is* the caller's bytes. Everything else goes through
+//!    memory alive and unchanged, so the range *is* the caller's bytes (for a registered buffer,
+//!    the handle upgraded from the entry's weak one does, and a buffer whose holders are gone
+//!    matches nothing, so memory it gave back and that was read again is never taken for it; see
+//!    "Registered buffers"). Everything else goes through
 //!    the readiness `writev` exactly as before (no copy anywhere), so the bytes before a lent slice
 //!    (a WebSocket header) are written first, in order.
 //! 2. **Buffer lifetime.** The op owns its `Bytes` until the notification CQE (engine E23): dropping
