@@ -58,7 +58,7 @@ min|tokio-stream|184
 min|tokio-rustls|22
 min|tokio-tungstenite|8
 min|quinn|384
-min|h3|286
+min|h3|287
 
 # ---- skips (one per line; the reason is mandatory) ----
 
