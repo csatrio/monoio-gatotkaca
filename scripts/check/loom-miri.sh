@@ -11,7 +11,8 @@
 #    it the integration tests) does not compile under `--cfg loom`. Unfiltered, some non-model
 #    tests fail under loom (std threads outside a model, op sizes with loom's larger `Arc`).
 #    SHIM_LOOM_GROUPS are the tokio shim's vendored models (tokio 1.54.1 `sync::tests::loom_*` and
-#    `sync::watch::tests`), built the same way with SHIM_LOOM_PKG; the engine is then a `--cfg loom`
+#    `sync::watch::tests`), built the same way with SHIM_LOOM_PKG; SHIM_GK_LOOM_GROUPS are the shim's own
+#    models (the `gk::zc` lend registry), built with SHIM_GK_LOOM_PKG; the engine is then a `--cfg loom`
 #    dependency (its `loom` is a `cfg(loom)` normal dependency for that). LOOM_MAX_BRANCHES: loom's
 #    default (1000) for the engine, 10000 for the shim as in tokio's own loom runs.
 # 2. miri: the lib unit tests of the parts without io_uring FFI (nightly + the miri component,
@@ -51,6 +52,12 @@ SHIM_LOOM_GROUPS=(
   "sync::tests::loom_ 2 53 --skip loom_watch::wait_for_test --skip loom_mpsc::try_recv --skip loom_rwlock::concurrent_read_write"
   "sync::tests::loom_watch::wait_for_test 1 3 sync::tests::loom_mpsc::try_recv sync::tests::loom_rwlock::concurrent_read_write --exact"
   "sync::watch::tests 2 2"
+)
+# The shim's own models, which need its `gk` feature: the lend registry of `gk::zc` (#1497; the
+# loom build compiles only `gk/zc/lent.rs` of it, `crate::net` is left out under loom).
+SHIM_GK_LOOM_PKG=(-p tokio --features full,gk --lib)
+SHIM_GK_LOOM_GROUPS=(
+  "gk::zc::lent::loom_tests 3 3"
 )
 
 # Lib test modules miri runs (a filter each; every one must run at least one test).
@@ -121,6 +128,7 @@ run_loom() {
   local rc=0
   run_loom_groups 1000 "${PKG[@]}" -- "${LOOM_GROUPS[@]}" || rc=1
   run_loom_groups 10000 "${SHIM_LOOM_PKG[@]}" -- "${SHIM_LOOM_GROUPS[@]}" || rc=1
+  run_loom_groups 10000 "${SHIM_GK_LOOM_PKG[@]}" -- "${SHIM_GK_LOOM_GROUPS[@]}" || rc=1
   return $rc
 }
 
