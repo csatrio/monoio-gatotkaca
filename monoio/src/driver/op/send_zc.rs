@@ -738,3 +738,70 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod fixed_sqe_tests {
+    //! STIER-FIXED: a registered buffer's `SEND_ZC` names the buffer (`buf_index`) and sends
+    //! exactly the view's bytes; only on the ring the buffer is registered on.
+    use std::os::fd::IntoRawFd;
+
+    use super::*;
+    use crate::{
+        driver::IoUringDriver,
+        uring::{FixedBufPool, FrozenFixedBuf},
+        RuntimeBuilder,
+    };
+
+    /// `IORING_RECVSEND_FIXED_BUF`, in the SQE's `ioprio` of a send.
+    const FIXED_BUF: u16 = 1 << 2;
+
+    /// (opcode, ioprio, addr, len, buf_index) of the SQE `data` builds.
+    fn sqe_of(mut data: impl OpAble) -> (u8, u16, u64, u32, u16) {
+        let entry = data.uring_op();
+        // SAFETY: `Entry` is `repr(C)` around the 64-byte `io_uring_sqe`; the fields read are at
+        // their kernel ABI offsets (opcode 0, ioprio 2, addr 16, len 24, buf_index 40), inside it.
+        unsafe {
+            let p = (&entry as *const io_uring::squeue::Entry).cast::<u8>();
+            (
+                *p,
+                p.add(2).cast::<u16>().read_unaligned(),
+                p.add(16).cast::<u64>().read_unaligned(),
+                p.add(24).cast::<u32>().read_unaligned(),
+                p.add(40).cast::<u16>().read_unaligned(),
+            )
+        }
+    }
+
+    #[test]
+    fn fixed_send_zc_names_the_buffer_on_its_ring() {
+        // `SharedFd` closes its fd when dropped.
+        let fd = || {
+            let devnull = std::fs::File::open("/dev/null").unwrap();
+            SharedFd::new_without_register(devnull.into_raw_fd())
+        };
+        let mut rt = RuntimeBuilder::<IoUringDriver>::new().build().unwrap();
+        let Ok(pool) = FixedBufPool::new_in(rt.driver(), 2, 4096) else {
+            return;
+        };
+        let mut buf = pool.get().unwrap();
+        buf.extend_from_slice(&[7; 4096]);
+        let index = buf.buf_index();
+        let view = buf.freeze().slice(100..1100);
+        let addr = view.read_ptr() as u64;
+        // As `Op::send_zc_fixed` decides it.
+        let build = |view: FrozenFixedBuf| SendZcBuf {
+            fd: Some(TxFd::new(fd())),
+            buf_index: on_current_ring(&view).then(|| view.buf_index()),
+            buf: view,
+        };
+        let (op, ioprio, a, len, i) = rt.block_on(async { sqe_of(build(view.clone())) });
+        assert_eq!(op, opcode::SendZc::CODE);
+        assert_eq!(ioprio & FIXED_BUF, FIXED_BUF, "registered buffer flag");
+        assert_eq!((a, len, i), (addr, 1000, index));
+        // Off its ring the index means nothing: a plain SEND_ZC of the same bytes.
+        let (op, ioprio, a, len, _) = sqe_of(build(view));
+        assert_eq!(op, opcode::SendZc::CODE);
+        assert_eq!(ioprio & FIXED_BUF, 0);
+        assert_eq!((a, len), (addr, 1000));
+    }
+}
