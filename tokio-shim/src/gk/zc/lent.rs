@@ -482,11 +482,14 @@ pub(crate) mod test_buf {
 
 #[cfg(all(test, loom))]
 mod loom_tests {
-    //! The release paths of a lent registered buffer (#1497) under every interleaving of the
-    //! stream's writer (lookups, sends, the plain `writev`) with the HTTP/2 side that drops its
-    //! clone of the chunk (a stream reset, or a tail it copied), and with a lender. The buffer is
-    //! back in the pool (`in_use` 0) as soon as its last holder is gone, never while a send
-    //! holds it, and whatever the registry still lists.
+    //! The release paths of a lent registered buffer (#1497): the stream's writer (lookups,
+    //! sends, the plain `writev`) against the HTTP/2 side that drops its clone of the chunk (a
+    //! stream reset, or a tail it copied), and a lender. Loom switches threads at the registry
+    //! lock, its count and the test pool's counter (`TestBuf::drop`), so the models explore the
+    //! order of registry operations against the last drop; the `std::sync::Weak` upgrade itself
+    //! is not modelled at atomic granularity. The buffer is back in the pool (`in_use` 0) as
+    //! soon as its last holder is gone, never while a send holds it, and whatever the registry
+    //! still lists.
     use super::test_buf::{TestBuf, TestPool};
     use super::*;
     use loom::sync::Arc as LoomArc;

@@ -4,9 +4,9 @@
 //! buffers" of `gk/zc.rs`:
 //!
 //! - I2, buffer lifetime: a registered buffer goes back to its pool (`stats().in_use` drops) only
-//!   when every holder is gone: `FixedBytes`/`Bytes` clones, the lend registry entry, and every
-//!   `SEND_ZC` of a range of it until its notification CQE, also when the write future and the
-//!   stream were dropped first;
+//!   when every holder is gone: `FixedBytes`/`Bytes` clones and every `SEND_ZC` of a range of it
+//!   until its notification CQE, also when the write future and the stream were dropped first
+//!   (the lend registry entry holds it only weakly, #1497);
 //! - I3, owned only: only a slice fully inside a lent buffer goes out with `SEND_ZC` (the
 //!   counters of the thread's ring, `zc_stats`, are the proof); a partly overlapping one goes
 //!   through `writev`; the peer gets exactly the bytes written, in write order;

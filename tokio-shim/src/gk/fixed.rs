@@ -29,9 +29,9 @@
 //!    the pool) rather than touched off its thread. The bytes themselves are read through a plain
 //!    pointer from any thread: a frozen buffer is never written and lives while the handle does.
 //! 2. **Buffer lifetime.** A buffer goes back to the pool only when its last holder is gone: every
-//!    `FixedBytes`/`Bytes` clone, every lend registry entry, and every zero-copy send of a range
-//!    of it, which holds its own handle until the kernel's notification CQE (engine E23), also
-//!    when its future or its stream was dropped earlier.
+//!    `FixedBytes`/`Bytes` clone and every zero-copy send of a range of it, which holds its own
+//!    handle until the kernel's notification CQE (engine E23), also when its future or its stream
+//!    was dropped earlier. A lend registry entry is no holder: it keeps only a weak handle (#1497).
 //! 3. **Reads own their buffer.** The read op owns the buffer until its CQE. It runs in a task on
 //!    the current runtime, so dropping the future of `read_fixed_at` does not cancel it: the
 //!    result (and the buffer with it) is dropped on the home thread when the read ends.
@@ -76,8 +76,8 @@ pub fn configure(count: u16, buf_size: usize) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FixedPoolStats {
-    /// Buffers handed out and not back yet (held by `FixedBytes`, lend entries or sends that
-    /// wait for their notification).
+    /// Buffers handed out and not back yet (held by `FixedBytes` or by sends that wait for their
+    /// notification).
     pub in_use: usize,
     /// Buffers in the pool.
     pub capacity: usize,
@@ -140,8 +140,8 @@ pub fn read_fixed_at(
 /// Bytes read by [`read_fixed_at`]: a [`Bytes`] (no copy) that may live in a registered buffer.
 ///
 /// Cheap to clone and to [`slice`](Self::slice); `Send + Sync`. The registered buffer goes back to
-/// its pool when the last clone, the last `Bytes` made from it, the last lend of it and the last
-/// zero-copy send of it are gone. A plain one ([`is_fixed`](Self::is_fixed) false) is an ordinary
+/// its pool when the last clone, the last `Bytes` made from it and the last zero-copy send of it
+/// are gone (a lend of it holds it only weakly). A plain one ([`is_fixed`](Self::is_fixed) false) is an ordinary
 /// `Bytes` (the read did not use the pool, or it was made with `From<Bytes>`).
 #[derive(Clone, Default)]
 pub struct FixedBytes {
