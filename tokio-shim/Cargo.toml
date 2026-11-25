@@ -4,7 +4,7 @@
 # tokio release whose API it matches (build metadata is ignored by Cargo resolution), `N` counts shim
 # revisions on that base. It must stay >= the highest `tokio` requirement in the tree (tokio-util: >= 1.51).
 name = "tokio"
-version = "1.54.1+gk.9"
+version = "1.54.1+gk.10"
 edition = "2021"
 rust-version = "1.85"
 authors = ["Tokio Contributors <team@tokio.rs>", "csatrio"]
