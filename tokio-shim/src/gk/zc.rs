@@ -54,7 +54,25 @@
 //!
 //! Zero-copy is used from [`ZC_MIN_LEN`] (16 KiB, fixed). kTLS streams are another type
 //! (`gk::ktls::KtlsStream`) and never get here; a stream wrapped in TLS in user space only writes
-//! ciphertext, which is never inside a lent buffer, so it takes the plain path.
+//! ciphertext, which is never inside a lent buffer, so it takes the plain path. (The kernel refuses
+//! `SEND_ZC` on a kTLS socket anyway: `EOPNOTSUPP`, the TLS ULP clears `SOCK_SUPPORT_ZC`.)
+//!
+//! # Registered buffers (static-file tier T1, STIER-FIXED)
+//! [`ZcLender::lend_fixed`] lends a [`FixedBytes`] that lives in a registered buffer
+//! ([`gk::fixed::read_fixed_at`](super::fixed::read_fixed_at)). The rules above hold, with these
+//! differences:
+//! - A slice inside it qualifies from [`FIXED_ZC_MIN_LEN`] (256 B, the h2 DATA chain threshold):
+//!   a registered buffer costs no page pinning per send, and an HTTP/2 writer splits a chunk into
+//!   frames of any size (`max_frame_size`, the flow-control window).
+//! - The slice goes out with `SEND_ZC` on a registered view of exactly its range
+//!   (`FrozenFixedBuf::slice`, no copy) and the buffer's `buf_index`, when the write runs on the
+//!   thread that read the buffer (always, for a per-core server); elsewhere with `SEND_ZC` on the
+//!   owned `Bytes` slice. Either op holds the buffer (out of its pool) until its notification CQE.
+//! - Ranges may be written in any order: the entry counts the bytes sent zero-copy and leaves the
+//!   registry once all of them were (or, as before, when a short tail reaching its end goes out
+//!   through `writev`, when it is evicted, withdrawn or its stream is dropped). The buffer goes
+//!   back to its pool once every holder is gone (`gk::fixed`, invariant 2).
+//! - An iovec that only partly overlaps a lent buffer is not inside it: it goes through `writev`.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -68,11 +86,17 @@ use std::task::{ready, Context, Poll};
 
 use bytes::Bytes;
 use monoio::net::tcp::WriteBytesZc;
+use monoio::uring::FrozenFixedBuf;
 
+use super::fixed::{FixedBytes, Home};
 use crate::net::TcpStream;
 
 /// Size from which a write is sent zero-copy (16 KiB; the engine's `ZC_MIN_LEN`).
 pub const ZC_MIN_LEN: usize = monoio::net::ZC_MIN_LEN;
+
+/// Size from which a slice of a lent registered buffer ([`ZcLender::lend_fixed`]) is sent
+/// zero-copy (256 B, fixed: the h2 DATA chain threshold).
+pub const FIXED_ZC_MIN_LEN: usize = 256;
 
 /// Most lent buffers a stream keeps; lending one more evicts the oldest.
 pub const MAX_LENT: usize = 8;
@@ -144,15 +168,40 @@ impl ZcLender {
         }
     }
 
+    /// Lends `buf` so that writes of its bytes go out zero-copy from its registered buffer (see
+    /// the [module docs](self#registered-buffers-static-file-tier-t1-stier-fixed)); returns whether
+    /// it did. A registered one is lent from [`FIXED_ZC_MIN_LEN`] bytes on; a plain one (the read
+    /// did not get a registered buffer) is lent like [`lend`](Self::lend). Lend exactly the bytes
+    /// the writer will write, right before handing them to it; withdraw a lend that is not
+    /// written with [`unlend`](Self::unlend)`(buf.bytes())`, so the registry does not keep the
+    /// buffer out of its pool until it is evicted.
+    pub fn lend_fixed(&self, buf: &FixedBytes) -> bool {
+        let Some(home) = buf.home() else {
+            return self.lend(buf.bytes());
+        };
+        if buf.len() < FIXED_ZC_MIN_LEN {
+            return false;
+        }
+        match self.0.upgrade() {
+            Some(shared) => {
+                let source: Arc<dyn FixedSource> = home.clone();
+                shared.lent.lend_fixed(buf.bytes().clone(), source);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Withdraws a lend of `buf` (the same memory and length as lent) that no write of the stream
     /// has used yet; returns whether it did. Call it when the writer refused `buf` without writing
     /// any of it (tungstenite's `start_send` returning an error), so the registry does not hold
     /// the buffer until it is evicted. An entry a write already looked up is left alone: the rest of
     /// that message still goes out from it, and a zero-copy send in flight keeps its own clone of
     /// the bytes until the kernel released them, whatever the registry does. Of several equal
-    /// lends, the newest unused one is withdrawn.
+    /// lends, the newest unused one is withdrawn. Works for both kinds of lend (for
+    /// [`lend_fixed`](Self::lend_fixed), pass `buf.bytes()`).
     pub fn unlend(&self, buf: &Bytes) -> bool {
-        if buf.len() < ZC_MIN_LEN {
+        if buf.is_empty() {
             return false;
         }
         match self.0.upgrade() {
@@ -215,6 +264,47 @@ struct Entry {
     bytes: Bytes,
     /// A write found a range in it (it may be in flight or partly sent): `unlend` leaves it.
     used: bool,
+    /// Lent with [`ZcLender::lend_fixed`]: its registered buffer.
+    fixed: Option<FixedEntry>,
+}
+
+/// The registered buffer of an entry.
+struct FixedEntry {
+    source: Arc<dyn FixedSource>,
+    /// Bytes of the entry not sent zero-copy yet: the entry leaves the registry at 0.
+    remaining: usize,
+}
+
+/// Where the registered buffer of a lent [`FixedBytes`] is (a trait so that the registry tests
+/// run without a ring, under miri).
+pub(crate) trait FixedSource: Send + Sync {
+    /// A registered view of exactly `[ptr, ptr + len)` (no copy) if that lies in the buffer and
+    /// the buffer can be used on this thread; it keeps the buffer out of its pool while it lives.
+    fn range_here(&self, ptr: usize, len: usize) -> Option<FrozenFixedBuf>;
+}
+
+impl FixedSource for Home {
+    fn range_here(&self, ptr: usize, len: usize) -> Option<FrozenFixedBuf> {
+        Home::range_here(self, ptr, len)
+    }
+}
+
+/// The registered buffer of a found range.
+#[derive(Clone)]
+pub(crate) struct Source(Arc<dyn FixedSource>);
+
+impl PartialEq for Source {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Source {}
+
+impl fmt::Debug for Source {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Source")
+    }
 }
 
 /// Where a run of bytes lies in the lent buffers.
@@ -222,9 +312,13 @@ struct Entry {
 pub(crate) enum Found {
     /// Not inside any lent buffer.
     None,
-    /// Inside a lent buffer: the owned clone of exactly those bytes, and whether they end where
-    /// the buffer ends.
-    Owned { bytes: Bytes, to_end: bool },
+    /// Inside a lent buffer: the owned clone of exactly those bytes, whether they end where
+    /// the buffer ends, and its registered buffer if it was lent with `lend_fixed`.
+    Owned {
+        bytes: Bytes,
+        to_end: bool,
+        source: Option<Source>,
+    },
 }
 
 impl Lent {
@@ -259,6 +353,23 @@ impl Lent {
     }
 
     pub(crate) fn lend(&self, buf: Bytes) {
+        self.push(Entry {
+            bytes: buf,
+            used: false,
+            fixed: None,
+        });
+    }
+
+    pub(crate) fn lend_fixed(&self, buf: Bytes, source: Arc<dyn FixedSource>) {
+        let remaining = buf.len();
+        self.push(Entry {
+            bytes: buf,
+            used: false,
+            fixed: Some(FixedEntry { source, remaining }),
+        });
+    }
+
+    fn push(&self, entry: Entry) {
         if self.disabled.load(Ordering::Acquire) {
             return;
         }
@@ -269,14 +380,11 @@ impl Lent {
                 return;
             }
             let evicted = if e.len() >= MAX_LENT {
-                e.pop_front().map(|e| e.bytes)
+                e.pop_front()
             } else {
                 None
             };
-            e.push_back(Entry {
-                bytes: buf,
-                used: false,
-            });
+            e.push_back(entry);
             self.count.store(e.len(), Ordering::Release);
             evicted
         };
@@ -299,8 +407,9 @@ impl Lent {
     }
 
     /// Looks up `[ptr, ptr + len)`. If it lies in a lent buffer but is shorter than
-    /// [`ZC_MIN_LEN`] and reaches that buffer's end, the buffer is dropped from the registry: the
-    /// rest of it goes out through `writev`, and a later write of it only gets shorter.
+    /// [`ZC_MIN_LEN`] ([`FIXED_ZC_MIN_LEN`] for a registered buffer) and reaches that buffer's
+    /// end, the buffer is dropped from the registry: the rest of it goes out through `writev`, and
+    /// a later write of it only gets shorter.
     pub(crate) fn find(&self, ptr: usize, len: usize) -> Found {
         if len == 0 {
             return Found::None;
@@ -308,18 +417,26 @@ impl Lent {
         let removed;
         let found = {
             let mut e = self.lock();
-            match Self::find_in(&e, ptr, len) {
-                None => return Found::None,
-                Some((i, bytes, to_end)) if len < ZC_MIN_LEN => {
-                    removed = if to_end { e.remove(i) } else { None };
-                    self.count.store(e.len(), Ordering::Release);
-                    drop(bytes);
-                    Found::None
-                }
-                Some((i, bytes, to_end)) => {
-                    removed = None;
-                    e[i].used = true;
-                    Found::Owned { bytes, to_end }
+            let Some((i, bytes, to_end)) = Self::find_in(&e, ptr, len) else {
+                return Found::None;
+            };
+            let min = match e[i].fixed {
+                Some(_) => FIXED_ZC_MIN_LEN,
+                None => ZC_MIN_LEN,
+            };
+            if len < min {
+                removed = if to_end { e.remove(i) } else { None };
+                self.count.store(e.len(), Ordering::Release);
+                drop(bytes);
+                Found::None
+            } else {
+                removed = None;
+                e[i].used = true;
+                let source = e[i].fixed.as_ref().map(|f| Source(f.source.clone()));
+                Found::Owned {
+                    bytes,
+                    to_end,
+                    source,
                 }
             }
         };
@@ -335,6 +452,33 @@ impl Lent {
                 e.bytes.as_ptr() as usize + e.bytes.len() == end && !e.bytes.is_empty()
             });
             let removed = i.and_then(|i| e.remove(i));
+            self.count.store(e.len(), Ordering::Release);
+            removed
+        };
+        drop(removed);
+    }
+
+    /// `n` bytes from `ptr` on of a registered lent buffer were sent zero-copy: drops the buffer
+    /// once all its bytes were.
+    pub(crate) fn sent_fixed(&self, ptr: usize, n: usize) {
+        if n == 0 {
+            return;
+        }
+        let removed = {
+            let mut e = self.lock();
+            let i = Self::find_in(&e, ptr, n)
+                .map(|(i, _, _)| i)
+                .filter(|&i| e[i].fixed.is_some());
+            let done = i.is_some_and(|i| {
+                let f = e[i].fixed.as_mut().expect("filtered");
+                f.remaining = f.remaining.saturating_sub(n);
+                f.remaining == 0
+            });
+            let removed = if done {
+                i.and_then(|i| e.remove(i))
+            } else {
+                None
+            };
             self.count.store(e.len(), Ordering::Release);
             removed
         };
@@ -404,12 +548,24 @@ impl Shared {
 
     /// Submits a zero-copy send of `buf` (needs a runtime on this thread).
     fn start(&self, fd: BorrowedFd<'_>, buf: Bytes) -> io::Result<WriteBytesZc> {
-        if !monoio::in_runtime() {
-            return Err(io::Error::other(
-                "zero-copy send outside a runtime (no io_uring on this thread)",
-            ));
-        }
+        Self::need_runtime()?;
         Ok(self.engine(fd)?.write_bytes_zc(buf))
+    }
+
+    /// Submits a zero-copy send of a registered view (needs a runtime on this thread).
+    fn start_fixed(&self, fd: BorrowedFd<'_>, buf: FrozenFixedBuf) -> io::Result<WriteBytesZc> {
+        Self::need_runtime()?;
+        Ok(self.engine(fd)?.write_fixed_zc(buf))
+    }
+
+    fn need_runtime() -> io::Result<()> {
+        if monoio::in_runtime() {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                "zero-copy send outside a runtime (no io_uring on this thread)",
+            ))
+        }
     }
 }
 
@@ -420,6 +576,8 @@ struct InFlight {
     len: usize,
     /// The lent buffer ends at `ptr + len`; drop it from the registry once all was sent.
     to_end: bool,
+    /// The range is in a registered lent buffer: its entry counts the bytes sent instead.
+    fixed: bool,
     state: InFlightState,
 }
 
@@ -502,7 +660,9 @@ impl ZcState {
             let same =
                 first.is_some_and(|i| bufs[i].as_ptr() as usize == f.ptr && bufs[i].len() >= f.len);
             if let (Ok(n), Some(shared)) = (&res, self.shared.get()) {
-                if f.to_end && *n == f.len {
+                if f.fixed {
+                    shared.lent.sent_fixed(f.ptr, *n);
+                } else if f.to_end && *n == f.len {
                     shared.lent.remove_ending_at(f.ptr + f.len);
                 }
             }
@@ -545,12 +705,17 @@ impl ZcState {
         // 2. The first slice that lies in a lent buffer and is long enough.
         let mut hit = None;
         for (i, b) in bufs.iter().enumerate().skip(first) {
-            if let Found::Owned { bytes, to_end } = shared.lent.find(b.as_ptr() as usize, b.len()) {
-                hit = Some((i, bytes, to_end));
+            if let Found::Owned {
+                bytes,
+                to_end,
+                source,
+            } = shared.lent.find(b.as_ptr() as usize, b.len())
+            {
+                hit = Some((i, bytes, to_end, source));
                 break;
             }
         }
-        let Some((i, bytes, to_end)) = hit else {
+        let Some((i, bytes, to_end, source)) = hit else {
             return plain(cx, bufs);
         };
         if i > first {
@@ -568,7 +733,18 @@ impl ZcState {
         } else {
             (bytes, to_end)
         };
-        let fut = match shared.start(fd, bytes) {
+        let fixed = source.is_some();
+        // A registered buffer goes out with its `buf_index` from a view of exactly this range
+        // (on the thread that read it), else as the owned `Bytes` slice; either op holds the
+        // buffer until the notification.
+        let started = match source.and_then(|s| s.0.range_here(ptr, len)) {
+            Some(view) => {
+                drop(bytes);
+                shared.start_fixed(fd, view)
+            }
+            None => shared.start(fd, bytes),
+        };
+        let fut = match started {
             Ok(f) => f,
             // No ring here (or no dup fd): plain path, nothing was submitted.
             Err(_) => return plain(cx, bufs),
@@ -577,6 +753,7 @@ impl ZcState {
             ptr,
             len,
             to_end,
+            fixed,
             state: InFlightState::Running(fut),
         });
         self.poll_write_vectored(fd, cx, bufs, plain)
@@ -656,12 +833,13 @@ mod tests {
             l.find(p, b.len()),
             Found::Owned {
                 bytes: b.clone(),
-                to_end: true
+                to_end: true,
+                source: None
             }
         );
         // inside, not to the end
         match l.find(p + 100, ZC_MIN_LEN) {
-            Found::Owned { bytes, to_end } => {
+            Found::Owned { bytes, to_end, .. } => {
                 assert_eq!(bytes.as_ptr() as usize, p + 100);
                 assert_eq!(bytes.len(), ZC_MIN_LEN);
                 assert!(!to_end);
@@ -809,6 +987,116 @@ mod tests {
             Failure::of(&io::Error::new(io::ErrorKind::BrokenPipe, "x")),
             Failure::Unknown
         );
+    }
+
+    /// A registered buffer that is never usable here (the registry logic alone).
+    struct NoRing;
+
+    impl FixedSource for NoRing {
+        fn range_here(&self, _: usize, _: usize) -> Option<FrozenFixedBuf> {
+            None
+        }
+    }
+
+    fn lend_fixed(l: &Lent, b: &Bytes) -> Arc<dyn FixedSource> {
+        let source: Arc<dyn FixedSource> = Arc::new(NoRing);
+        l.lend_fixed(b.clone(), source.clone());
+        source
+    }
+
+    #[test]
+    fn fixed_threshold_and_source() {
+        let l = Lent::new();
+        let b = big(64 * 1024, 9);
+        let source = lend_fixed(&l, &b);
+        let p = b.as_ptr() as usize;
+        // From 256 B on (a plain lend needs 16 KiB), with its source.
+        match l.find(p + 1000, FIXED_ZC_MIN_LEN) {
+            Found::Owned {
+                bytes,
+                to_end,
+                source: Some(s),
+            } => {
+                assert_eq!(bytes.as_ptr() as usize, p + 1000);
+                assert_eq!(bytes.len(), FIXED_ZC_MIN_LEN);
+                assert!(!to_end);
+                assert_eq!(s, Source(source.clone()));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(l.find(p + 1000, FIXED_ZC_MIN_LEN - 1), Found::None);
+        assert_eq!(l.len(), 1);
+        // A short tail reaching the end drops the entry, as for a plain lend.
+        assert_eq!(l.find(p + b.len() - 10, 10), Found::None);
+        assert_eq!(l.len(), 0);
+        assert!(b.is_unique());
+    }
+
+    #[test]
+    fn fixed_slices_out_of_order() {
+        let l = Lent::new();
+        let b = big(48 * 1024, 3);
+        lend_fixed(&l, &b);
+        let p = b.as_ptr() as usize;
+        let third = b.len() / 3;
+        // The last slice first: the entry stays (a plain lend would leave at its end).
+        for (k, i) in [2, 0, 1].into_iter().enumerate() {
+            let (ptr, len) = (p + i * third, third);
+            match l.find(ptr, len) {
+                Found::Owned {
+                    bytes,
+                    source: Some(_),
+                    ..
+                } => assert_eq!(&bytes[..], &b[i * third..(i + 1) * third]),
+                other => panic!("slice {i}: {other:?}"),
+            }
+            // Sent in two parts (a short count, then the rest).
+            l.sent_fixed(ptr, 100);
+            l.sent_fixed(ptr + 100, len - 100);
+            assert_eq!(l.len(), usize::from(k < 2), "after slice {i}");
+        }
+        assert!(!l.any());
+        assert!(b.is_unique());
+    }
+
+    #[test]
+    fn fixed_partial_overlap_is_not_found() {
+        let l = Lent::new();
+        let b = big(32 * 1024, 4);
+        lend_fixed(&l, &b);
+        let p = b.as_ptr() as usize;
+        // Starts before, or ends after, the lent bytes: not inside, never sent from them.
+        assert_eq!(l.find(p - 1, 1024), Found::None);
+        assert_eq!(l.find(p + b.len() - 1024, 1025), Found::None);
+        assert_eq!(l.find(p - 10, b.len() + 20), Found::None);
+        // And nothing is counted for it.
+        l.sent_fixed(p - 1, 1024);
+        assert_eq!(l.len(), 1);
+        assert!(!l.unlend(p, b.len() - 1));
+        assert!(l.unlend(p, b.len()));
+        assert!(b.is_unique());
+    }
+
+    #[test]
+    fn fixed_unlend_and_lender() {
+        let shared = Arc::new(Shared {
+            lent: Lent::new(),
+            engine: OnceLock::new(),
+        });
+        let lender = ZcLender(Arc::downgrade(&shared));
+        // A plain `FixedBytes` is lent like a plain `Bytes`: 16 KiB at least.
+        let small = FixedBytes::from(big(FIXED_ZC_MIN_LEN, 1));
+        assert!(!lender.lend_fixed(&small));
+        let plain = FixedBytes::from(big(ZC_MIN_LEN, 1));
+        assert!(lender.lend_fixed(&plain));
+        assert!(lender.unlend(plain.bytes()));
+        assert!(plain.bytes().is_unique());
+        // A registered one from 256 B, withdrawn by `unlend` while unused.
+        let b = big(FIXED_ZC_MIN_LEN, 2);
+        lend_fixed(&shared.lent, &b);
+        assert!(lender.unlend(&b));
+        assert!(b.is_unique());
+        assert!(!shared.lent.any());
     }
 
     #[test]

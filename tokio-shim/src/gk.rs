@@ -68,6 +68,7 @@ mod uring_fs {
         }
     }
 }
+pub mod fixed;
 #[cfg(feature = "gk-ktls")]
 pub mod ktls;
 #[cfg(feature = "net")]

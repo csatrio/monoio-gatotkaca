@@ -81,7 +81,7 @@ MIRI_TLS_MODULES=(tls::rustls::stream::split_tests)
 # `signal::registry`); `io::stdio_common` is `cfg_attr(miri, ignore)` upstream.
 MIRI_SHIM_PKG=(-p tokio --no-default-features --features full,gk --lib)
 MIRI_SHIM_MODULES=(
-  gk::zc::tests
+  gk::zc::tests gk::fixed::tests
   future::maybe_done io::engine io::util:: signal::reusable_box
   sync::broadcast sync::mpsc:: sync::mutex sync::rwlock sync::semaphore::
   sync::tests::atomic_waker sync::tests::notify::notify_ sync::tests::semaphore_batch
