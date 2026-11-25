@@ -212,6 +212,12 @@ required-features = ["net", "fs", "macros", "io-util", "rt", "rt-multi-thread", 
 name = "gk_splice_ktls"
 required-features = ["net", "fs", "macros", "io-util", "rt", "time", "gk-ktls"]
 
+# `tokio::gk::fixed` (registered-buffer file reads lent to SEND_ZC with `ZcLender::lend_fixed`);
+# the pool's `stats` and the counters of `zc_stats` are the proof.
+[[test]]
+name = "gk_fixed"
+required-features = ["net", "macros", "io-util", "rt", "time", "gk-metrics", "fs"]
+
 [dev-dependencies]
 # tokio-util 0.7.20 (`LocalPoolHandle` uses `LocalRuntime`); resolves `tokio` to this shim.
 tokio-util = { version = "0.7.20", features = ["rt"] }
