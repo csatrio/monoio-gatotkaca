@@ -4,7 +4,8 @@
 //! - TLS 1.3 and TLS 1.2: request, vectored response, 256 KiB echo (bit-exact), close_notify both
 //!   ways;
 //! - fallback: a config kTLS refuses gives the untouched tokio stream back, which still carries
-//!   plain TCP.
+//!   plain TCP;
+//! - `IORING_OP_SEND_ZC` on a kTLS socket is refused with `EOPNOTSUPP` and sends nothing.
 //!
 //! The tests run on monoio io_uring runtimes (the shim has no tokio runtime yet, SH-RT) and need
 //! the kernel's `tls` module.
@@ -21,6 +22,7 @@
 use std::future::Future;
 use std::io::{IoSlice, Read, Write};
 use std::net::SocketAddr;
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -277,4 +279,139 @@ fn fallback_returns_tokio_stream() {
         client
     });
     client.join().unwrap();
+}
+
+/// The bytes the server sends over the kTLS record layer after the zero-copy attempt.
+const TRAILER: &[u8] = b"trailer after SEND_ZC\n";
+const ZC_LEN: usize = 64 * 1024;
+
+/// A zero-copy send (`IORING_OP_SEND_ZC`, the engine's `write_bytes_zc`) on a kTLS socket fails
+/// at once with `EOPNOTSUPP` and puts nothing on the wire; the stream still works afterwards.
+///
+/// Why: installing any TCP ULP clears `SOCK_SUPPORT_ZC` on the socket (`__tcp_set_ulp`,
+/// net/ipv4/tcp_ulp.c, Linux 7.0 line 140), and the io_uring issue handler refuses a socket
+/// without it (`io_send_zc`, io_uring/net.c, Linux 7.0 line 1472:
+/// `if (!test_bit(SOCK_SUPPORT_ZC, &sock->flags)) return -EOPNOTSUPP;`). The refused request
+/// still posts its notification CQE (the op had a notification attached at prep), which reports
+/// `IORING_NOTIF_USAGE_ZC_COPIED` since no skb used the buffer (io_uring/notif.c).
+///
+/// If a kernel ever accepts it, this test fails and says whether the peer got the bytes.
+#[test]
+fn send_zc_on_ktls_socket_is_refused() {
+    let support = ktls::probe();
+    assert!(
+        support.supports(KtlsVersion::Tls13, KtlsCipher::Aes128Gcm),
+        "kTLS TLS 1.3 AES-128-GCM unavailable: {:?}",
+        support.unavailable_reason()
+    );
+    let (res, usage, client) = run(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cfg = client_config(
+            &rustls::version::TLS13,
+            CipherSuite::TLS13_AES_128_GCM_SHA256,
+        );
+        // Sends the request, then reads everything up to the server's close_notify.
+        let client = std::thread::spawn(move || -> Result<Vec<u8>, String> {
+            let sock = std::net::TcpStream::connect(addr).unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(15)))
+                .unwrap();
+            let name = ServerName::try_from("monoio.rs").unwrap();
+            let conn = rustls::ClientConnection::new(cfg, name).unwrap();
+            let mut tls = rustls::StreamOwned::new(conn, sock);
+            tls.write_all(REQUEST).map_err(|e| format!("write: {e}"))?;
+            let mut got = Vec::new();
+            tls.read_to_end(&mut got)
+                .map_err(|e| format!("read after {} bytes: {e}", got.len()))?;
+            Ok(got)
+        });
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut stream = match ktls::into_ktls(tcp, server_config(true)).await {
+            Ok(s) => s,
+            Err((e, back)) => panic!("into_ktls: {e} (fallback: {})", back.is_some()),
+        };
+        assert_eq!(
+            (
+                stream.handshake_info().version,
+                stream.handshake_info().cipher
+            ),
+            (KtlsVersion::Tls13, KtlsCipher::Aes128Gcm)
+        );
+        let mut req = vec![0u8; REQUEST.len()];
+        AsyncReadExt::read_exact(&mut stream, &mut req)
+            .await
+            .unwrap();
+        assert_eq!(req, REQUEST);
+
+        // A second engine stream on a dup of the kTLS socket: same socket, so the TLS ULP and
+        // the cleared `SOCK_SUPPORT_ZC` apply to it.
+        // SAFETY: `stream` owns this open fd and outlives the borrow (the dup is made at once).
+        let dup = unsafe { BorrowedFd::borrow_raw(stream.as_raw_fd()) }
+            .try_clone_to_owned()
+            .unwrap();
+        let raw = monoio::net::TcpStream::from_std(std::net::TcpStream::from(dup)).unwrap();
+        let before = monoio::zero_copy_usage();
+        let res = raw
+            .write_bytes_zc(bytes::Bytes::from(pattern(ZC_LEN, 4)))
+            .await;
+        // Wait for the notification CQE of the send (if the kernel posts one).
+        let mut after = monoio::zero_copy_usage();
+        for _ in 0..500 {
+            if after.notifications > before.notifications {
+                break;
+            }
+            monoio::time::sleep(Duration::from_millis(2)).await;
+            after = monoio::zero_copy_usage();
+        }
+        drop(raw);
+        let usage = (
+            after.notifications - before.notifications,
+            after.copied - before.copied,
+        );
+
+        // The kTLS stream itself still carries records.
+        AsyncWriteExt::write_all(&mut stream, TRAILER)
+            .await
+            .unwrap();
+        AsyncWriteExt::flush(&mut stream).await.unwrap();
+        AsyncWriteExt::shutdown(&mut stream).await.unwrap();
+        (res, usage, client)
+    });
+    let got = client.join().unwrap();
+    match res {
+        Err(e) => {
+            assert_eq!(
+                e.raw_os_error(),
+                Some(libc::EOPNOTSUPP),
+                "SEND_ZC on kTLS failed with another error: {e}"
+            );
+            // The refused op still posts its notification, reported as copied (no skb used the
+            // buffer). This binary has no other zero-copy sends, so the counts are exact.
+            assert_eq!(usage, (1, 1), "(notifications, copied) of the refused send");
+            let got = got.expect("the peer's TLS session survives the refused send");
+            assert!(
+                got == TRAILER,
+                "the peer got {} bytes, not only the trailer",
+                got.len()
+            );
+        }
+        Ok(n) => {
+            let peer = match got {
+                Ok(got) => {
+                    let mut want = pattern(ZC_LEN, 4)[..n].to_vec();
+                    want.extend_from_slice(TRAILER);
+                    format!(
+                        "peer got {} bytes, exact zc payload + trailer: {}",
+                        got.len(),
+                        got == want
+                    )
+                }
+                Err(e) => format!("peer TLS error: {e}"),
+            };
+            panic!(
+                "the kernel accepted SEND_ZC on a kTLS socket: {n} of {ZC_LEN} bytes sent, \
+                 (notifications, copied) = {usage:?}; {peer}"
+            );
+        }
+    }
 }
