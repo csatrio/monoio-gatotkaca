@@ -550,6 +550,7 @@ impl KtlsStream {
     /// Before application data: fail a closed write side, act on the record limit, send a
     /// queued KeyUpdate. `Ready(Ok)` = data may be sent now.
     fn poll_tx_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ring_send_idle(&self.io)?;
         loop {
             if let Some((kind, msg)) = &self.write_error {
                 return Poll::Ready(Err(io::Error::new(*kind, msg.clone())));
@@ -663,6 +664,7 @@ impl KtlsStream {
         ty: RecordType,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
+        ring_send_idle(&self.io)?;
         let fd = self.io.as_raw_fd();
         let bufs = [io::IoSlice::new(data)];
         loop {
@@ -870,18 +872,28 @@ impl KtlsStream {
     }
 }
 
-/// Closes the socket so that the peer gets every record and a FIN, not an RST: a task keeps it
-/// open while the kernel still holds records outside TCP and then, write side shut, until the
-/// peer ends its side, discarding what it sends; for at most `SO_LINGER` seconds or 30 s
-/// (`drain.rs`). Without a runtime or its timer, or with the budget of its phase full
-/// (`drain::DROP_LINGER_MAX` sockets of this runtime lingering with records held,
-/// `drain::DROP_LINGER_SHUT_MAX` after `SHUT_WR`), the socket is closed at once after discarding
-/// what is readable; with `SO_LINGER` 0 at once.
+/// Fails while a ring send holds the socket (a splice of `net::splice_send` still in flight, e.g.
+/// after its transfer was dropped): a record sent now could land between the spliced bytes, and a
+/// KeyUpdate could change the key under them.
+fn ring_send_idle(io: &TcpStream) -> io::Result<()> {
+    if io.fd.can_send_now() {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            "kTLS: a splice into this socket is still in flight",
+        ))
+    }
+}
+
 /// Splicing a file into the kTLS socket (`net::splice_send`): the kernel builds and encrypts the
 /// records straight from the page cache. Each splice is a data send for the stream's rules: a
 /// queued KeyUpdate goes out and the record limit is checked before it (a closed write side fails
 /// it), and its records are counted after it like a `send` of the same size. One splice moves at
 /// most one pipe (`PIPE_SIZE`, 1 MiB: 64 records), far inside the reserve kept below the limit.
+/// While a splice is in flight every other write, flush, record or shutdown of the stream fails
+/// (`ring_send_idle`). Bytes a splice moved after its transfer was dropped are not counted, so
+/// the close linger may shut the write side early: such a stream is cut anyway and must close.
 #[cfg(feature = "splice")]
 impl crate::net::splice_send::SpliceSink for KtlsStream {
     fn splice_target(&mut self) -> io::Result<crate::net::splice_send::SpliceFd> {
@@ -908,6 +920,13 @@ impl crate::net::splice_send::SpliceSink for KtlsStream {
     }
 }
 
+/// Closes the socket so that the peer gets every record and a FIN, not an RST: a task keeps it
+/// open while the kernel still holds records outside TCP and then, write side shut, until the
+/// peer ends its side, discarding what it sends; for at most `SO_LINGER` seconds or 30 s
+/// (`drain.rs`). Without a runtime or its timer, or with the budget of its phase full
+/// (`drain::DROP_LINGER_MAX` sockets of this runtime lingering with records held,
+/// `drain::DROP_LINGER_SHUT_MAX` after `SHUT_WR`), the socket is closed at once after discarding
+/// what is readable; with `SO_LINGER` 0 at once.
 impl Drop for KtlsStream {
     fn drop(&mut self) {
         // SAFETY: `io` is taken exactly once, here in `drop`, and no other code touches it

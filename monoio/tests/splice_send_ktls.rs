@@ -1,7 +1,8 @@
 //! `net::splice_send` into a `KtlsStream` (features `splice` + `ktls`): the kernel encrypts the
 //! spliced file range straight from the page cache, and a buffered rustls client on a std thread
 //! must decrypt exactly the file bytes. TLS 1.2 and 1.3 with every kTLS cipher, a KeyUpdate in
-//! the middle of a splice (TLS 1.3), and the record limit closing the write side (TLS 1.2).
+//! the middle of a splice (TLS 1.3), the record limit closing the write side (TLS 1.2), and
+//! writes refused while a splice is in flight.
 //!
 //! Miri does not apply to these tests: they run real io_uring, splice(2) and kTLS syscalls.
 #![cfg(all(feature = "splice", feature = "ktls"))]
@@ -444,4 +445,90 @@ fn tls12_limit(suite: SupportedCipherSuite) {
 fn tls12_record_limit_closes_during_splice() {
     tls12_limit(cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256);
     tls12_limit(cs::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256);
+}
+
+// ---- 4. no other write while a splice is in flight ----
+
+/// A drain in flight, blocked on a client that reads nothing yet: a write, a record or a
+/// shutdown of the stream now fails with `ResourceBusy` instead of putting a record between the
+/// spliced bytes. After the transfer the stream writes again, and the client gets exactly the
+/// file bytes, then the later write.
+#[test]
+fn write_during_splice_is_refused() {
+    const FILE_LEN: usize = (2 << 20) + 99;
+    let suite = cs::TLS13_AES_128_GCM_SHA256;
+    let seed = SEED ^ 0xb5;
+    let data = xorshift(seed, FILE_LEN);
+    let tmp = source(&data);
+    let len = (1u64 << 20) + 5;
+    let off = unaligned_offset(seed ^ 1, FILE_LEN as u64, len);
+    println!("busy: seed {seed:#x} offset {off} len {len}");
+    run(async move {
+        PipePool::clear();
+        let file = File::open(tmp.path()).await.unwrap();
+        let (go, gate) = std::sync::mpsc::channel::<()>();
+        let (mut s, client) = ktls_pair(suite, move |c| {
+            gate.recv_timeout(IO_TIMEOUT)
+                .expect("client: the gate never opened");
+            c.read_to_close()
+        })
+        .await;
+        let sndbuf: monoio::uring::libc::c_int = 8 << 10;
+        // SAFETY: an int option on the stream's open socket fd; `sndbuf` outlives the call and
+        // the length is its size.
+        let rc = unsafe {
+            monoio::uring::libc::setsockopt(
+                std::os::fd::AsRawFd::as_raw_fd(&s),
+                monoio::uring::libc::SOL_SOCKET,
+                monoio::uring::libc::SO_SNDBUF,
+                (&sndbuf as *const monoio::uring::libc::c_int).cast(),
+                std::mem::size_of_val(&sndbuf) as monoio::uring::libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+
+        let mut t = SpliceFileTo::new(&file, off, len);
+        let deadline = Instant::now() + HANG_GUARD;
+        loop {
+            let r = std::future::poll_fn(|cx| Poll::Ready(t.poll_send(cx, &mut s))).await;
+            assert!(r.is_pending(), "ended with the client not reading: {r:?}");
+            if format!("{t:?}").contains("\"draining\"") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "no drain started: {t:?}");
+            monoio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // The blocking socket keeps the drain in the kernel: still in flight after a while.
+        monoio::time::sleep(Duration::from_millis(50)).await;
+        assert!(format!("{t:?}").contains("\"draining\""), "{t:?}");
+
+        let busy = |e: io::Error, what: &str| {
+            assert_eq!(e.kind(), io::ErrorKind::ResourceBusy, "{what}: {e}");
+        };
+        busy(s.write(b"interloper").await.unwrap_err(), "write");
+        busy(
+            s.write_vectored(&[io::IoSlice::new(b"a"), io::IoSlice::new(b"b")])
+                .await
+                .unwrap_err(),
+            "write_vectored",
+        );
+        busy(s.shutdown().await.unwrap_err(), "shutdown");
+
+        go.send(()).unwrap();
+        monoio::time::timeout(
+            HANG_GUARD,
+            std::future::poll_fn(|cx| t.poll_send(cx, &mut s)),
+        )
+        .await
+        .expect("transfer hung")
+        .unwrap();
+        assert_eq!(PipePool::idle(), 1);
+        s.write_all(b"tail").await.unwrap();
+        s.shutdown().await.unwrap();
+        let got = join(client).await;
+        drop(s);
+        let mut want = data[off as usize..(off + len) as usize].to_vec();
+        want.extend_from_slice(b"tail");
+        assert_bytes(&got, &want, "busy");
+    });
 }
