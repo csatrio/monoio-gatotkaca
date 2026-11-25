@@ -1,5 +1,6 @@
 //! E23: [`TcpStream::write_bytes_zc`], a zero-copy send (`IORING_OP_SEND_ZC`) of an owned
-//! [`Bytes`] whose future is `Send`.
+//! [`Bytes`] whose future is `Send`, and [`TcpStream::write_fixed_zc`], the same for a registered
+//! buffer ([`FrozenFixedBuf`], sent with its `buf_index`; STIER-FIXED).
 //!
 //! The ring op moves into a small task on the current runtime, which owns the buffer; the
 //! caller's [`WriteBytesZc`] holds only a shared slot that the task fills with the send result.
@@ -32,9 +33,14 @@ use std::{
 use bytes::Bytes;
 
 use super::TcpStream;
-use crate::driver::op::{
-    send_zc::{SendZcBuf, SendZcFuture},
-    Op,
+use crate::{
+    buf::IoBuf,
+    driver::op::{
+        send_zc::{SendZcBuf, SendZcFuture},
+        submit::SubmitResult,
+        Op,
+    },
+    uring::FrozenFixedBuf,
 };
 
 enum Slot {
@@ -190,44 +196,69 @@ impl TcpStream {
     /// # Panics
     /// Must be called inside a runtime (the op runs in a task on it).
     pub fn write_bytes_zc(&self, buf: Bytes) -> WriteBytesZc {
-        let shared: Shared = Arc::new(Mutex::new(State {
-            slot: Slot::Waiting(None),
-            cancel: false,
-            task: None,
-        }));
-        let mut post = Post(Some(shared.clone()));
-        let in_task = shared.clone();
         // Pushes the SQE now; on failure the buffer comes back at once (never seen by the
         // kernel) and the future returns the error.
-        let mut send = SendZcFuture::new(Op::<SendZcBuf<Bytes>>::send_zc_buf(self.fd.clone(), buf));
-        crate::spawn(async move {
-            let mut asked = false;
-            let (res, pending) = std::future::poll_fn(|cx| {
-                if !asked {
-                    // The waker is stored before the flag is read, under the same lock as
-                    // `cancel` sets the flag: a request is either seen here or wakes this task.
-                    let cancel = {
-                        let mut state = lock(&in_task);
-                        match &state.task {
-                            Some(w) if w.will_wake(cx.waker()) => {}
-                            _ => state.task = Some(cx.waker().clone()),
-                        }
-                        state.cancel
-                    };
-                    if cancel {
-                        send.cancel();
-                        asked = true;
-                    }
-                }
-                Pin::new(&mut send).poll(cx)
-            })
-            .await;
-            drop(in_task);
-            post.post(res);
-            // The op data (`buf`; the socket guard is gone already) stay in the driver's op slot
-            // until the notification CQE.
-            drop(pending);
-        });
-        WriteBytesZc { shared }
+        spawn_send(Op::<SendZcBuf<Bytes>>::send_zc_buf(self.fd.clone(), buf))
     }
+
+    /// [`write_bytes_zc`](Self::write_bytes_zc) of a registered buffer: `SEND_ZC` with the
+    /// buffer's `buf_index` (`IORING_RECVSEND_FIXED_BUF`), so the kernel neither copies nor maps
+    /// the pages per send. Pass a [`FrozenFixedBuf::slice`] to send part of a buffer (no copy).
+    /// A buffer registered on another ring is sent like a plain one.
+    ///
+    /// The same contract as `write_bytes_zc`: the future is `Send`, the SQE is pushed when this
+    /// is called, and the runtime keeps `buf` (so its buffer stays out of its pool) until the
+    /// notification CQE, whatever happens to the future. At most
+    /// [`MAX_ZC_LEN`](super::MAX_ZC_LEN) bytes per call.
+    ///
+    /// # Panics
+    /// Must be called inside a runtime (the op runs in a task on it).
+    pub fn write_fixed_zc(&self, buf: FrozenFixedBuf) -> WriteBytesZc {
+        spawn_send(Op::<SendZcBuf<FrozenFixedBuf>>::send_zc_fixed(
+            self.fd.clone(),
+            buf,
+        ))
+    }
+}
+
+/// Runs a submitted zero-copy send in a task on the current runtime that owns the op (and so its
+/// buffer, until the notification CQE), and returns the `Send` future of its result.
+fn spawn_send<T: IoBuf + 'static>(submitted: SubmitResult<Op<SendZcBuf<T>>, T>) -> WriteBytesZc {
+    let shared: Shared = Arc::new(Mutex::new(State {
+        slot: Slot::Waiting(None),
+        cancel: false,
+        task: None,
+    }));
+    let mut post = Post(Some(shared.clone()));
+    let in_task = shared.clone();
+    let mut send = SendZcFuture::new(submitted);
+    crate::spawn(async move {
+        let mut asked = false;
+        let (res, pending) = std::future::poll_fn(|cx| {
+            if !asked {
+                // The waker is stored before the flag is read, under the same lock as
+                // `cancel` sets the flag: a request is either seen here or wakes this task.
+                let cancel = {
+                    let mut state = lock(&in_task);
+                    match &state.task {
+                        Some(w) if w.will_wake(cx.waker()) => {}
+                        _ => state.task = Some(cx.waker().clone()),
+                    }
+                    state.cancel
+                };
+                if cancel {
+                    send.cancel();
+                    asked = true;
+                }
+            }
+            Pin::new(&mut send).poll(cx)
+        })
+        .await;
+        drop(in_task);
+        post.post(res);
+        // The op data (`buf`; the socket guard is gone already) stay in the driver's op slot
+        // until the notification CQE.
+        drop(pending);
+    });
+    WriteBytesZc { shared }
 }

@@ -30,7 +30,7 @@ pub(crate) mod send_zc;
 pub(crate) mod shutdown;
 pub(crate) mod sockopt;
 mod statx;
-mod submit;
+pub(crate) mod submit;
 
 #[cfg(feature = "mkdirat")]
 mod mkdir;

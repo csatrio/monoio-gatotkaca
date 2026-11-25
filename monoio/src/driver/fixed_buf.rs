@@ -388,6 +388,13 @@ impl FixedBufPool {
             .map(|s| s.first_slot as u16..(s.first_slot + s.count) as u16)
             .collect()
     }
+
+    /// Whether the pool is registered on the ring of the runtime running on this thread (false
+    /// outside a runtime). A pool kept past its runtime (in a thread-local, say) is not, and its
+    /// buffers then only work as plain buffers.
+    pub fn is_on_current_ring(&self) -> bool {
+        CURRENT.is_set() && CURRENT.with(|inner| Rc::ptr_eq(&self.shared().driver.0, &inner.0))
+    }
 }
 
 impl Clone for FixedBufPool {
