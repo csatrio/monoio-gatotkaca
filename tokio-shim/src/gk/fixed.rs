@@ -88,27 +88,19 @@ pub struct FixedPoolStats {
 /// The pool of this thread, if it made one on the current runtime's ring. Takes back first the
 /// buffers whose last `FixedBytes` was dropped on another thread (invariant 1).
 pub fn stats() -> Option<FixedPoolStats> {
+    // Dropped before the count is read, and outside the thread-local's borrow.
+    drop(with_core(|core| core.mailbox.take_all()));
     with_core(|core| {
-        let strays = core.mailbox.take_all();
-        let stats = core
-            .pool
+        core.pool
             .as_ref()
             .filter(|p| p.is_on_current_ring())
-            .map(|p| {
-                let s = p.stats();
-                FixedPoolStats {
-                    in_use: s.in_use,
-                    capacity: p.capacity(),
-                    buf_size: p.buf_size(),
-                }
-            });
-        (strays, stats)
+            .map(|p| FixedPoolStats {
+                in_use: p.stats().in_use,
+                capacity: p.capacity(),
+                buf_size: p.buf_size(),
+            })
     })
-    .and_then(|(strays, stats)| {
-        // Dropped outside the thread-local's borrow.
-        drop(strays);
-        stats
-    })
+    .flatten()
 }
 
 /// Reads up to `len` bytes of `file` at `pos` into a registered buffer of this thread's pool, or

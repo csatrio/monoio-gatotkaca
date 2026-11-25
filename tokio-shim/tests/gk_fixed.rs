@@ -677,12 +677,7 @@ fn fixed_bytes_dropped_on_another_thread() {
 
 /// 9a. `stats()` takes back the strays first (its docs): its first call after a foreign drop
 ///     already counts the buffer as back in the pool.
-///
-/// Ignored: `stats` (src/gk/fixed.rs:90-112) reads the pool's count inside the `with_core`
-/// closure and drops the strays it took only afterwards (line 109), so the first call still
-/// counts them in use; the next call shows them back.
 #[test]
-#[ignore = "gk::fixed::stats counts the strays it takes back as in use until its next call"]
 fn stats_counts_strays_as_back_at_once() {
     run(async {
         let data = pattern(64 * KIB, 12);
