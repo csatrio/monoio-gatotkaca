@@ -201,6 +201,17 @@ required-features = ["net", "macros", "rt", "rt-multi-thread", "sync", "gk-udp-z
 name = "gk_zc"
 required-features = ["net", "macros", "io-util", "rt", "time", "gk-metrics"]
 
+# `tokio::gk::splice`: file-to-socket splice into a tokio `TcpStream` (integrity, truncation, drop,
+# peer close, ordering after plain and zero-copy writes, the pipe pool).
+[[test]]
+name = "gk_splice"
+required-features = ["net", "fs", "macros", "io-util", "rt", "rt-multi-thread", "time", "gk"]
+
+# `tokio::gk::splice` into a `KtlsStream` against a rustls client (needs a kernel with the `tls` module).
+[[test]]
+name = "gk_splice_ktls"
+required-features = ["net", "fs", "macros", "io-util", "rt", "time", "gk-ktls"]
+
 [dev-dependencies]
 # tokio-util 0.7.20 (`LocalPoolHandle` uses `LocalRuntime`); resolves `tokio` to this shim.
 tokio-util = { version = "0.7.20", features = ["rt"] }
