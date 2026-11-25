@@ -203,7 +203,11 @@ impl Lent {
     /// live registered lends (at least [`MAX_LENT`]); lending one more evicts the oldest
     /// registered one. Live ones hold a pool buffer each (dead ones are swept first), so a writer
     /// that lends one chunk per buffer (hyper's h2 body pipe, which lends the next chunk of every
-    /// stream before it waits for capacity) never loses a live lend; the list stays pool-sized.
+    /// stream before it waits for capacity) never loses a live lend. The cap counts entries, not
+    /// buffers: several live lends of one buffer (slices of it lent apart, or lent again) or of
+    /// several pools can reach it, and the oldest is then evicted (its rest goes out through
+    /// `writev`: a copy, never unsound). Either way the list holds at most `pool_capacity` (at
+    /// least `MAX_LENT`) registered entries plus `MAX_LENT` plain ones.
     pub(crate) fn lend_fixed(
         &self,
         ptr: usize,
@@ -427,8 +431,8 @@ pub(crate) mod test_buf {
     use super::*;
     use crate::loom::sync::atomic::AtomicUsize;
 
-    /// The pool capacity a test lend reports (the default pool's, `gk::fixed::DEFAULT_BUF_COUNT`).
-    pub(crate) const TEST_POOL_CAPACITY: usize = 32;
+    /// The pool capacity a test lend reports (the default pool's).
+    pub(crate) const TEST_POOL_CAPACITY: usize = crate::gk::fixed::DEFAULT_BUF_COUNT as usize;
 
     /// The buffers of one test.
     #[derive(Clone)]
@@ -699,6 +703,67 @@ mod loom_tests {
             assert_eq!(lent.find(ptr, LEN), Found::None);
             assert_eq!(lent.len(), 0);
             assert!(!lent.any());
+        });
+    }
+
+    /// The eviction itself, against a send: lends of a pool whose bound is `MAX_LENT` (a pool of
+    /// fewer buffers) fill the registry while the writer looks the first chunk up and sends it.
+    /// Whether the lookup or the eviction of that entry comes first, the buffer is never back in
+    /// the pool while the send's view lives, it is back once its holders are gone, and the
+    /// registry ends with exactly the newer live lends.
+    #[test]
+    fn eviction_while_a_send_holds_the_buffer() {
+        loom::model(|| {
+            const SMALL_POOL: usize = MAX_LENT / 2;
+            let pool = TestPool::new();
+            let lent = LoomArc::new(Lent::new());
+            let lend = |c: &Arc<TestBuf>, l: &Lent| {
+                l.lend_fixed(c.ptr(), c.len(), TestBuf::weak(c), SMALL_POOL)
+            };
+            let first = pool.buf(LEN, 1);
+            lend(&first, &lent);
+            let ptr = first.ptr();
+            let next: Vec<_> = (0..MAX_LENT).map(|i| pool.buf(LEN, i as u8)).collect();
+
+            let writer = {
+                let (lent, pool, first) = (lent.clone(), pool.clone(), first.clone());
+                thread::spawn(move || match lent.find(ptr, LEN) {
+                    Found::Fixed { source } => {
+                        drop(first);
+                        // The view holds it (and the lender's `MAX_LENT` chunks are alive).
+                        assert_eq!(
+                            pool.in_use(),
+                            MAX_LENT + 1,
+                            "released while a send holds it"
+                        );
+                        lent.sent_fixed(ptr, LEN);
+                        drop(source);
+                    }
+                    // Evicted first: the chunk goes out through `writev`.
+                    Found::None => drop(first),
+                    other => panic!("{other:?}"),
+                })
+            };
+            let lender = {
+                let (lent, next) = (lent.clone(), next.clone());
+                thread::spawn(move || {
+                    for c in &next {
+                        lend(c, &lent);
+                    }
+                })
+            };
+            drop(first);
+            writer.join().unwrap();
+            lender.join().unwrap();
+
+            assert_eq!(pool.in_use(), MAX_LENT, "the first buffer is not back");
+            assert_eq!(lent.find(ptr, LEN), Found::None);
+            assert_eq!(lent.len(), MAX_LENT, "not exactly the newer live lends");
+            for c in &next {
+                assert!(matches!(lent.find(c.ptr(), LEN), Found::Fixed { .. }));
+            }
+            drop(next);
+            assert_eq!(pool.in_use(), 0);
         });
     }
 }

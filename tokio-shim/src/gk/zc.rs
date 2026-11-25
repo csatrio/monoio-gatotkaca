@@ -1094,6 +1094,37 @@ mod tests {
         }
     }
 
+    /// Dead registered entries are swept before the bound is checked: with the registry full,
+    /// half of its chunks dropped (a reset stream) and as many new ones lent, no live lend is
+    /// evicted (counting the dead ones would evict the oldest live half).
+    #[test]
+    fn fixed_dead_entries_do_not_count_against_the_bound() {
+        let pool = TestPool::new();
+        let l = Lent::new();
+        let mut old: Vec<_> = (0..TEST_POOL_CAPACITY)
+            .map(|i| pool.buf(512, i as u8))
+            .collect();
+        for c in &old {
+            TestBuf::lend_to(c, &l);
+        }
+        assert_eq!(l.len(), TEST_POOL_CAPACITY);
+        // The newest half dies; the oldest half is still being written.
+        old.truncate(TEST_POOL_CAPACITY / 2);
+        let new: Vec<_> = (0..TEST_POOL_CAPACITY / 2)
+            .map(|i| pool.buf(512, i as u8))
+            .collect();
+        for c in &new {
+            TestBuf::lend_to(c, &l);
+        }
+        assert_eq!(l.len(), TEST_POOL_CAPACITY);
+        for (i, c) in old.iter().chain(&new).enumerate() {
+            assert!(
+                matches!(l.find(c.ptr(), c.len()), Found::Fixed { .. }),
+                "live lend {i} was evicted"
+            );
+        }
+    }
+
     #[test]
     fn concurrent_lend_and_find() {
         let l = Arc::new(Lent::new());
