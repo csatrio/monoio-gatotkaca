@@ -154,3 +154,13 @@ required-features = ["test-util", "sync"]
 [[test]]
 name = "ktls"
 required-features = ["ktls"]
+
+# splice_file_to into a TcpStream: integrity, truncation, drops, peer close, EAGAIN, pipe pool
+[[test]]
+name = "splice_send"
+required-features = ["splice"]
+
+# splice_file_to into a KtlsStream against a rustls peer
+[[test]]
+name = "splice_send_ktls"
+required-features = ["splice", "ktls"]
