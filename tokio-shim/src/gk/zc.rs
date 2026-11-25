@@ -83,6 +83,9 @@
 //!   before all of it passed the stream (an HTTP/2 stream reset mid-chunk, or a tail it copies
 //!   into its own buffer) thus never keeps its buffer out of the pool (#1497); its entry no
 //!   longer matches anything and is swept at the next lend or lookup.
+//! - A send recorded in flight keeps a weak handle of its buffer too. Once that buffer is dead,
+//!   the pool may give its memory to a new read: a retry at the same address then offers other
+//!   bytes (contract 3, an error), and the send's count is not charged to a newer entry there.
 //! - An iovec that only partly overlaps a lent buffer is not inside it: it goes through `writev`.
 
 use std::fmt;
