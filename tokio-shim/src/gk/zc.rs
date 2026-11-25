@@ -308,8 +308,11 @@ struct InFlight {
     len: usize,
     /// The lent buffer ends at `ptr + len`; drop it from the registry once all was sent.
     to_end: bool,
-    /// The range is in a registered lent buffer: its entry counts the bytes sent instead.
-    fixed: bool,
+    /// The range is in a registered lent buffer (its entry counts the bytes sent instead): that
+    /// buffer, weakly. A retry offers the same bytes only while it is alive: once the caller's
+    /// clones are gone (and the send's notification came) the pool may hand the memory to a new
+    /// read, whose bytes at the same address are other bytes.
+    fixed: Option<Weak<dyn FixedSource>>,
     state: InFlightState,
 }
 
@@ -389,11 +392,17 @@ impl ZcState {
             let InFlightState::Done(res) = f.state else {
                 unreachable!("poll_done returned Ready")
             };
-            let same =
-                first.is_some_and(|i| bufs[i].as_ptr() as usize == f.ptr && bufs[i].len() >= f.len);
+            // Once the lent buffer is dead its entry is dead too (swept at the next lend), and an
+            // entry or a caller's bytes at its address belong to another buffer from the pool.
+            let fixed_alive = f.fixed.as_ref().map(|w| w.strong_count() > 0);
+            let same = first
+                .is_some_and(|i| bufs[i].as_ptr() as usize == f.ptr && bufs[i].len() >= f.len)
+                && fixed_alive != Some(false);
             if let (Ok(n), Some(shared)) = (&res, self.shared.get()) {
-                if f.fixed {
+                if fixed_alive == Some(true) {
                     shared.lent.sent_fixed(f.ptr, *n);
+                } else if fixed_alive == Some(false) {
+                    // Nothing to count: a newer entry at this address must not be charged.
                 } else if f.to_end && *n == f.len {
                     shared.lent.remove_ending_at(f.ptr + f.len);
                 }
@@ -472,12 +481,13 @@ impl ZcState {
                 } else {
                     bytes
                 };
-                (Some(shared.start(fd, bytes)), to_end && !truncated, false)
+                (Some(shared.start(fd, bytes)), to_end && !truncated, None)
             }
             // A registered buffer goes out with its `buf_index` from a view of exactly this
             // range (on the thread that read it), else as an owned `Bytes` of it; either op holds
             // the buffer until the notification (the registry holds none).
             Found::Fixed { source } => {
+                let weak = Arc::downgrade(&source.0);
                 let started = match source.0.range_here(ptr, len) {
                     Some(view) => Some(shared.start_fixed(fd, view)),
                     None => source
@@ -485,14 +495,14 @@ impl ZcState {
                         .owned(ptr, len)
                         .map(|bytes| shared.start(fd, bytes)),
                 };
-                (started, false, true)
+                (started, false, Some(weak))
             }
             Found::None | Found::Short => unreachable!("only hits are kept"),
         };
         let fut = match started {
             Some(Ok(f)) => f,
             // No ring here (or no dup fd): plain path, nothing was submitted.
-            _ => return plain_counted(&shared.lent, fixed, cx, bufs, plain),
+            _ => return plain_counted(&shared.lent, fixed.is_some(), cx, bufs, plain),
         };
         self.inflight = Some(InFlight {
             ptr,
