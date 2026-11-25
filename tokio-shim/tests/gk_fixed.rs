@@ -1072,3 +1072,69 @@ fn reused_buffer_is_not_the_retried_write() {
         );
     });
 }
+
+/// 17. STIER-ZC-FIXED-BOUND, more live fixed lends than `MAX_LENT` (8): h2 with many streams on
+///     one connection lends a chunk per stream before it writes any of them. 12 chunks of a file
+///     (64 KiB each, each in its own registered buffer) are all lent with `lend_fixed` while
+///     every `FixedBytes` stays alive, then written in lend order (oldest first). A registry that
+///     evicts its oldest entry once it holds `MAX_LENT` (also for live registered-buffer lends)
+///     would send the first 4 chunks through `writev`; bounded by the pool instead, every chunk
+///     goes out with `SEND_ZC` (`sends` grows per chunk), the peer gets exactly the bytes in
+///     order, and once the chunks are dropped every notification came and every buffer is back.
+#[test]
+fn more_live_fixed_lends_than_max_lent_all_go_zero_copy() {
+    run(async {
+        const N: usize = 12;
+        let chunk = 64 * KIB;
+        let data = pattern(N * chunk, 19);
+        let (_t, file) = file_with("many-lends", &data).await;
+        let (mut s, peer) = pair();
+        let rx = read_to_eof_on_thread(peer, Duration::ZERO);
+        let lender = s.zc_lender();
+
+        let mut held = vec![read_fixed(&file, &data, chunk, 0).await];
+        assert!(pool().capacity >= N, "the pool is too small: {:?}", pool());
+        assert_eq!(pool().buf_size, chunk, "the default pool: {:?}", pool());
+        for i in 1..N {
+            held.push(read_fixed(&file, &data, chunk, i * chunk).await);
+        }
+        assert_eq!(in_use(), N, "each chunk in its own buffer: {:?}", pool());
+        for (i, fb) in held.iter().enumerate() {
+            assert_eq!(fb.len(), chunk);
+            assert!(lender.lend_fixed(fb), "lend_fixed refused chunk {i}");
+        }
+        let base = zc();
+
+        for (i, fb) in held.iter().enumerate() {
+            let sends = zc().sends;
+            write_all(&mut s, fb).await;
+            assert!(
+                zc().sends > sends,
+                "chunk {i} of {N} ({} newer live lends) went plain: zc {:?}",
+                N - 1 - i,
+                zc()
+            );
+        }
+        let sends = zc().sends - base.sends;
+        assert!(sends >= N as u64, "{sends} sends for {N} chunks");
+
+        let got = finish(s, rx).await;
+        assert!(
+            got == data,
+            "peer data differs ({} bytes, want {})",
+            got.len(),
+            data.len()
+        );
+        drop(held);
+        let ok = wait_until(Duration::from_secs(5), || {
+            zc().notifs - base.notifs == sends && in_use() == 0
+        })
+        .await;
+        assert!(
+            ok,
+            "{sends} sends: zc base {base:?} now {:?}, pool {:?}",
+            zc(),
+            pool()
+        );
+    });
+}
