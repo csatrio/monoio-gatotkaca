@@ -71,9 +71,14 @@ mod uring_fs {
 pub mod fixed;
 #[cfg(feature = "gk-ktls")]
 pub mod ktls;
-#[cfg(feature = "net")]
+#[cfg(all(feature = "net", not(loom)))]
 pub mod splice;
 #[cfg(feature = "gk-udp-zc")]
 pub mod udp_zc;
-#[cfg(feature = "net")]
+#[cfg(all(feature = "net", not(loom)))]
 pub mod zc;
+// A loom build leaves out `crate::net`: only the lend registry of `zc`, for its model.
+#[cfg(all(feature = "net", loom))]
+mod zc {
+    mod lent;
+}

@@ -269,6 +269,18 @@ impl Home {
         }
         self.buf.get().map(|b| b.slice_ref(off..off + len))
     }
+
+    /// An owned `Bytes` of `[ptr, ptr + len)` (no copy), if that lies in this buffer, on any
+    /// thread; it keeps the buffer out of the pool while it lives (a zero-copy send off the home
+    /// thread, which the lend registry, holding no clone, makes from here).
+    #[cfg_attr(not(feature = "net"), allow(dead_code))]
+    pub(crate) fn owned(self: Arc<Self>, ptr: usize, len: usize) -> Option<Bytes> {
+        let off = ptr.checked_sub(self.ptr)?;
+        if off.checked_add(len)? > self.len {
+            return None;
+        }
+        Some(Bytes::from_owner(Owner(self)).slice(off..off + len))
+    }
 }
 
 /// The owner of a `FixedBytes`'s `Bytes`.
