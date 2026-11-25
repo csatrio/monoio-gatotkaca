@@ -877,6 +877,36 @@ impl KtlsStream {
 /// (`drain::DROP_LINGER_MAX` sockets of this runtime lingering with records held,
 /// `drain::DROP_LINGER_SHUT_MAX` after `SHUT_WR`), the socket is closed at once after discarding
 /// what is readable; with `SO_LINGER` 0 at once.
+/// Splicing a file into the kTLS socket (`net::splice_send`): the kernel builds and encrypts the
+/// records straight from the page cache. Each splice is a data send for the stream's rules: a
+/// queued KeyUpdate goes out and the record limit is checked before it (a closed write side fails
+/// it), and its records are counted after it like a `send` of the same size.
+#[cfg(feature = "splice")]
+impl crate::net::splice_send::SpliceSink for KtlsStream {
+    fn splice_target(&mut self) -> io::Result<crate::net::splice_send::SpliceFd> {
+        Ok(crate::net::splice_send::SpliceFd::from_shared(&self.io.fd))
+    }
+
+    fn poll_splice_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        std::task::ready!(self.poll_tx_ready(cx))?;
+        self.io.poll_write_ready(cx).map_ok(|_| ())
+    }
+
+    fn splice_would_block(&mut self) {
+        let fd = self.io.as_raw_fd();
+        let _ = self.io.try_io(Interest::WRITABLE, || {
+            // SAFETY: `fd` is the socket `self.io` keeps open; the borrow ends with the call.
+            crate::net::splice_send::probe_writable(unsafe {
+                std::os::fd::BorrowedFd::borrow_raw(fd)
+            })
+        });
+    }
+
+    fn spliced(&mut self, n: usize) {
+        self.count_data(&Ok(n));
+    }
+}
+
 impl Drop for KtlsStream {
     fn drop(&mut self) {
         // SAFETY: `io` is taken exactly once, here in `drop`, and no other code touches it

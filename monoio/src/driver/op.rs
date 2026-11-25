@@ -45,7 +45,7 @@ mod rename;
 mod symlink;
 
 #[cfg(feature = "splice")]
-mod splice;
+pub(crate) mod splice;
 
 /// In-flight operation
 pub(crate) struct Op<T: 'static + OpAble> {

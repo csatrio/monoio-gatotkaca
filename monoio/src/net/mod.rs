@@ -4,6 +4,8 @@
 mod flags;
 mod listener_config;
 pub mod reuseport;
+#[cfg(feature = "splice")]
+pub mod splice_send;
 #[cfg(feature = "ktls")]
 pub use tcp::ktls;
 pub mod tcp;

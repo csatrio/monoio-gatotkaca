@@ -96,3 +96,10 @@ impl File {
             .await
     }
 }
+
+impl File {
+    /// The engine handle of the file, for `net::splice_send` (a transfer keeps its own clone).
+    pub(crate) fn splice_shared_fd(&self) -> &crate::driver::shared_fd::SharedFd {
+        &self.fd
+    }
+}
