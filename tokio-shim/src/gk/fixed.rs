@@ -192,7 +192,11 @@ impl FixedBytes {
         self.home.as_ref()
     }
 
-    fn fixed(buf: FrozenFixedBuf, mailbox: Arc<Mailbox<FrozenFixedBuf>>) -> FixedBytes {
+    fn fixed(
+        buf: FrozenFixedBuf,
+        mailbox: Arc<Mailbox<FrozenFixedBuf>>,
+        pool_capacity: usize,
+    ) -> FixedBytes {
         let ptr = buf.as_ptr() as usize;
         let len = buf.len();
         let buf_index = buf.buf_index();
@@ -201,6 +205,7 @@ impl FixedBytes {
             ptr,
             len,
             buf_index,
+            pool_capacity,
         });
         let bytes = Bytes::from_owner(Owner(home.clone()));
         debug_assert_eq!(bytes.as_ptr() as usize, ptr);
@@ -256,6 +261,9 @@ pub(crate) struct Home {
     ptr: usize,
     len: usize,
     buf_index: u16,
+    /// Buffers of the pool it came from (the bound of a stream's registered lends, `gk::zc`).
+    #[cfg_attr(not(feature = "net"), allow(dead_code))]
+    pub(crate) pool_capacity: usize,
 }
 
 impl Home {
@@ -466,7 +474,8 @@ fn with_core<R>(f: impl FnOnce(&mut Core) -> R) -> Option<R> {
 }
 
 /// A buffer of this thread's pool for a read of `len` bytes, and the mailbox of this thread.
-fn take_buf(len: usize) -> Option<(FixedBuf, Arc<Mailbox<FrozenFixedBuf>>)> {
+/// The third value is the pool's capacity.
+fn take_buf(len: usize) -> Option<(FixedBuf, Arc<Mailbox<FrozenFixedBuf>>, usize)> {
     if !monoio::in_runtime() {
         return None;
     }
@@ -485,8 +494,8 @@ fn take_buf(len: usize) -> Option<(FixedBuf, Arc<Mailbox<FrozenFixedBuf>>)> {
             .pool
             .as_ref()
             .filter(|p| len <= p.buf_size())
-            .and_then(FixedBufPool::get)
-            .map(|b| (b, core.mailbox.clone()));
+            .and_then(|p| Some((p.get()?, p.capacity())))
+            .map(|(b, cap)| (b, core.mailbox.clone(), cap));
         (strays, old, got)
     })?;
     // Dropped outside the thread-local's borrow.
@@ -565,7 +574,7 @@ impl Future for FixedRead {
 
 /// Submits a registered read if a buffer is free (invariant 3).
 fn start_read(file: &File, len: usize, pos: u64) -> Option<FixedRead> {
-    let (buf, mailbox) = take_buf(len)?;
+    let (buf, mailbox, pool_capacity) = take_buf(len)?;
     // Pushes the SQE now; a failed submission resolves with the error (and the buffer).
     let op = file.inner.read_fixed_at_len_op(buf, pos, len);
     let shared: ReadShared = Arc::new(Mutex::new(Slot::Waiting(None)));
@@ -577,7 +586,7 @@ fn start_read(file: &File, len: usize, pos: u64) -> Option<FixedRead> {
                 drop(buf);
                 Ok(FixedBytes::default())
             }
-            Ok(_) => Ok(FixedBytes::fixed(buf.freeze(), mailbox)),
+            Ok(_) => Ok(FixedBytes::fixed(buf.freeze(), mailbox, pool_capacity)),
             Err(e) => {
                 drop(buf);
                 Err(e)
