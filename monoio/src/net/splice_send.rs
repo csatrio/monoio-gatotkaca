@@ -13,10 +13,17 @@
 //!    has no cursor). It only runs on an empty pipe, so it never waits for pipe space. A fill that
 //!    moves 0 bytes means the file ends before `offset + len` (it was truncated): the transfer
 //!    fails with [`UnexpectedEof`](io::ErrorKind::UnexpectedEof) instead of waiting.
-//! 2. **drain**: pipe → socket, asking for exactly the bytes in the pipe, until it is empty. The
-//!    socket is non-blocking, so a full send buffer gives `EAGAIN` (nothing moved): the transfer
-//!    waits for write readiness (see [`SpliceSink::splice_would_block`]) and tries again. Short
-//!    splices just loop.
+//! 2. **drain**: pipe → socket, asking for exactly the bytes in the pipe, until it is empty. On a
+//!    non-blocking socket (`O_NONBLOCK`: every socket of the `tokio` shim, and a kTLS stream made
+//!    from one) a full send buffer gives `EAGAIN` (nothing moved): the transfer waits for write
+//!    readiness (see [`SpliceSink::splice_would_block`]) and tries again. Short splices just loop.
+//!
+//!    The socket's own mode decides this (`SPLICE_F_NONBLOCK` only concerns the pipe). An engine
+//!    socket from a plain `accept`/`connect` is blocking: there a drain into a full socket waits
+//!    for space inside its io-wq worker and never returns `EAGAIN`. It is still correct (the
+//!    bytes arrive intact, and a dropped transfer cancels the splice, which interrupts the
+//!    worker), but every stalled transfer holds a worker; accept with
+//!    [`AcceptFlags::NONBLOCK`](crate::net::AcceptFlags::NONBLOCK) to avoid that.
 //!
 //! # Pipes and cancellation
 //! A pipe goes back to the pool only after a transfer that completed: the pipe was drained to
@@ -184,7 +191,8 @@ impl fmt::Debug for SpliceFd {
     }
 }
 
-/// A non-blocking stream socket that [`splice_file_to`] can write into.
+/// A stream socket that [`splice_file_to`] can write into: non-blocking for the readiness path
+/// (see the [module docs](self) for a blocking one).
 ///
 /// The transfer calls, in a loop: [`poll_splice_ready`](Self::poll_splice_ready), then a splice
 /// into [`splice_target`](Self::splice_target); on `EAGAIN`

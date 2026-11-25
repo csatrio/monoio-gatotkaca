@@ -880,7 +880,8 @@ impl KtlsStream {
 /// Splicing a file into the kTLS socket (`net::splice_send`): the kernel builds and encrypts the
 /// records straight from the page cache. Each splice is a data send for the stream's rules: a
 /// queued KeyUpdate goes out and the record limit is checked before it (a closed write side fails
-/// it), and its records are counted after it like a `send` of the same size.
+/// it), and its records are counted after it like a `send` of the same size. One splice moves at
+/// most one pipe (`PIPE_SIZE`, 1 MiB: 64 records), far inside the reserve kept below the limit.
 #[cfg(feature = "splice")]
 impl crate::net::splice_send::SpliceSink for KtlsStream {
     fn splice_target(&mut self) -> io::Result<crate::net::splice_send::SpliceFd> {
