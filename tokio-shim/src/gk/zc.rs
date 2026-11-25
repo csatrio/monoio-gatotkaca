@@ -42,7 +42,9 @@
 //!    fallback). A send whose result is unknown (an error without an OS error code: the runtime
 //!    that ran it was dropped before its first CQE) may have queued some or all of its bytes, so
 //!    the retry gets that error and nothing is resent.
-//! 4. **Bounded registry.** At most [`MAX_LENT`] entries; the oldest is evicted. An entry is removed
+//! 4. **Bounded registry.** At most [`MAX_LENT`] plain entries ([`ZcLender::lend`]); lending one
+//!    more evicts the oldest plain one. Registered entries ([`ZcLender::lend_fixed`]) are bounded
+//!    apart, by their pool (see "Registered buffers"); neither kind evicts the other. An entry is removed
 //!    once its last byte was sent zero-copy, or once its tail is too short for zero-copy (it then goes
 //!    out through `writev`), and all of them when the stream is dropped (a registered one also once
 //!    its buffer's holders are gone, see below). A lender whose stream is gone does nothing.
@@ -86,6 +88,13 @@
 //! - A send recorded in flight keeps a weak handle of its buffer too. Once that buffer is dead,
 //!   the pool may give its memory to a new read: a retry at the same address then offers other
 //!   bytes (contract 3, an error), and the send's count is not charged to a newer entry there.
+//! - The registry keeps up to as many live registered entries as the buffer's pool has buffers
+//!   (32 by default; at least [`MAX_LENT`]) before it evicts the oldest registered one, and sweeps
+//!   dead ones first: each live one holds a pool buffer, so a writer that lends one chunk per
+//!   buffer never loses a live lend. hyper's h2 body pipe lends the next chunk of every stream
+//!   before it waits for capacity, so a connection with 5 or more streams held more than
+//!   `MAX_LENT` live lends, and the evicted chunk being sent went out through `writev`
+//!   (STIER-ZC-FIXED-BOUND). Evicting drops only a weak handle: it never frees a buffer.
 //! - An iovec that only partly overlaps a lent buffer is not inside it: it goes through `writev`.
 
 use std::fmt;
@@ -193,9 +202,12 @@ impl ZcLender {
         match self.0.upgrade() {
             Some(shared) => {
                 let source: Weak<dyn FixedSource> = Arc::downgrade(home) as Weak<_>;
-                shared
-                    .lent
-                    .lend_fixed(buf.bytes().as_ptr() as usize, buf.len(), source);
+                shared.lent.lend_fixed(
+                    buf.bytes().as_ptr() as usize,
+                    buf.len(),
+                    source,
+                    home.pool_capacity,
+                );
                 true
             }
             None => false,
@@ -590,7 +602,7 @@ impl fmt::Debug for ZcState {
 #[cfg(test)]
 mod tests {
     //! The registry alone (no io_uring): run under miri too (`scripts/check/loom-miri.sh`).
-    use super::lent::test_buf::{TestBuf, TestPool};
+    use super::lent::test_buf::{TestBuf, TestPool, TEST_POOL_CAPACITY};
     use super::lent::Source;
     use super::*;
 
@@ -994,7 +1006,7 @@ mod tests {
             let gone = pool.buf(8192, 9);
             TestBuf::weak(&gone)
         };
-        l.lend_fixed(new.ptr(), new.len(), dead);
+        l.lend_fixed(new.ptr(), new.len(), dead, TEST_POOL_CAPACITY);
         assert_eq!(l.find(new.ptr(), 1024), Found::None, "a dead entry matched");
         let as_dyn: Arc<dyn FixedSource> = new.clone();
         TestBuf::lend_to(&new, &l);
@@ -1004,6 +1016,82 @@ mod tests {
         l.lend(big(ZC_MIN_LEN, 1));
         assert_eq!(l.len(), 2);
         assert_eq!(l.find(p, 1024), Found::None);
+    }
+
+    /// STIER-ZC-FIXED-BOUND: more than `MAX_LENT` live registered lends (hyper's h2 body pipe
+    /// lends the next chunk of every stream before it waits for capacity) all stay findable; plain
+    /// lends next to them keep their own bound of `MAX_LENT`, and evict only plain ones.
+    #[test]
+    fn fixed_lends_bounded_by_the_pool_not_max_lent() {
+        let pool = TestPool::new();
+        let l = Lent::new();
+        let n = 3 * MAX_LENT / 2;
+        let chunks: Vec<_> = (0..n).map(|i| pool.buf(1024, i as u8)).collect();
+        let plain: Vec<Bytes> = (0..MAX_LENT + 2)
+            .map(|i| big(ZC_MIN_LEN, i as u8))
+            .collect();
+        for (i, c) in chunks.iter().enumerate() {
+            TestBuf::lend_to(c, &l);
+            if let Some(b) = plain.get(i) {
+                l.lend(b.clone());
+            }
+        }
+        assert_eq!(l.len(), n + MAX_LENT);
+        for (i, c) in chunks.iter().enumerate() {
+            let as_dyn: Arc<dyn FixedSource> = c.clone();
+            assert_eq!(
+                fixed_hit(&l, c.ptr(), c.len()),
+                Source(as_dyn),
+                "live chunk {i} of {n} was evicted"
+            );
+        }
+        // The two oldest plain ones were evicted, for plain lends only.
+        for b in &plain[..2] {
+            assert_eq!(l.find(b.as_ptr() as usize, b.len()), Found::None);
+        }
+        for b in &plain[2..] {
+            assert!(matches!(
+                l.find(b.as_ptr() as usize, b.len()),
+                Found::Owned { to_end: true, .. }
+            ));
+        }
+        drop(chunks);
+        assert_eq!(pool.in_use(), 0);
+    }
+
+    /// The registered bound is the pool's capacity (at least `MAX_LENT`): one lend past it evicts
+    /// the oldest registered entry, never a plain one; dead entries are swept first and do not
+    /// count.
+    #[test]
+    fn fixed_bound_is_the_pool_capacity() {
+        for cap in [MAX_LENT / 2, TEST_POOL_CAPACITY] {
+            let bound = cap.max(MAX_LENT);
+            let pool = TestPool::new();
+            let l = Lent::new();
+            let p = big(ZC_MIN_LEN, 1);
+            l.lend(p.clone());
+            let lend = |c: &Arc<TestBuf>| l.lend_fixed(c.ptr(), c.len(), TestBuf::weak(c), cap);
+            // A full registry of dead entries (their chunks were dropped) holds no slot.
+            for i in 0..bound {
+                lend(&pool.buf(512, i as u8));
+            }
+            assert_eq!(pool.in_use(), 0);
+            let chunks: Vec<_> = (0..bound + 2).map(|i| pool.buf(512, i as u8)).collect();
+            for c in &chunks {
+                lend(c);
+            }
+            assert_eq!(l.len(), bound + 1, "cap {cap}");
+            for c in &chunks[..2] {
+                assert_eq!(l.find(c.ptr(), c.len()), Found::None, "cap {cap}");
+            }
+            for c in &chunks[2..] {
+                drop(fixed_hit(&l, c.ptr(), c.len()));
+            }
+            assert!(matches!(
+                l.find(p.as_ptr() as usize, p.len()),
+                Found::Owned { to_end: true, .. }
+            ));
+        }
     }
 
     #[test]

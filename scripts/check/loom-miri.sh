@@ -57,7 +57,7 @@ SHIM_LOOM_GROUPS=(
 # loom build compiles only `gk/zc/lent.rs` of it, `crate::net` is left out under loom).
 SHIM_GK_LOOM_PKG=(-p tokio --features full,gk --lib)
 SHIM_GK_LOOM_GROUPS=(
-  "gk::zc::lent::loom_tests 3 3"
+  "gk::zc::lent::loom_tests 3 4"
 )
 
 # Lib test modules miri runs (a filter each; every one must run at least one test).

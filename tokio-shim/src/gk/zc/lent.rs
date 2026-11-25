@@ -24,7 +24,12 @@ pub const ZC_MIN_LEN: usize = monoio::net::ZC_MIN_LEN;
 /// [`ZcLender::lend_fixed`]: super::ZcLender::lend_fixed
 pub const FIXED_ZC_MIN_LEN: usize = 256;
 
-/// Most lent buffers a stream keeps; lending one more evicts the oldest.
+/// Most plain lent buffers ([`ZcLender::lend`]) a stream keeps; lending one more evicts the
+/// oldest plain one. Registered lends ([`ZcLender::lend_fixed`]) have their own bound: the
+/// capacity of their buffer's pool, at least `MAX_LENT` (see [`Lent::lend_fixed`]).
+///
+/// [`ZcLender::lend`]: super::ZcLender::lend
+/// [`ZcLender::lend_fixed`]: super::ZcLender::lend_fixed
 pub const MAX_LENT: usize = 8;
 
 /// The lent buffers of one stream. `count` mirrors `entries.len()` so that writers can skip the
@@ -76,6 +81,10 @@ impl Entry {
             Kind::Plain(b) => (b.as_ptr() as usize, b.len()),
             Kind::Fixed(f) => (f.ptr, f.len),
         }
+    }
+
+    fn is_fixed(&self) -> bool {
+        matches!(self.kind, Kind::Fixed(_))
     }
 
     /// A registered buffer whose holders are all gone: no write can meet its bytes again.
@@ -180,27 +189,45 @@ impl Lent {
     }
 
     pub(crate) fn lend(&self, buf: Bytes) {
-        self.push(Entry {
-            kind: Kind::Plain(buf),
-            used: false,
-        });
+        self.push(
+            Entry {
+                kind: Kind::Plain(buf),
+                used: false,
+            },
+            MAX_LENT,
+        );
     }
 
     /// Lends `[ptr, ptr + len)` of the registered buffer `source` (which the caller's bytes keep
-    /// alive).
-    pub(crate) fn lend_fixed(&self, ptr: usize, len: usize, source: Weak<dyn FixedSource>) {
-        self.push(Entry {
-            kind: Kind::Fixed(FixedEntry {
-                ptr,
-                len,
-                source,
-                remaining: len,
-            }),
-            used: false,
-        });
+    /// alive). `pool_capacity` is the buffer count of its pool: the registry keeps up to that many
+    /// live registered lends (at least [`MAX_LENT`]); lending one more evicts the oldest
+    /// registered one. Live ones hold a pool buffer each (dead ones are swept first), so a writer
+    /// that lends one chunk per buffer (hyper's h2 body pipe, which lends the next chunk of every
+    /// stream before it waits for capacity) never loses a live lend; the list stays pool-sized.
+    pub(crate) fn lend_fixed(
+        &self,
+        ptr: usize,
+        len: usize,
+        source: Weak<dyn FixedSource>,
+        pool_capacity: usize,
+    ) {
+        self.push(
+            Entry {
+                kind: Kind::Fixed(FixedEntry {
+                    ptr,
+                    len,
+                    source,
+                    remaining: len,
+                }),
+                used: false,
+            },
+            pool_capacity.max(MAX_LENT),
+        );
     }
 
-    fn push(&self, entry: Entry) {
+    /// Adds `entry`; if `cap` entries of its kind are listed (after the sweep), the oldest of
+    /// them is evicted first. The other kind's entries are never evicted for it.
+    fn push(&self, entry: Entry, cap: usize) {
         if self.disabled.load(Ordering::Acquire) {
             return;
         }
@@ -211,8 +238,11 @@ impl Lent {
                 return;
             }
             Self::sweep(&mut e);
-            let evicted = if e.len() >= MAX_LENT {
-                e.pop_front()
+            let fixed = entry.is_fixed();
+            let listed = e.iter().filter(|x| x.is_fixed() == fixed).count();
+            let evicted = if listed >= cap {
+                let oldest = e.iter().position(|x| x.is_fixed() == fixed);
+                oldest.and_then(|i| e.remove(i))
             } else {
                 None
             };
@@ -397,6 +427,9 @@ pub(crate) mod test_buf {
     use super::*;
     use crate::loom::sync::atomic::AtomicUsize;
 
+    /// The pool capacity a test lend reports (the default pool's, `gk::fixed::DEFAULT_BUF_COUNT`).
+    pub(crate) const TEST_POOL_CAPACITY: usize = 32;
+
     /// The buffers of one test.
     #[derive(Clone)]
     pub(crate) struct TestPool(Arc<AtomicUsize>);
@@ -447,7 +480,7 @@ pub(crate) mod test_buf {
 
         /// Lends all of `this` to `l`.
         pub(crate) fn lend_to(this: &Arc<TestBuf>, l: &Lent) {
-            l.lend_fixed(this.ptr(), this.len(), Self::weak(this));
+            l.lend_fixed(this.ptr(), this.len(), Self::weak(this), TEST_POOL_CAPACITY);
         }
     }
 
@@ -615,6 +648,57 @@ mod loom_tests {
             assert_eq!(pool.in_use(), 1, "the writer still holds it");
             drop(chunk);
             assert_eq!(pool.in_use(), 0);
+        });
+    }
+
+    /// STIER-ZC-FIXED-BOUND: a lender lends `MAX_LENT` more live chunks (hyper's h2 body pipe
+    /// lends the next chunk of other streams) while the writer sends the first one. The first
+    /// is never evicted, whichever order the lends and the lookup take: its bytes go out from
+    /// its registered buffer, and every buffer is back in the pool once its holders are gone.
+    #[test]
+    fn lends_past_max_lent_keep_the_chunk_being_sent() {
+        loom::model(|| {
+            let pool = TestPool::new();
+            let lent = LoomArc::new(Lent::new());
+            let first = pool.buf(LEN, 1);
+            TestBuf::lend_to(&first, &lent);
+            let ptr = first.ptr();
+            let next: Vec<_> = (0..MAX_LENT).map(|i| pool.buf(LEN, i as u8)).collect();
+
+            let writer = {
+                let (lent, first) = (lent.clone(), first.clone());
+                thread::spawn(move || {
+                    let view = match lent.find(ptr, LEN) {
+                        Found::Fixed { source } => source,
+                        other => panic!("the chunk being sent was evicted: {other:?}"),
+                    };
+                    drop(first);
+                    lent.sent_fixed(ptr, LEN);
+                    drop(view);
+                })
+            };
+            let lender = {
+                let (lent, next) = (lent.clone(), next.clone());
+                thread::spawn(move || {
+                    for c in &next {
+                        TestBuf::lend_to(c, &lent);
+                    }
+                })
+            };
+            drop(first);
+            writer.join().unwrap();
+            lender.join().unwrap();
+
+            assert_eq!(pool.in_use(), MAX_LENT, "the sent chunk kept its buffer");
+            assert_eq!(lent.len(), MAX_LENT, "a live lend was evicted");
+            for c in &next {
+                assert!(matches!(lent.find(c.ptr(), LEN), Found::Fixed { .. }));
+            }
+            drop(next);
+            assert_eq!(pool.in_use(), 0);
+            assert_eq!(lent.find(ptr, LEN), Found::None);
+            assert_eq!(lent.len(), 0);
+            assert!(!lent.any());
         });
     }
 }
