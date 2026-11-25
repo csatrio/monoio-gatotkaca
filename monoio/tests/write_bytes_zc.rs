@@ -27,6 +27,7 @@ use monoio::{
     buf::IoBufMut,
     io::AsyncReadRentExt,
     net::{tcp::WriteBytesZc, TcpListener, TcpStream, MAX_ZC_LEN},
+    uring::{FixedBufPool, FrozenFixedBuf},
     IoUringDriver, RuntimeBuilder,
 };
 use socket2::{Domain, Socket, Type};
@@ -1071,4 +1072,221 @@ fn close_after_dropped_send_mmapped() {
 #[test]
 fn close_after_dropped_send_straddling() {
     close_after_cancelled_send(0xce0, true);
+}
+
+// ---------------------------------------------------------------------------------------------
+// STIER-FIXED: `TcpStream::write_fixed_zc`, the same `Send` SEND_ZC of a registered buffer
+// (`FrozenFixedBuf`, sent with its `buf_index`). The invariant: the buffer goes back to its pool
+// (`stats().in_use` drops) only after the notification CQE, also when the future and every
+// clone the caller held are gone right after the submission; the bytes arrive intact.
+
+/// A pool of `count` buffers of `size` bytes on the current ring. The pages are pinned and count
+/// against `RLIMIT_MEMLOCK`: `ENOMEM` means the limit is too small for these tests.
+fn fixed_pool(count: u16, size: usize) -> FixedBufPool {
+    FixedBufPool::new(count, size)
+        .unwrap_or_else(|e| panic!("FixedBufPool::new({count}, {size}): {e}"))
+}
+
+/// A buffer of `pool` holding `data`, frozen.
+fn frozen_with(pool: &FixedBufPool, data: &[u8]) -> FrozenFixedBuf {
+    let mut buf = pool.get().expect("pool empty");
+    buf.extend_from_slice(data);
+    assert_eq!(buf.len(), data.len());
+    buf.freeze()
+}
+
+/// The check run at every tick: the pool may have its buffer back (`in_use == 0`) only once the
+/// notification came. Records the first violation in `early`.
+fn check_not_early(pool: &FixedBufPool, early: &mut Option<String>) {
+    let s = monoio::driver_stats();
+    let in_use = pool.stats().in_use;
+    if in_use == 0 && s.zc_notifs == 0 {
+        early.get_or_insert(format!("in_use = 0 before the notification: {s:?}"));
+    }
+}
+
+/// 11. `write_fixed_zc` of a slice of a registered buffer (bytes 1000..41000 of a 64 KiB buffer
+///     filled with a pattern): one `SEND_ZC`, the peer reads exactly those 40 000 bytes, and the
+///     buffer goes back to the pool (`in_use` 0) after the notification, once the test dropped
+///     its own view too.
+#[monoio::test(timer_enabled = true)]
+async fn write_fixed_zc_sends_a_slice() {
+    const SIZE: usize = 64 * 1024;
+    const START: usize = 1000;
+    const LEN: usize = 40_000;
+    let pool = fixed_pool(4, SIZE);
+    let (client, mut server) = tcp_pair().await;
+    let data = payload(SIZE);
+    let frozen = frozen_with(&pool, &data);
+    assert_eq!(pool.stats().in_use, 1);
+    assert!(pool.is_on_current_ring());
+    monoio::reset_driver_stats();
+
+    let slice = frozen.slice_ref(START..START + LEN);
+    assert_eq!(slice.buf_index(), frozen.buf_index());
+    assert_eq!(&slice[..], &data[START..START + LEN]);
+    let n = monoio::time::timeout(Duration::from_secs(5), client.write_fixed_zc(slice))
+        .await
+        .expect("write_fixed_zc did not resolve within 5 s")
+        .unwrap();
+    assert_eq!(n, LEN, "40 000 bytes fit the loopback send buffer");
+    let s = monoio::driver_stats();
+    assert_eq!(s.zc_sends, 1, "{s:?}");
+    // The test's view keeps the buffer out of the pool, whatever the kernel does.
+    assert_eq!(pool.stats().in_use, 1);
+
+    let received = monoio::time::timeout(Duration::from_secs(5), read_n(&mut server, LEN))
+        .await
+        .expect("the peer did not read 40 000 bytes within 5 s");
+    assert!(
+        received[..] == data[START..START + LEN],
+        "the peer received other bytes than the slice"
+    );
+
+    let mut early = None;
+    let notified = wait_until(Duration::from_secs(5), || {
+        check_not_early(&pool, &mut early);
+        monoio::driver_stats().zc_notifs == 1
+    })
+    .await;
+    assert!(notified, "no notification: {:?}", monoio::driver_stats());
+    // Only the test's view holds the buffer now.
+    assert_eq!(frozen.ref_count(), 1, "{frozen:?}");
+    assert_eq!(pool.stats().in_use, 1);
+    drop(frozen);
+    let ok = wait_until(Duration::from_secs(5), || {
+        check_not_early(&pool, &mut early);
+        pool.stats().in_use == 0
+    })
+    .await;
+    assert_eq!(early, None);
+    let s = monoio::driver_stats();
+    assert!(ok, "buffer not back in the pool: {:?} {s:?}", pool.stats());
+    assert_eq!((s.zc_sends, s.zc_notifs), (1, 1), "{s:?}");
+}
+
+/// 12. The runtime alone keeps the registered buffer: a 256 KiB `write_fixed_zc` to a peer that
+///     does not read (the bytes stay queued and pin the buffer), then the future, the stream and
+///     every view the test held are dropped right after the call. `in_use` stays 1 and no
+///     notification comes while the peer does not read; once it reads to EOF, the notification
+///     comes and only then the buffer is back (`in_use` 0); the peer receives the bytes intact
+///     (all 256 KiB when the send buffer holds them, else a prefix) and EOF.
+#[monoio::test(timer_enabled = true)]
+async fn write_fixed_zc_holds_the_buffer_until_notification() {
+    const SIZE: usize = 256 * 1024;
+    let pool = fixed_pool(2, SIZE);
+    let (client, peer) = slow_pair(8 * MIB as i32);
+    let sndbuf = socket2::SockRef::from(&client).send_buffer_size().unwrap();
+    let client = TcpStream::from_std(client).unwrap();
+    let data = payload(SIZE);
+    let frozen = frozen_with(&pool, &data);
+    let extra = frozen.clone();
+    assert_eq!(frozen.ref_count(), 2);
+    monoio::reset_driver_stats();
+
+    let fut = client.write_fixed_zc(frozen);
+    drop(fut);
+    drop(client);
+    drop(extra);
+    assert_eq!(pool.stats().in_use, 1, "the runtime holds the buffer");
+
+    hold_for(Duration::from_millis(200), || {
+        let s = monoio::driver_stats();
+        let in_use = pool.stats().in_use;
+        if in_use != 1 || s.zc_notifs != 0 {
+            return Err(format!(
+                "released while the peer does not read: in_use = {in_use} {s:?}"
+            ));
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(monoio::driver_stats().zc_sends, 1);
+
+    let rx = read_to_eof_on_thread(peer, Duration::ZERO);
+    let mut early = None;
+    let ok = wait_until(Duration::from_secs(10), || {
+        check_not_early(&pool, &mut early);
+        pool.stats().in_use == 0
+    })
+    .await;
+    assert_eq!(early, None);
+    let s = monoio::driver_stats();
+    assert!(
+        ok,
+        "buffer not back after the peer read: {:?} {s:?}",
+        pool.stats()
+    );
+    assert_eq!((s.zc_sends, s.zc_notifs), (1, 1), "{s:?}");
+
+    // The runtime keeps ticking while the peer reads to EOF (the socket's close may go through
+    // the ring).
+    let mut got = None;
+    let done = wait_until(Duration::from_secs(10), || {
+        got = got.take().or_else(|| rx.try_recv().ok());
+        got.is_some()
+    })
+    .await;
+    assert!(
+        done,
+        "the peer saw no EOF within 10 s: the socket was not closed"
+    );
+    let (received, eof) = got.unwrap();
+    assert!(eof, "the socket was not closed after the notification");
+    assert!(!received.is_empty());
+    if sndbuf >= 2 * SIZE {
+        assert_eq!(received.len(), SIZE, "SO_SNDBUF = {sndbuf}");
+    }
+    assert!(
+        received[..] == data[..received.len()],
+        "not a prefix of the buffer"
+    );
+    eprintln!(
+        "write_fixed_zc_holds_the_buffer_until_notification: received {} of {SIZE}, SO_SNDBUF = {sndbuf}",
+        received.len()
+    );
+}
+
+/// 13. `FixedBufPool::is_on_current_ring`: true inside the runtime that made the pool; false
+///     outside any runtime; false inside a second runtime built on the same thread while the
+///     first one is still alive (kept alive on purpose: the answer must come from the ring
+///     identity, not from the first runtime being gone); true again back in the first runtime.
+#[test]
+fn fixed_pool_is_on_current_ring() {
+    bounded(Duration::from_secs(30), || {
+        let mut first = timer_runtime();
+        let pool = first.block_on(async {
+            let pool = fixed_pool(2, 4096);
+            assert!(pool.is_on_current_ring(), "inside the runtime that made it");
+            pool
+        });
+        assert!(!pool.is_on_current_ring(), "outside any runtime");
+
+        let mut second = timer_runtime();
+        second.block_on(async {
+            assert!(
+                !pool.is_on_current_ring(),
+                "inside a second runtime on the same thread"
+            );
+            // A pool made here is on this ring, and the first one still is not.
+            let own = fixed_pool(1, 4096);
+            assert!(own.is_on_current_ring());
+            assert!(!pool.is_on_current_ring());
+        });
+        assert!(
+            !pool.is_on_current_ring(),
+            "outside any runtime, after the second"
+        );
+
+        first.block_on(async {
+            assert!(
+                pool.is_on_current_ring(),
+                "back in the runtime that made it"
+            );
+        });
+        drop(second);
+        drop(pool);
+        drop(first);
+    });
 }
