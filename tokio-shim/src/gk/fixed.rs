@@ -580,23 +580,25 @@ fn start_read(file: &File, len: usize, pos: u64) -> Option<FixedRead> {
 mod tests {
     //! Thread affinity alone (no io_uring): run under miri too (`scripts/check/loom-miri.sh`).
     use super::*;
-    use std::rc::Rc;
+    use std::marker::PhantomData;
     use std::sync::atomic::AtomicUsize;
 
     /// Counts its drops and checks they happen on the thread that made it.
+    /// It owns no heap memory, so a probe leaked on purpose (a value that cannot reach its home
+    /// thread) leaves miri's leak check on for the rest of the module.
     struct Probe {
         home: u64,
-        drops: Arc<AtomicUsize>,
+        drops: &'static AtomicUsize,
         // `!Send`, like the engine's buffer handle.
-        _rc: Rc<()>,
+        _not_send: PhantomData<*const ()>,
     }
 
     impl Probe {
-        fn new(drops: &Arc<AtomicUsize>) -> Self {
+        fn new(drops: &'static AtomicUsize) -> Self {
             Probe {
                 home: thread_token(),
-                drops: drops.clone(),
-                _rc: Rc::new(()),
+                drops,
+                _not_send: PhantomData,
             }
         }
     }
@@ -618,9 +620,10 @@ mod tests {
 
     #[test]
     fn dropped_at_home() {
-        let drops = Arc::new(AtomicUsize::new(0));
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+        let drops = &DROPS;
         let mailbox = Arc::new(Mailbox::new());
-        let h = Homebound::new(Probe::new(&drops), mailbox.clone());
+        let h = Homebound::new(Probe::new(drops), mailbox.clone());
         assert!(h.get().is_some());
         drop(h);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
@@ -629,9 +632,10 @@ mod tests {
 
     #[test]
     fn foreign_drop_goes_home() {
-        let drops = Arc::new(AtomicUsize::new(0));
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+        let drops = &DROPS;
         let mailbox = Arc::new(Mailbox::new());
-        let h = Arc::new(Homebound::new(Probe::new(&drops), mailbox.clone()));
+        let h = Arc::new(Homebound::new(Probe::new(drops), mailbox.clone()));
         let h2 = h.clone();
         std::thread::spawn(move || {
             // Not reachable off its thread.
@@ -651,9 +655,10 @@ mod tests {
 
     #[test]
     fn closed_mailbox_leaks() {
-        let drops = Arc::new(AtomicUsize::new(0));
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+        let drops = &DROPS;
         let mailbox = Arc::new(Mailbox::new());
-        let h = Homebound::new(Probe::new(&drops), mailbox.clone());
+        let h = Homebound::new(Probe::new(drops), mailbox.clone());
         assert!(mailbox.close().is_empty());
         std::thread::spawn(move || drop(h)).join().unwrap();
         // Refused and leaked, never dropped off its thread.
@@ -663,9 +668,10 @@ mod tests {
 
     #[test]
     fn stray_dropped_off_home_is_leaked() {
-        let drops = Arc::new(AtomicUsize::new(0));
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+        let drops = &DROPS;
         let mailbox = Arc::new(Mailbox::new());
-        let h = Homebound::new(Probe::new(&drops), mailbox.clone());
+        let h = Homebound::new(Probe::new(drops), mailbox.clone());
         std::thread::spawn(move || drop(h)).join().unwrap();
         let strays = mailbox.take_all();
         std::thread::spawn(move || drop(strays)).join().unwrap();
@@ -674,11 +680,12 @@ mod tests {
 
     #[test]
     fn concurrent_foreign_drops_and_drains() {
-        let drops = Arc::new(AtomicUsize::new(0));
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+        let drops = &DROPS;
         let mailbox = Arc::new(Mailbox::new());
         let n = 8;
         let values: Vec<_> = (0..n)
-            .map(|_| Homebound::new(Probe::new(&drops), mailbox.clone()))
+            .map(|_| Homebound::new(Probe::new(drops), mailbox.clone()))
             .collect();
         let (a, b): (Vec<_>, Vec<_>) = values
             .into_iter()
