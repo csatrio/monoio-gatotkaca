@@ -1,5 +1,5 @@
-//! Shim-only extensions (feature `gk`): kTLS, the owned fs mode, zero-copy UDP sends and
-//! `bind_per_core`. One import path for salvo's `cfg`'d code; real-tokio builds never see this
+//! Shim-only extensions (feature `gk`): kTLS, the owned fs mode, zero-copy UDP sends, file-to-socket
+//! splice and `bind_per_core`. One import path for salvo's `cfg`'d code; real-tokio builds never see this
 //! module. Filled in by their tasks.
 
 #[cfg(feature = "fs")]
@@ -70,6 +70,8 @@ mod uring_fs {
 }
 #[cfg(feature = "gk-ktls")]
 pub mod ktls;
+#[cfg(feature = "net")]
+pub mod splice;
 #[cfg(feature = "gk-udp-zc")]
 pub mod udp_zc;
 #[cfg(feature = "net")]

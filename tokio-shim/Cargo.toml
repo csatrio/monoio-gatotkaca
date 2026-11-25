@@ -63,9 +63,10 @@ tracing = []
 stats = []
 taskdump = []
 
-# Shim-only extensions (cfg'd away in salvo for real-tokio builds): kTLS, owned fs mode, bind_per_core
+# Shim-only extensions (cfg'd away in salvo for real-tokio builds): kTLS, owned fs mode, bind_per_core,
+# file-to-socket splice (`gk::splice`, with `net`)
 # re-exports under `tokio::gk`.
-gk = ["fs", "bytes", "monoio/bytes"]
+gk = ["fs", "bytes", "monoio/bytes", "monoio/splice"]
 # Public UDP `send_msg_zc` (Z2).
 gk-udp-zc = ["gk", "net", "rt", "monoio/udp-zc"]
 # `tokio::gk::zc::zc_stats` (zero-copy send counters of the current thread's ring; the zc proof).
