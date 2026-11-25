@@ -62,6 +62,8 @@ pub(crate) struct ReadFixed {
     at: Target<false>,
     pub(crate) buf: FixedBuf,
     fixed: bool,
+    /// Bytes to read at most (`<= capacity`).
+    len: usize,
 }
 
 impl Op<ReadFixed> {
@@ -70,11 +72,25 @@ impl Op<ReadFixed> {
         buf: FixedBuf,
         offset: u64,
     ) -> SubmitResult<Self, FixedBuf> {
+        let len = buf.capacity();
+        Self::read_fixed_len(fd, buf, offset, len)
+    }
+
+    /// Like [`read_fixed`](Self::read_fixed), reading at most `len` bytes (clamped to the
+    /// buffer's capacity).
+    pub(crate) fn read_fixed_len(
+        fd: SharedFd,
+        buf: FixedBuf,
+        offset: u64,
+        len: usize,
+    ) -> SubmitResult<Self, FixedBuf> {
         let fixed = on_current_ring(&buf);
+        let len = len.min(buf.capacity());
         Op::submit_or_return(ReadFixed {
             at: Target::new(fd, offset),
             buf,
             fixed,
+            len,
         })
         .map_err(|(e, d)| (e, d.buf))
     }
@@ -83,7 +99,8 @@ impl Op<ReadFixed> {
 impl OpAble for ReadFixed {
     fn uring_op(&mut self) -> io_uring::squeue::Entry {
         let ptr = self.buf.write_ptr();
-        let len = self.buf.bytes_total() as u32;
+        // `len <= capacity <= 1 GiB`: fits the SQE's `u32`.
+        let len = self.len as u32;
         let offset = self.at.offset;
         sqe_fd!(self.at.fd, |fd| if self.fixed {
             opcode::ReadFixed::new(fd, ptr, len, self.buf.buf_index())
@@ -326,6 +343,7 @@ mod tests {
                 at: Target::new(fd(), 0),
                 buf: pool.get().unwrap(),
                 fixed,
+                len: 1,
             };
             let want = if want_fixed {
                 opcode::ReadFixed::CODE

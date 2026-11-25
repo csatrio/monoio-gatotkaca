@@ -28,6 +28,13 @@ impl File {
         ReadFixedFuture::new(Op::read_fixed(self.fd.clone(), buf, pos))
     }
 
+    /// Like [`read_fixed_at_op`](Self::read_fixed_at_op), reading at most `len` bytes (clamped
+    /// to the buffer's capacity) instead of up to the capacity.
+    #[inline]
+    pub fn read_fixed_at_len_op(&self, buf: FixedBuf, pos: u64, len: usize) -> ReadFixedFuture {
+        ReadFixedFuture::new(Op::read_fixed_len(self.fd.clone(), buf, pos, len))
+    }
+
     /// Write the bytes of a registered buffer at `pos` (`IORING_OP_WRITE_FIXED`). Takes a
     /// [`FixedBuf`] or a [`FrozenFixedBuf`](crate::uring::FrozenFixedBuf) (or a slice of
     /// one). May write fewer bytes than the buffer holds, like [`write_at`](Self::write_at).

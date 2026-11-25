@@ -113,6 +113,19 @@ async fn file_round_trip() {
     let (res, buf) = fut.await;
     assert_eq!(res.unwrap(), 4096);
     assert_eq!(&buf[100..], &data[..3996]);
+
+    // A length limit reads at most that many bytes (STIER-FIXED); one above the capacity is
+    // clamped to it, and the end of the file still shortens the read.
+    let (res, buf) = file.read_fixed_at_len_op(buf, 200, 1000).await;
+    assert_eq!(res.unwrap(), 1000);
+    assert_eq!(&buf[..], &data[100..1100]);
+    let (res, buf) = file.read_fixed_at_len_op(buf, 100, 1 << 20).await;
+    assert_eq!(res.unwrap(), 4096);
+    assert_eq!(&buf[..], &data[..]);
+    let (res, buf) = file.read_fixed_at_len_op(buf, 4100, 1000).await;
+    assert_eq!(res.unwrap(), 96);
+    assert_eq!(&buf[..], &data[4000..]);
+    drop(buf);
     file.close().await.unwrap();
 }
 
