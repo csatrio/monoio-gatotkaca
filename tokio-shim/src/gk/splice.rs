@@ -25,6 +25,7 @@ use std::task::{ready, Context, Poll};
 
 pub use monoio::net::splice_send::{
     probe_writable, PipePool, SpliceFd, SpliceFileTo, SpliceSink, PIPE_SIZE, POOL_MAX_IDLE,
+    POOL_MAX_IDLE_TOTAL,
 };
 
 use crate::fs::File;
@@ -63,8 +64,9 @@ impl SpliceSink for TcpStream {
     }
 
     fn poll_splice_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        // A zero-copy send (`gk::zc`) still in flight goes first: its bytes are queued before
-        // any spliced byte.
+        // Wait for a zero-copy send (`gk::zc`) still in flight, so that no splice runs next to
+        // it. Its bytes are then in the socket; a short one leaves the rest to the caller's
+        // retry, which must come before the transfer (finish earlier writes first).
         ready!(self.zc.poll_settled(cx));
         self.poll_write_ready(cx)
     }

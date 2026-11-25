@@ -885,6 +885,63 @@ fn slow_reader_blocking_socket() {
     slow_reader(AcceptFlags::EMPTY);
 }
 
+/// A direct-only socket (`accept_direct` with `SOCK_NONBLOCK`: no fd, only a fixed-file slot)
+/// behind a slow reader. The drain hits `EAGAIN`, and the sink must clear the readiness without
+/// an fd to probe (it once passed -1 to `BorrowedFd::borrow_raw`, which panics); the transfer
+/// then goes on after write readiness, and the data stays intact.
+#[test]
+fn slow_reader_eagain_direct_socket() {
+    const FILE_LEN: usize = (1 << 20) + 777;
+    let data = xorshift(SEED ^ 11, FILE_LEN);
+    let tmp = source(&data);
+    let mut rt = RuntimeBuilder::<IoUringDriver>::new()
+        .enable_timer()
+        .with_fixed_files(4)
+        .build()
+        .unwrap();
+    rt.block_on(async move {
+        PipePool::clear();
+        let file = File::open(tmp.path()).await.unwrap();
+        let mut rng = SEED ^ 0xd1ec7;
+        let len = (512 << 10) + 3;
+        let off = unaligned_offset(&mut rng, FILE_LEN as u64, len);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        // A direct-only socket takes no plain socket option: it inherits the listener's.
+        setsockopt_int(listener.as_raw_fd(), libc::SO_SNDBUF, 8 << 10);
+        let addr = listener.local_addr().unwrap();
+        let (go, gate) = mpsc::channel();
+        let read = reader(
+            Some(gate),
+            Some(8 << 10),
+            4096,
+            Some(Duration::from_micros(500)),
+        );
+        let peer = thread::spawn(move || read(addr));
+        let (tcp, _) = listener
+            .accept_direct_with(AcceptFlags::NONBLOCK)
+            .await
+            .unwrap();
+        assert!(tcp.is_direct() && tcp.as_raw_fd() == -1);
+        println!("eagain direct: seed {SEED:#x} offset {off} len {len}");
+        let mut sink = Counting::new(tcp);
+        let mut t = SpliceFileTo::new(&file, off, len);
+        assert!(drive(&mut t, &mut sink, |_, s| s.would_block > 0)
+            .await
+            .is_none());
+        go.send(()).unwrap();
+        drive(&mut t, &mut sink, never).await.unwrap().unwrap();
+        println!("eagain direct: {} EAGAIN in total", sink.would_block);
+        assert_eq!(PipePool::idle(), 1);
+        drop(sink);
+        let got = join(peer).await;
+        assert_bytes(
+            &got,
+            &data[off as usize..(off + len) as usize],
+            "eagain direct",
+        );
+    });
+}
+
 // ---- 6. the state machine ----
 
 /// `poll_send` through `poll_fn`: `sent`/`remaining` before, during and after; a poll after

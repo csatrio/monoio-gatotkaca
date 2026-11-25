@@ -21,18 +21,36 @@
 //!    The socket's own mode decides this (`SPLICE_F_NONBLOCK` only concerns the pipe). An engine
 //!    socket from a plain `accept`/`connect` is blocking: there a drain into a full socket waits
 //!    for space inside its io-wq worker and never returns `EAGAIN`. It is still correct (the
-//!    bytes arrive intact, and a dropped transfer cancels the splice, which interrupts the
-//!    worker), but every stalled transfer holds a worker; accept with
-//!    [`AcceptFlags::NONBLOCK`](crate::net::AcceptFlags::NONBLOCK) to avoid that.
+//!    bytes arrive intact), but every stalled transfer holds a worker, and a dropped transfer
+//!    frees it only with feature `async-cancel` (the cancel interrupts the worker); without it
+//!    the splice runs on until the peer reads or goes away, and keeps the socket open until
+//!    then. Accept with [`AcceptFlags::NONBLOCK`](crate::net::AcceptFlags::NONBLOCK) to avoid
+//!    that (the `tokio` shim does: its sockets are non-blocking and its engine has no
+//!    `async-cancel`, so a dropped splice there always ends on its own, quickly).
+//!
+//!    A socket that polls writable but keeps refusing the splice with `EAGAIN` (memory
+//!    pressure) makes the transfer retry at once, as the engine's other readiness writes do.
 //!
 //! # Pipes and cancellation
 //! A pipe goes back to the pool only after a transfer that completed: the pipe was drained to
 //! empty (the bytes moved add up and `FIONREAD` says 0) and no splice is in flight. On any error,
 //! or when the transfer is dropped part way, its content is unknown, so the pipe is closed
-//! instead. A dropped transfer drops its splice op in flight: the engine cancels it and keeps the
-//! op's own references to the file, the pipe and the socket open until its completion arrives, so
-//! no fd is closed (or reused) under the kernel. No user memory is ever handed to the kernel: the
-//! payload stays in page-cache pages the pipe references.
+//! instead. A dropped transfer drops its splice op in flight: the engine keeps the op's own
+//! references to the file, the pipe and the socket open until its completion arrives (and, with
+//! feature `async-cancel`, cancels it), so no fd is closed (or reused) under the kernel. No user
+//! memory is ever handed to the kernel: the payload stays in page-cache pages the pipe
+//! references.
+//!
+//! The pool keeps only pipes that got the full [`PIPE_SIZE`]: [`POOL_MAX_IDLE`] per thread and
+//! [`POOL_MAX_IDLE_TOTAL`] in the process, because idle pipes still count against the user's
+//! `pipe-user-pages-soft` (16384 pages by default, 64 such pipes for every process of the user);
+//! past that limit new pipes only get 2 slots (8 KiB), and those are closed after use instead of
+//! pooled.
+//!
+//! # The file
+//! The splice reads the page cache, so the bytes are those of the file as the kernel has it:
+//! writes still staged in this process (an owned-mode [`File`] not yet flushed) are not seen.
+//! An `O_DIRECT` file works, but the kernel then copies through a buffer of its own.
 //!
 //! # Cost
 //! Every `IORING_OP_SPLICE` runs in an io-wq worker (see
@@ -45,6 +63,7 @@ use std::{
     io,
     os::fd::{AsRawFd, BorrowedFd, IntoRawFd, OwnedFd},
     pin::Pin,
+    sync::atomic::{AtomicUsize, Ordering},
     task::{Context, Poll},
 };
 
@@ -62,13 +81,21 @@ use crate::{
 pub const PIPE_SIZE: usize = 1 << 20;
 
 /// Most idle pipes the pool of one thread keeps; a pipe returned to a full pool is closed.
-pub const POOL_MAX_IDLE: usize = 16;
+pub const POOL_MAX_IDLE: usize = 4;
+
+/// Most idle pipes all the pools of the process keep together (16 MiB of pipe pages).
+pub const POOL_MAX_IDLE_TOTAL: usize = 16;
+
+/// Idle pipes in all the pools of the process.
+static POOL_IDLE_TOTAL: AtomicUsize = AtomicUsize::new(0);
 
 /// A pipe of the pool: both ends and the capacity the kernel granted.
 struct PooledPipe {
     rx: Pipe,
     tx: Pipe,
     cap: u32,
+    /// `F_SETPIPE_SZ` granted [`PIPE_SIZE`]: only such pipes are pooled.
+    full: bool,
 }
 
 impl fmt::Debug for PooledPipe {
@@ -85,8 +112,10 @@ impl PooledPipe {
     fn new() -> io::Result<Self> {
         let (rx, tx) = new_pipe()?;
         // SAFETY: `fcntl(F_SETPIPE_SZ)` on an fd `tx` keeps open; it takes no pointer. Failing
-        // (EPERM above pipe-max-size, EBUSY) leaves the pipe as it is, which is fine.
-        unsafe { libc::fcntl(tx.as_raw_fd(), libc::F_SETPIPE_SZ, PIPE_SIZE as libc::c_int) };
+        // (EPERM above pipe-max-size or past pipe-user-pages-soft) leaves the pipe as it is,
+        // which works, only with smaller splices.
+        let set =
+            unsafe { libc::fcntl(tx.as_raw_fd(), libc::F_SETPIPE_SZ, PIPE_SIZE as libc::c_int) };
         // SAFETY: as above; `F_GETPIPE_SZ` only returns the capacity.
         let cap = unsafe { libc::fcntl(tx.as_raw_fd(), libc::F_GETPIPE_SZ) };
         if cap <= 0 {
@@ -96,6 +125,7 @@ impl PooledPipe {
             rx,
             tx,
             cap: cap as u32,
+            full: set >= 0 && cap as usize >= PIPE_SIZE,
         })
     }
 
@@ -112,27 +142,76 @@ impl PooledPipe {
     }
 }
 
+/// The idle pipes of one thread; their count is part of [`POOL_IDLE_TOTAL`] until they leave.
+struct LocalPool(Vec<PooledPipe>);
+
+impl LocalPool {
+    fn pop(&mut self) -> Option<PooledPipe> {
+        let p = self.0.pop()?;
+        POOL_IDLE_TOTAL.fetch_sub(1, Ordering::Relaxed);
+        Some(p)
+    }
+
+    /// Keep `pipe` if both bounds allow it, else hand it back (to be closed).
+    fn push(&mut self, pipe: PooledPipe) -> Option<PooledPipe> {
+        if self.0.len() >= POOL_MAX_IDLE {
+            return Some(pipe);
+        }
+        // Reserve one place of the process-wide bound (only a count: Relaxed is enough).
+        let mut n = POOL_IDLE_TOTAL.load(Ordering::Relaxed);
+        loop {
+            if n >= POOL_MAX_IDLE_TOTAL {
+                return Some(pipe);
+            }
+            match POOL_IDLE_TOTAL.compare_exchange_weak(
+                n,
+                n + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(now) => n = now,
+            }
+        }
+        self.0.push(pipe);
+        None
+    }
+
+    fn take_all(&mut self) -> Vec<PooledPipe> {
+        POOL_IDLE_TOTAL.fetch_sub(self.0.len(), Ordering::Relaxed);
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for LocalPool {
+    /// Thread exit: the pipes close, and leave the process-wide count.
+    fn drop(&mut self) {
+        drop(self.take_all());
+    }
+}
+
 thread_local! {
-    static POOL: RefCell<Vec<PooledPipe>> = const { RefCell::new(Vec::new()) };
+    static POOL: RefCell<LocalPool> = const { RefCell::new(LocalPool(Vec::new())) };
 }
 
 /// The pipes of the current thread (one pool per thread, so per core under the per-core
-/// launcher), bounded to [`POOL_MAX_IDLE`] idle pipes. A transfer takes one, or creates a fresh
-/// one (`pipe2(O_CLOEXEC)`, [`PIPE_SIZE`] best effort) when the pool is empty, and gives it back
-/// only drained (see the module docs).
+/// launcher), bounded to [`POOL_MAX_IDLE`] idle pipes per thread and [`POOL_MAX_IDLE_TOTAL`] per
+/// process. A transfer takes one, or creates a fresh one (`pipe2(O_CLOEXEC)`, [`PIPE_SIZE`] best
+/// effort) when the pool is empty, and gives it back only drained (see the module docs). The
+/// number of pipes in use is not bounded: each running transfer has its own.
 #[derive(Debug, Clone, Copy)]
 pub struct PipePool;
 
 impl PipePool {
     /// Idle pipes in the current thread's pool.
     pub fn idle() -> usize {
-        POOL.try_with(|p| p.borrow().len()).unwrap_or(0)
+        POOL.try_with(|p| p.borrow().0.len()).unwrap_or(0)
     }
 
     /// Close every idle pipe of the current thread's pool.
     pub fn clear() {
         let pipes = POOL
-            .try_with(|p| std::mem::take(&mut *p.borrow_mut()))
+            .try_with(|p| p.borrow_mut().take_all())
             .unwrap_or_default();
         drop(pipes);
     }
@@ -145,24 +224,17 @@ impl PipePool {
     }
 
     /// Give back a pipe that a completed transfer drained. Closed instead if anything is left
-    /// in it (it never should be: the count of the transfer says empty), if the check fails, or
-    /// if the pool is full or gone (thread exit).
+    /// in it (it never should be: the count of the transfer says empty), if the check fails, if
+    /// it is smaller than [`PIPE_SIZE`], or if a pool bound is reached or the pool is gone
+    /// (thread exit).
     fn put(pipe: PooledPipe) {
-        if !matches!(pipe.queued(), Ok(0)) {
+        if !pipe.full || !matches!(pipe.queued(), Ok(0)) {
             return;
         }
         let _ = POOL.try_with(move |p| {
-            // `pipe` is closed after the borrow if the pool is full: dropping a `Pipe` never
-            // reaches the pool again, but keep the drop outside the borrow anyway.
-            let rejected = {
-                let mut p = p.borrow_mut();
-                if p.len() < POOL_MAX_IDLE {
-                    p.push(pipe);
-                    None
-                } else {
-                    Some(pipe)
-                }
-            };
+            // A rejected pipe is closed after the borrow: dropping a `Pipe` never reaches the
+            // pool again, but keep the drop outside the borrow anyway.
+            let rejected = p.borrow_mut().push(pipe);
             drop(rejected);
         });
     }
@@ -264,7 +336,14 @@ impl SpliceSink for crate::net::TcpStream {
     fn splice_would_block(&mut self) {
         let fd = self.as_raw_fd();
         let _ = self.try_io(Interest::WRITABLE, || {
-            // SAFETY: `fd` is open while `self` lives, and the borrow ends with the call.
+            if fd < 0 {
+                // Direct-only (`accept_direct`): no fd to probe. Clearing is still safe: the
+                // poll the next wait arms reports the socket's current state.
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            // SAFETY: `fd` is not negative, so it is this stream's own socket fd, open while
+            // `self` lives (an fd of a stream is only closed when the stream is dropped); the
+            // borrow ends with the call.
             probe_writable(unsafe { BorrowedFd::borrow_raw(fd) })
         });
     }
@@ -290,8 +369,9 @@ impl<S: SpliceSink + ?Sized> SpliceSink for &mut S {
 
 /// One splice in flight, as a `Send` handle: the ring op (which is not `Send`) runs in a small
 /// task on the current runtime, as in `net/tcp/bytes_zc.rs` and the owned fs mode. Dropping the
-/// handle aborts that task: its op is dropped on the runtime's thread, so the driver cancels it
-/// and keeps the op's data (its own handles to both fds) until the completion arrives.
+/// handle aborts that task: its op is dropped on the runtime's thread, so the driver keeps the
+/// op's data (its own handles to both fds) until the completion arrives, and with feature
+/// `async-cancel` cancels it.
 struct SpliceOp(JoinHandle<io::Result<u32>>);
 
 impl SpliceOp {
@@ -597,15 +677,24 @@ mod tests {
         }
     }
 
-    /// Only empty pipes are kept, at most `POOL_MAX_IDLE` of them; `take` reuses before it
-    /// creates.
+    /// The pool tests share the process-wide idle count: one at a time.
+    static POOL_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A pipe that got the full `PIPE_SIZE` (the default limits grant it to a test process).
+    fn full_pipe() -> PooledPipe {
+        let p = PooledPipe::new().unwrap();
+        assert!(p.full, "F_SETPIPE_SZ {PIPE_SIZE} refused (cap {})", p.cap);
+        p
+    }
+
+    /// Only empty, full-size pipes are kept, at most `POOL_MAX_IDLE` of them; `take` reuses
+    /// before it creates.
     #[test]
     fn splice_pipe_pool_bounded_and_only_empty() {
+        let _serial = POOL_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         std::thread::spawn(|| {
             assert_eq!(PipePool::idle(), 0);
-            let pipes: Vec<_> = (0..POOL_MAX_IDLE + 3)
-                .map(|_| PooledPipe::new().unwrap())
-                .collect();
+            let pipes: Vec<_> = (0..POOL_MAX_IDLE + 3).map(|_| full_pipe()).collect();
             for p in pipes {
                 PipePool::put(p);
             }
@@ -613,15 +702,21 @@ mod tests {
 
             // A pipe with bytes in it is closed, not pooled.
             PipePool::clear();
-            let p = PooledPipe::new().unwrap();
+            let p = full_pipe();
             // SAFETY: writes 3 bytes from a valid buffer to the open write end.
             let w = unsafe { libc::write(p.tx.as_raw_fd(), b"abc".as_ptr().cast(), 3) };
             assert_eq!(w, 3);
             PipePool::put(p);
             assert_eq!(PipePool::idle(), 0);
 
+            // A pipe smaller than PIPE_SIZE (past pipe-user-pages-soft) is closed, not pooled.
+            let mut p = full_pipe();
+            p.full = false;
+            PipePool::put(p);
+            assert_eq!(PipePool::idle(), 0);
+
             // Reuse: the same pipe comes back out.
-            let p = PooledPipe::new().unwrap();
+            let p = full_pipe();
             let fd = p.rx.as_raw_fd();
             PipePool::put(p);
             assert_eq!(PipePool::take().unwrap().rx.as_raw_fd(), fd);
@@ -629,5 +724,41 @@ mod tests {
         })
         .join()
         .unwrap();
+        assert_eq!(POOL_IDLE_TOTAL.load(Ordering::Relaxed), 0);
+    }
+
+    /// All the threads' pools together keep at most `POOL_MAX_IDLE_TOTAL` pipes, and a thread
+    /// that exits gives its share back.
+    #[test]
+    fn splice_pipe_pool_process_bound() {
+        let _serial = POOL_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let threads = POOL_MAX_IDLE_TOTAL / POOL_MAX_IDLE + 2;
+        let (kept_tx, kept_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let go_rx = std::sync::Arc::new(std::sync::Mutex::new(go_rx));
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                let kept_tx = kept_tx.clone();
+                let go_rx = go_rx.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..POOL_MAX_IDLE {
+                        PipePool::put(full_pipe());
+                    }
+                    kept_tx.send(PipePool::idle()).unwrap();
+                    // Keep the pool until every thread has filled its own.
+                    let _ = go_rx.lock().unwrap().recv();
+                })
+            })
+            .collect();
+        let kept: usize = (0..threads).map(|_| kept_rx.recv().unwrap()).sum();
+        assert_eq!(kept, POOL_MAX_IDLE_TOTAL);
+        assert_eq!(POOL_IDLE_TOTAL.load(Ordering::Relaxed), POOL_MAX_IDLE_TOTAL);
+        for _ in 0..threads {
+            go_tx.send(()).unwrap();
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(POOL_IDLE_TOTAL.load(Ordering::Relaxed), 0);
     }
 }
