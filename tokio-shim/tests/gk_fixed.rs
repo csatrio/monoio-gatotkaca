@@ -1006,3 +1006,69 @@ fn short_writev_runs_count_against_the_entry() {
         assert!(ok, "pool {:?}, zc base {base:?} now {:?}", pool(), zc());
     });
 }
+
+/// 16. #1497 (review): a `write_all` of a lent chunk is dropped with its `SEND_ZC` recorded in
+///     flight, the chunk is dropped and its buffer goes back to the pool (the notification
+///     came; the registry holds no clone). The next read gets that buffer, so its chunk lies at
+///     the same address. Lent and written, it is other bytes than the recorded send's: the write
+///     fails instead of reporting the earlier send's count for it, nothing is resubmitted, and
+///     the peer gets only bytes of the first chunk.
+#[test]
+fn reused_buffer_is_not_the_retried_write() {
+    run(async {
+        let data = pattern(64 * KIB, 18);
+        let (_t, file) = file_with("reuse", &data).await;
+        let (mut s, peer) = pair();
+        let rx = read_to_eof_on_thread(peer, Duration::ZERO);
+        let lender = s.zc_lender();
+        let half = 32 * KIB;
+        let a = read_fixed(&file, &data, half, 0).await;
+        let a_ptr = a.as_ptr() as usize;
+        assert!(lender.lend_fixed(&a));
+        let base = zc();
+
+        {
+            let mut fut = Box::pin(s.write_all(&a));
+            let p = poll_once(|cx| fut.as_mut().poll(cx)).await;
+            assert!(p.is_pending(), "write_all of a lent chunk: {p:?}");
+            assert_eq!(zc().sends, base.sends + 1);
+            // Dropped with the send recorded in the stream.
+        }
+        drop(a);
+        let ok = wait_until(Duration::from_secs(5), || {
+            zc().notifs == base.notifs + 1 && in_use() == 0
+        })
+        .await;
+        assert!(ok, "pool {:?}, zc base {base:?} now {:?}", pool(), zc());
+
+        let b = read_fixed(&file, &data, half, half).await;
+        assert_eq!(
+            b.as_ptr() as usize,
+            a_ptr,
+            "precondition: the pool hands out the buffer given back last"
+        );
+        assert!(lender.lend_fixed(&b));
+        let r = tokio::time::timeout(Duration::from_secs(10), s.write_all(&b))
+            .await
+            .expect("write_all timed out");
+        assert!(
+            r.is_err(),
+            "the new chunk at the reused address was taken for the earlier send: {r:?}"
+        );
+        assert_eq!(zc().sends, base.sends + 1, "a send was resubmitted");
+        // The earlier send's count was not charged to the new chunk's entry: it is still lent
+        // and unused.
+        assert!(
+            lender.unlend(b.bytes()),
+            "the new chunk's entry was charged with the earlier send"
+        );
+        drop(b);
+
+        let got = finish(s, rx).await;
+        assert!(
+            !got.is_empty() && got.len() <= half && got[..] == data[..got.len()],
+            "peer data is not a prefix of the first chunk ({} bytes)",
+            got.len()
+        );
+    });
+}

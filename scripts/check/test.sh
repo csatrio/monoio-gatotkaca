@@ -12,7 +12,7 @@ gk_kernel_requirements || exit 1
 # file into a silent "0 passed".
 GK_SHIM_SMOKE_MIN="${GK_SHIM_SMOKE_MIN:-8}"
 # The same for the shim's net tests: "<file>:<tests it has>" (update when a file gains tests).
-GK_SHIM_NET_MIN="${GK_SHIM_NET_MIN:-tcp_stream:8 tcp_split:1 tcp_into_split:3 udp:29 uds_stream:10 net_send_sync:1 net_shim:5 gk_ktls:4 gk_splice:11 gk_splice_ktls:3 gk_udp_zc:7 gk_zc:22 gk_fixed:16}"
+GK_SHIM_NET_MIN="${GK_SHIM_NET_MIN:-tcp_stream:8 tcp_split:1 tcp_into_split:3 udp:29 uds_stream:10 net_send_sync:1 net_shim:5 gk_ktls:4 gk_splice:11 gk_splice_ktls:3 gk_udp_zc:7 gk_zc:22 gk_fixed:17}"
 # And its fs tests (tokio's ported ones and tests/fs_shim.rs).
 GK_SHIM_FS_MIN="${GK_SHIM_FS_MIN:-fs_file:21 fs_dir:7 fs_link:5 fs_open_options:8 fs_copy:2 fs_canonicalize_dir:1 fs_try_exists:1 fs_remove_dir_all:1 fs_remove_file:1 fs_rename:1 fs_write:1 fs_shim:10}"
 # The same for the shim's signal tests (one binary each: signal handlers are process-wide).
