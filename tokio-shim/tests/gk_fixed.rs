@@ -435,9 +435,10 @@ fn buffer_held_until_notification_after_drop() {
     });
 }
 
-/// 4. I2, the registry as a holder: a lent chunk withdrawn with `unlend(fb.bytes())` goes back
-///    when its `FixedBytes` is dropped; one lent and not withdrawn stays out of the pool after its
-///    `FixedBytes` is dropped (the registry entry holds it) until the stream is dropped.
+/// 4. I2, the registry is no holder: a lent chunk withdrawn with `unlend(fb.bytes())` goes back
+///    when its `FixedBytes` is dropped; one lent, never written and not withdrawn goes back as
+///    soon as its `FixedBytes` is dropped too, with the stream (and the lender) still alive: the
+///    registry keeps only a weak handle (#1497).
 #[test]
 fn unlend_without_write_returns_the_buffer() {
     run(async {
@@ -456,17 +457,18 @@ fn unlend_without_write_returns_the_buffer() {
 
         let fb = read_fixed(&file, &data, 32 * KIB, 1000).await;
         assert!(lender.lend_fixed(&fb));
+        assert_eq!(in_use(), 1);
         drop(fb);
-        let base = zc();
-        held_for(Duration::from_millis(100), 1, base, "lent, not unlent").await;
-        drop(s);
-        let ok = wait_until(Duration::from_secs(5), || in_use() == 0).await;
-        assert!(
-            ok,
-            "the stream is gone, the buffer is not back: {:?}",
+        assert_eq!(
+            in_use(),
+            0,
+            "a lent, never written chunk kept its buffer while the stream lives: {:?}",
             pool()
         );
+        assert!(lender.is_alive(), "the stream is still alive");
+        drop(s);
         assert!(!lender.is_alive());
+        assert_eq!(in_use(), 0);
     });
 }
 
@@ -728,5 +730,279 @@ fn eof_and_short_reads() {
         assert!(fb[..] == big[7..7 + len], "long read bytes differ");
         drop(fb);
         assert_eq!(in_use(), 0, "{:?}", pool());
+    });
+}
+
+/// 11. #1497, an HTTP/2 stream reset mid-chunk: a lent 64 KiB chunk of which only the first
+///     16 KiB were written (one `SEND_ZC`), then its `FixedBytes` dropped (h2 drops the rest of
+///     the DATA), the stream alive and idle: with a reading peer the buffer goes back to the pool
+///     once the notification came, while the stream still lives. The peer gets exactly 16 KiB.
+#[test]
+fn reset_mid_chunk_returns_the_buffer() {
+    run(async {
+        let data = pattern(64 * KIB, 13);
+        let (_t, file) = file_with("reset", &data).await;
+        let (mut s, peer) = pair();
+        let rx = read_to_eof_on_thread(peer, Duration::ZERO);
+        let fb = read_fixed(&file, &data, data.len(), 0).await;
+        assert_eq!(fb.len(), 64 * KIB);
+        let lender = s.zc_lender();
+        assert!(lender.lend_fixed(&fb));
+        let base = zc();
+
+        let part = 16 * KIB;
+        write_all(&mut s, &fb[..part]).await;
+        assert_eq!(zc().sends, base.sends + 1, "the first 16 KiB went plain");
+        drop(fb);
+        let ok = wait_until(Duration::from_secs(5), || {
+            zc().notifs == base.notifs + 1 && in_use() == 0
+        })
+        .await;
+        assert!(
+            ok,
+            "reset mid-chunk, stream alive: pool {:?}, zc base {base:?} now {:?}",
+            pool(),
+            zc()
+        );
+        assert!(lender.is_alive(), "the stream is still alive");
+
+        let got = finish(s, rx).await;
+        assert!(
+            got[..] == data[..part],
+            "peer data differs ({} bytes)",
+            got.len()
+        );
+        assert_eq!(zc().sends, base.sends + 1);
+    });
+}
+
+/// 12. #1497 with a slow peer: as 11, but the peer does not read yet. After the reset (the
+///     `FixedBytes` dropped) the buffer stays out of the pool while the notification of the
+///     16 KiB send is pending (sampled for 300 ms); once the peer reads, the notification puts it
+///     back with the stream still alive and idle. The peer gets exactly 16 KiB.
+#[test]
+fn reset_mid_chunk_slow_peer_held_until_notification() {
+    run(async {
+        let data = pattern(64 * KIB, 14);
+        let (_t, file) = file_with("reset-slow", &data).await;
+        let (mut s, peer) = slow_pair();
+        let fb = read_fixed(&file, &data, data.len(), 0).await;
+        let lender = s.zc_lender();
+        assert!(lender.lend_fixed(&fb));
+        let base = zc();
+
+        let part = 16 * KIB;
+        write_all(&mut s, &fb[..part]).await;
+        assert_eq!(zc().sends, base.sends + 1, "the first 16 KiB went plain");
+        drop(fb);
+        held_for(
+            Duration::from_millis(300),
+            1,
+            base,
+            "reset mid-chunk, send pending",
+        )
+        .await;
+
+        let rx = read_to_eof_on_thread(peer, Duration::ZERO);
+        let ok = wait_until(Duration::from_secs(5), || {
+            zc().notifs == base.notifs + 1 && in_use() == 0
+        })
+        .await;
+        assert!(
+            ok,
+            "after the peer read, stream alive: pool {:?}, zc base {base:?} now {:?}",
+            pool(),
+            zc()
+        );
+        assert!(lender.is_alive(), "the stream is still alive");
+
+        let got = finish(s, rx).await;
+        assert!(
+            got[..] == data[..part],
+            "peer data differs ({} bytes)",
+            got.len()
+        );
+    });
+}
+
+/// 13. #1497, a 1-byte tail copied: a 65,536-byte chunk (a whole pool buffer) lent and written as
+///     DATA-frame slices against the default 65,535-byte h2 window: [0..65_535) in slices of
+///     16,384 bytes (the last 16,383), each a `SEND_ZC`; the last byte goes out as a copy (an
+///     iovec outside the lent buffer, as h2-zc copies a tail shorter than 256 B). The chunk is
+///     then dropped with the stream alive: the buffer goes back once the notifications came,
+///     although its entry never saw its last byte. Bytes exact.
+#[test]
+fn copied_tail_returns_the_buffer() {
+    run(async {
+        const LEN: usize = 65_536;
+        let data = pattern(LEN, 15);
+        let (_t, file) = file_with("tail", &data).await;
+        let (mut s, peer) = pair();
+        let rx = read_to_eof_on_thread(peer, Duration::ZERO);
+        let fb = read_fixed(&file, &data, LEN, 0).await;
+        assert_eq!(fb.len(), LEN);
+        let lender = s.zc_lender();
+        assert!(lender.lend_fixed(&fb));
+        let base = zc();
+
+        let frame = 16 * KIB;
+        let window = LEN - 1;
+        let mut a = 0;
+        let mut frames = 0u64;
+        while a < window {
+            let b = (a + frame).min(window);
+            write_all(&mut s, &fb[a..b]).await;
+            frames += 1;
+            assert_eq!(
+                zc().sends,
+                base.sends + frames,
+                "the slice [{a}..{b}) did not go out with one SEND_ZC"
+            );
+            a = b;
+        }
+        assert_eq!(frames, 4);
+        let tail = [fb[window]];
+        write_all(&mut s, &tail).await;
+        assert_eq!(
+            zc().sends,
+            base.sends + frames,
+            "the copied tail went zero-copy"
+        );
+        drop(fb);
+        let ok = wait_until(Duration::from_secs(5), || {
+            zc().notifs == base.notifs + frames && in_use() == 0
+        })
+        .await;
+        assert!(
+            ok,
+            "tail copied, stream alive: pool {:?}, zc base {base:?} now {:?}",
+            pool(),
+            zc()
+        );
+        assert!(lender.is_alive(), "the stream is still alive");
+
+        let got = finish(s, rx).await;
+        assert!(
+            got == data,
+            "peer data differs ({} bytes, want {LEN})",
+            got.len()
+        );
+    });
+}
+
+/// 14. #1497, the pool does not run dry: on 4 live streams (reading peers), 8 rounds per stream
+///     of a 64 KiB chunk read, lent, its first 16 KiB written and the chunk dropped (a reset):
+///     32 chunks, the whole default pool, none evicted from its stream's registry (8 per
+///     stream). With all 4 streams alive and idle every buffer goes back once the notifications
+///     came, and the next read is registered again. Bytes exact on every stream.
+#[test]
+fn resets_on_live_streams_do_not_drain_the_pool() {
+    run(async {
+        const STREAMS: usize = 4;
+        const ROUNDS: usize = 8;
+        let data = pattern(64 * KIB, 16);
+        let (_t, file) = file_with("drain", &data).await;
+        let mut streams = Vec::new();
+        for _ in 0..STREAMS {
+            let (s, peer) = pair();
+            let rx = read_to_eof_on_thread(peer, Duration::ZERO);
+            let lender = s.zc_lender();
+            streams.push((s, rx, lender));
+        }
+        let base = zc();
+        let part = 16 * KIB;
+
+        let mut sends = 0u64;
+        for round in 0..ROUNDS {
+            for (i, (s, _, lender)) in streams.iter_mut().enumerate() {
+                let fb = read_fixed(&file, &data, data.len(), 0).await;
+                assert!(lender.lend_fixed(&fb), "stream {i}, round {round}");
+                write_all(s, &fb[..part]).await;
+                sends += 1;
+                assert_eq!(
+                    zc().sends,
+                    base.sends + sends,
+                    "stream {i}, round {round}: the first 16 KiB went plain"
+                );
+                drop(fb);
+            }
+        }
+        assert_eq!(sends, (STREAMS * ROUNDS) as u64);
+        let cap = pool().capacity;
+        assert_eq!(cap, STREAMS * ROUNDS, "the default pool: {:?}", pool());
+
+        let ok = wait_until(Duration::from_secs(5), || {
+            zc().notifs == base.notifs + sends && in_use() == 0
+        })
+        .await;
+        let next = read(&file, 4 * KIB, 0).await;
+        assert!(
+            next.is_fixed(),
+            "after {sends} resets on live streams the pool ran dry: {next:?}, pool {:?}",
+            pool()
+        );
+        assert!(
+            ok,
+            "streams alive and idle: pool {:?}, zc base {base:?} now {:?}",
+            pool(),
+            zc()
+        );
+        drop(next);
+        for (i, (s, rx, lender)) in streams.into_iter().enumerate() {
+            assert!(lender.is_alive(), "stream {i} is still alive");
+            let got = finish(s, rx).await;
+            assert_eq!(got.len(), ROUNDS * part, "stream {i}");
+            for (r, c) in got.chunks(part).enumerate() {
+                assert!(
+                    c == &data[..part],
+                    "stream {i}, round {r}: peer data differs"
+                );
+            }
+        }
+    });
+}
+
+/// 15. #1497, short runs count: a lent 4096-byte chunk; [96..4096) goes out with one `SEND_ZC`,
+///     then [0..96) (shorter than `FIXED_ZC_MIN_LEN`, not at the end) through `writev` from the
+///     lent memory, which counts against the entry: all its bytes were sent, so it left the
+///     registry and a further write of [0..1024) of it goes plain. Bytes exact, in order.
+#[test]
+fn short_writev_runs_count_against_the_entry() {
+    run(async {
+        let data = pattern(4096, 17);
+        let (_t, file) = file_with("short", &data).await;
+        let (mut s, peer) = pair();
+        let rx = read_to_eof_on_thread(peer, Duration::ZERO);
+        let fb = read_fixed(&file, &data, data.len(), 0).await;
+        assert_eq!(fb.len(), 4096);
+        assert!(s.zc_lender().lend_fixed(&fb));
+        let base = zc();
+
+        let short = 96;
+        assert!(short < FIXED_ZC_MIN_LEN);
+        let mut want = Vec::new();
+        write_all(&mut s, &fb[short..]).await;
+        want.extend_from_slice(&data[short..]);
+        assert_eq!(zc().sends, base.sends + 1, "[{short}..4096) went plain");
+        write_all(&mut s, &fb[..short]).await;
+        want.extend_from_slice(&data[..short]);
+        assert_eq!(zc().sends, base.sends + 1, "a short run went zero-copy");
+
+        write_all(&mut s, &fb[..1024]).await;
+        want.extend_from_slice(&data[..1024]);
+        assert_eq!(
+            zc().sends,
+            base.sends + 1,
+            "the entry is still lent after all its bytes were sent (the short run not counted)"
+        );
+
+        let got = finish(s, rx).await;
+        assert!(got == want, "peer data differs ({} bytes)", got.len());
+        drop(fb);
+        let ok = wait_until(Duration::from_secs(5), || {
+            in_use() == 0 && zc().notifs == base.notifs + 1
+        })
+        .await;
+        assert!(ok, "pool {:?}, zc base {base:?} now {:?}", pool(), zc());
     });
 }
