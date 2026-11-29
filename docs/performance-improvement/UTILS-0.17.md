@@ -163,9 +163,56 @@ Checks on the FIFO tree:
   `thread_per_core` and `macro_multi_thread` all pass. `msg_ring` fails the same 3 tests as `base` on this 6.8 kernel.
 - **Not run:** the full `scripts/check.sh` (needs Linux 6.13+ and nightly miri).
 
+## Confirmation: the pacing spin is the cost
+
+To check that the pacing spin, not the queue order, made `lifo` slow, a third variant `nopace` ran 0.17's `lifo`
+with the spin patched out of a scratch copy of utils: `pace.spin()` became `pace.reset()` in
+`GkReceiver::poll`, wired in through `[patch.crates-io]` in the scratch bench only. Three rotating rounds, same VM
+(M wakes/s, best per round; median):
+
+| Waking threads | lifo (0.17) | FIFO (shipped) | lifo, no pacing |
+|---|---|---|---|
+| 256 tasks, 1 | 19.5 | **24.1** | 22.4 |
+| 256 tasks, 2 | 19.6 | 20.9 | 20.9 |
+| 256 tasks, 4 | 10.1 | 12.3 | **12.5** |
+| 256 tasks, 6 | 7.8 | 6.9 | **9.2** |
+| 256 tasks, 7 | 7.5 | 7.0 | **7.8** |
+| 16 tasks, 1 | 8.8 | 10.5 | 10.5 |
+| 16 tasks, 2 | 10.6 | 11.0 | **11.5** |
+| 16 tasks, 4 | 4.7 | 5.5 | **6.0** |
+| 16 tasks, 6 | 3.3 | **4.1** | 3.9 |
+| 16 tasks, 7 | 3.0 | 3.7 | **4.2** |
+
+- **The spin was the cost.** Without it, `lifo` matches FIFO with 1–4 waking threads.
+- **What `lifo` itself is worth.** With 6–7 threads and long batches, skipping the reverse is worth 12–33% over FIFO
+  (9.2 against 6.9 at 6 threads); the spin took most of that away again.
+- **FIFO trails the shipped `lifo` only in those two long-batch rows** (−6 to −12%). With short batches it is ahead
+  even at 7 threads (+23%).
+
+Fan-in from a shared pool (`blocking_bench`, `Ring` pool of 8 threads; median of 3):
+
+| Runtimes | Measure | lifo (0.17) | FIFO | lifo, no pacing |
+|---|---|---|---|---|
+| 4 | jobs/s (M) | 7.35 | 8.62 | 9.50 |
+| 4 | submit ns | 211 | 188 | 193 |
+| 8 | round trip hot p50 / p99 (µs) | 36.6 / 122.3 | 32.8 / 106.9 | 32.8 / 105.8 |
+| 8 | submit ns | 163 | 146 | 176 |
+
+`compat_bench` remote spawns are unchanged in all three: 24.9 µs per round trip, 150–162 ns per batched spawn.
+
+Idle round trip p99 with 1 runtime was 116 µs for `lifo` against 132 (FIFO) and 135 (no pacing), at the same p50
+(about 100 µs). In the earlier three-variant run the same cell was 108.5 against 109.2, so this reads as VM noise;
+repeat it on bare metal.
+
+**Decision.** FIFO stays: it is the best setting utils 0.17 offers, and it loses only with 6–7 threads waking one
+runtime with long batches. The end state is `lifo` without pacing, which needs a switch in utils (for example
+`GkTreiberChannelConfig::with_lifo_pacing(false)`); with it, the waker queue goes back to `with_lifo(true)` and
+pacing off.
+
 ## Not done
 
 - **Bare-metal confirmation.** The VM mixes performance and efficiency cores, and its wake floor (13 µs) hides the
   channel's share of latency. Repeat `lfq_bench --only chan,wake` on the Ryzen (or any 6.13+ host).
-- **A hybrid for many waking threads.** If 7+ threads waking one runtime becomes a real workload, `lifo` without the
-  pacing spin would be the shape to ask utils for, e.g. a config flag that disables pacing.
+- **`lifo` without pacing.** Measured above as the best setting for the waker queue: as fast as FIFO with 1–4 waking
+  threads and faster with 6–7. It needs a utils config switch to disable pacing; then set `with_lifo(true)` with
+  pacing off in `driver/thread.rs`.
