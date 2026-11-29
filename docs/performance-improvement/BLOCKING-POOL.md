@@ -82,7 +82,8 @@ the runtime once. This measures the remote-waker queue with many registered send
 | Ring (256 threads) | 9.3 / 14.1, 7.8 / 12.5 | 9.4 / 14.2, 10.5 / 14.8 | 47.6 / 100.5, 36.5 / 133.2 |
 | Mpmc (151 / 161 threads) | 9.4 / 13.8, 9.3 / 14.8 | 9.5 / 13.7, 10.0 / 14.2 | 38.9 / 168.8, 45.0 / 243.0 |
 
-Mpmc grew to fewer threads: a reaped chain of blocked jobs is spread by rescues rather than by one wake per job.
+Mpmc grew to fewer threads: a reaped chain of blocked jobs is spread by rescues rather than by one wake per job. This
+is slower growth, not a smaller need: see "Thread growth: Ring against Mpmc" below.
 
 ## Mpmc job nodes: Box, shared arena, per-lane recycling
 
@@ -190,6 +191,105 @@ Round-trip p50/p99, hot and idle, are the same in all three variants (ring at 1 
 Best-of-5 for 0.17 ranges from 18 to 66 M/s: at that rate a round that lands well on the two CPUs is a different
 regime. Foreign wakes into 256 parked tasks (`wake`): 0.17 is unchanged against 0.15 (17.6–19.7 M/s from 1 thread,
 7.3–9.7 from 4). tokio's current-thread runtime manages 10.8–11.2 and 6.9–7.8.
+
+## Thread growth: Ring against Mpmc (2026-11-30)
+
+The grown-pool runs above always left Mpmc with fewer threads: 151–161 on the Ryzen, 113–177 on the VM, against 256
+for Ring. That looked like a saving, so this measures what the growth phase costs.
+
+**Benchmark** (`blocking_bench` `grow` section, scratch). A fresh elastic pool: `core_threads(1)`, `max_threads(256)`,
+`keep_alive` 60 s, so the thread count at the end is the peak. One runtime submits n jobs at once, each sleeping 5,
+20 or 100 ms. The run reports:
+- the wall time until all jobs are done;
+- how long after the submission began each job started (p50 / max);
+- the pool's threads.
+
+The ideal wall time is one job length. Setup: colima VM, Apple M3 host, **8 vCPUs** (4 performance + 4 efficiency
+cores), 3 GiB, Linux 6.8, release build, commit f9233e0, 3 rounds (ranges are over the rounds).
+
+| Jobs | Queue | Wall ms | Start p50 ms | Start max ms | Threads |
+|---|---|---|---|---|---|
+| 32 × 20 ms | Ring | 21.1–21.2 | 0.53–0.58 | 0.98–1.06 | 33 |
+| 32 × 20 ms | Mpmc | 25.2–25.5 | 2.5–2.6 | 4.9–5.2 | 33 |
+| 128 × 20 ms | Ring | 23.8–24.2 | 1.9–2.1 | 3.7–4.1 | 129 |
+| 128 × 20 ms | Mpmc | 41.2–41.4 | 10.4–10.7 | 20.8–21.2 | 123–125 |
+| 256 × 20 ms | Ring | 27.9–28.3 | 4.2 | 7.8–8.2 | 256 |
+| 256 × 20 ms | Mpmc | 58.3–61.4 | 20.7–21.6 | 38.2–41.3 | 132–151 |
+| 128 × 5 ms | Ring | 9.0–9.9 | 1.9–2.6 | 3.9–4.9 | 129 |
+| 128 × 5 ms | Mpmc | 24.7–25.3 | 9.9–10.4 | 19.4–20.1 | 37–38 |
+| 256 × 5 ms | Ring | 11.3–11.4 | 3.6–3.8 | 6.2–6.3 | 211–216 |
+| 256 × 5 ms | Mpmc | 42.8–44.4 | 18.3–20.3 | 37.6–39.3 | 39–49 |
+| 128 × 100 ms | Ring | 108.9–109.3 | 4.5–5.0 | 8.7–9.0 | 129 |
+| 128 × 100 ms | Mpmc | 125.4–127.0 | 13.5–14.2 | 25.3–26.9 | 129 |
+| 256 × 100 ms | Ring | 111.3–117.6 | 5.9–9.2 | 11.2–17.4 | 256 |
+| 256 × 100 ms | Mpmc | 144.6–147.5 | 23.4–25.5 | 44.6–47.3 | 256 |
+
+The 2-vCPU VM, 2 rounds each, showed the same shape, with growth about half as fast. 256 × 20 ms: Ring 31–35 ms and
+256 threads, Mpmc 66–70 ms and 118–123 threads. 256 × 5 ms: Ring 13.3–13.5 ms and 186–189 threads, Mpmc 47–49 ms and
+35 threads.
+
+**What it shows.**
+- **Mpmc does not need fewer threads; it adds them more slowly.** Ring wakes or starts a worker for every blocked job.
+  On 8 vCPUs it reached 256 threads within about 8–17 ms, roughly 0.05 ms per thread.
+- **How Mpmc grows.** A worker reaps a whole lane and parks the rest of it in a chain slot. Further workers join only
+  by rescuing a chain that has not moved for `rescue_after` (50 µs, plus timer slack and thread start). That is about
+  0.17 ms per thread on 8 vCPUs and 0.4 ms on 2.
+- **Why the count stops short.** Growth ends as soon as the first jobs finish and their threads take the waiting ones.
+  So Mpmc's final count is about the number of jobs that started within one job length. With 100 ms jobs it reaches
+  256 like Ring; with 5 ms jobs it stops at 37–49.
+- **The fewer threads are paid for in latency.** The latest job starts 5× later than with Ring (38–41 against 8 ms at
+  256 × 20 ms), and the burst takes 2.1× (20 ms jobs) to 3.8× (5 ms jobs) as long. With fewer jobs than threads
+  (32 jobs) both queues reach the same 33 threads, and Mpmc still starts each job 2–5 ms late.
+- **To bound threads, cap them.** If the thread count is what matters, `max_threads` limits it directly, with either
+  queue and without the rescue delay.
+
+**Ring against Mpmc on 8 vCPUs** (`blocking_bench`, fixed pool of 8 threads, 3 rounds). With 4 and 8 runtimes these
+are 4 and 8 runtime threads next to the 8 pool threads on 8 vCPUs:
+
+| Measure | Ring | Mpmc | tokio pool |
+|---|---|---|---|
+| Submit ns, 1 / 4 / 8 runtimes | 108–142 / 162–267 / 125–228 | 72–192 / 132–188 / 79–124 | 1,881–2,487 / 1,588–1,739 / 3,067–3,181 |
+| Jobs/s, 1 runtime | 4.1–6.7 M | 3.3–5.6 M | 0.38–0.52 M |
+| Jobs/s, 4 runtimes | 3.9–8.7 M | 5.0–5.6 M | 1.60–1.66 M |
+| Jobs/s, 8 runtimes | 9.3–11.7 M | 7.5–7.6 M (one round 20.5 M) | 1.82–1.86 M |
+| Hot round trip p99, 8 runtimes (µs) | 93–109 | 99–107 | 278–284 |
+| 400 × 1 ms jobs from 4 runtimes (ms) | 60.5–61.4 | 64.9–68.0 | 57.7–61.5 |
+| A 20 ms job, then 200 empty ones (ms) | 0.06–0.37 | 0.26–0.45 | 0.36–0.80 |
+| Round trip while another runtime floods, p50 / p99 (µs) | 105 / 371–1,235 | 41–65 / 176–572 | 105–109 / 50,532–52,055 |
+| Threads after the 256-job grow test | 256 | 130–153 | — |
+
+- **Throughput.** The Ryzen's Mpmc lead at 4 and 8 runtimes (about +30%) does not repeat here. Ring is ahead at 8
+  runtimes in two of three rounds.
+- **Flood tail.** Mpmc keeps the better tail under a flood in two of three rounds; in the third, Ring's p99 was lower.
+- **Blocking jobs.** Ring stays ahead on 1 ms jobs (6–10%) and on the blocked head.
+
+**Decision: Ring stays the default.** The pool exists for blocking work (file ops without an opcode, `fsync`, DNS,
+`set_len`), i.e. jobs that hold a thread for milliseconds. That is where Mpmc's rescue-paced growth costs 2–4× in
+burst time, and where Ring's one-job claim keeps a blocked job from holding others. Mpmc's advantages:
+- cheaper submits from several runtimes;
+- a better p50, and usually a better p99, for one runtime while another floods.
+
+Both matter for floods of very short jobs, which are better kept off the blocking pool. Mpmc stays as the opt-in
+for that shape. A smaller thread count is not a reason to choose it: use `max_threads`.
+
+**Suggestions (not done):**
+- **Mpmc: wake on chain publish.** A worker that reaps a lane of more than one job and parks the rest in a chain slot
+  could wake one sleeper (or start a thread) at once, instead of leaving the chain until a rescue after
+  `rescue_after`. Growth would then follow the blocked jobs, as Ring's does, and the 2–4× burst cost and late starts
+  should mostly go. To check: the `grow` table above, plus the empty-job throughput, which a wake per chain must not
+  give back.
+- **Ring: steadier flood tail.** Ring's p99 under another runtime's flood moved from 371 to 1,235 µs between rounds,
+  against Mpmc's 176–572. The likely cause is the order in which workers scan the lanes (the flooding lane is found
+  first). Starting each worker's scan at a rotating lane would give every runtime an equal chance at the next free
+  thread. Measure with `fairness`, and check that strict FIFO per runtime still holds.
+- **Measure on bare metal.** The 8-vCPU VM mixes performance and efficiency cores. Repeat `grow` and the 8-runtime
+  rows on the Ryzen before deciding anything from the throughput rows.
+
+**Changes in this round:**
+- Docs only: this section; the note on the grown-pool result above; one sentence on thread growth in `AGENTS.md`.
+  No pool code changed.
+- The `grow` section (and its `GK_GROW_MS` job length) was added to the scratch `blocking_bench` used for these runs.
+  Like the rest of that benchmark since 00e913f, it is not in the tree.
 
 ## Correctness checks
 
