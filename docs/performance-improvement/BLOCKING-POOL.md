@@ -6,7 +6,7 @@ chosen with `DefaultThreadPool::builder().queue(..)`:
 - **`BlockingQueue::Ring`** (default): one ring per runtime, adapted from tokio's local run queue. The runtime pushes
   with a slot write and a `Release` store. Workers take one job at a time with tokio's two-step claim. A full ring
   spills into a locked overflow. A spill counter keeps each runtime's jobs in strict FIFO order.
-- **`BlockingQueue::Mpmc`**: `GkTreiberMpmc` from `adaptif-gatotkaca-utils` 0.15. One Treiber stack per runtime; a
+- **`BlockingQueue::Mpmc`**: `GkTreiberMpmc` from `adaptif-gatotkaca-utils` (0.15, now 0.17). One Treiber stack per runtime; a
   worker reaps a whole stack and shares the rest of it in a chain slot. An idle worker takes over a chain whose
   worker has not moved for `rescue_after` (50 µs). Job nodes are recycled per lane.
 
@@ -119,6 +119,77 @@ slack of the poller's timed park (Linux default 50 µs). Wall time for 400 jobs 
 - **Ideas for `GkTreiberMpmc`:**
   - Split a stalled chain on rescue (take half) instead of moving all of it.
   - A smaller default `rescue_after`.
+
+## utils 0.17: fence handshake, and against tokio (2026-11-29)
+
+`adaptif-gatotkaca-utils` 0.17 makes a `GkTreiberChannel` send one `Release` compare-and-swap. Only the send that
+finds the receiver asleep fences and wakes it. This speeds up the remote-waker queue, which carries every
+`spawn_blocking` result home, and `event_channel`, with no code change here. Its `GkTreiberMpmc` docs also recommend
+a cheaper producer handshake for pools that park workers. The pool now uses it on both queues:
+
+- **Producer, after a push** (`after_push`, `notify_one`): `fence(SeqCst)` and a relaxed load of the state word.
+  Before, this was `fetch_add(0, SeqCst)`, which wrote the word's cache line on every push from every runtime.
+- **Worker:** a `fence(SeqCst)` between the read-modify-write that leaves the searching or unparked count and the
+  queue re-check (`has_work_after_fence`: parking, the last searcher finding work, a failed thread start). Also one
+  fence before the shutdown drain, since the producer no longer learns about the shutdown from a read-modify-write.
+- **loom:** `fence_handshake` models the pair. Two `#[should_panic]` variants weaken the producer's or the worker's
+  fence to `Acquire`, and loom finds the stranded job in both. The pool models pass at bounds 2 and 3.
+
+**Setup.** colima VM: Apple M3 host, 2 vCPUs, aarch64, Linux 6.8 (no `SEND_MSG_RING`, so remote wakes use the
+futex). Docker (Rust 1.100, seccomp unconfined), release build, no pinning except `lfq_bench`. 2 pool threads.
+Variants: `base` = HEAD with utils 0.15, `lib` = utils 0.17 with the old code, `new` = utils 0.17 with the fence
+handshake. With 2 vCPUs, runs with 2 or 4 runtimes are bimodal: ring at 2 runtimes gave 2.8 M or 16 M jobs/s,
+depending on placement. Read medians, not single runs. Absolute numbers are not comparable with the Ryzen tables above.
+
+**Pool, 10 interleaved rounds** (median [min–max]):
+
+| Queue, runtimes | Metric | base | lib | new |
+|---|---|---|---|---|
+| Ring, 1 | submit ns | 335 [303–367] | 310 [79–439] | 307 [251–326] |
+| Ring, 1 | jobs/s | 2.11 M [1.97–2.42] | 2.35 M [1.75–9.49] | 2.33 M [2.16–2.64] |
+| Ring, 2 | submit ns | 455 [376–556] | 434 [228–548] | **377** [335–422] |
+| Ring, 2 | jobs/s | 2.91 M [2.65–3.34] | 3.19 M [2.64–4.91] | **3.31 M** [3.17–3.66] |
+| Mpmc, 1 | submit ns | 328 [209–570] | 344 [275–399] | **263** [94–321] |
+| Mpmc, 1 | jobs/s | 2.01 M [1.35–2.81] | 1.99 M [1.76–2.20] | **2.42 M** [2.04–6.37] |
+| Mpmc, 2 | submit ns | 443 [395–557] | 456 [332–491] | **406** [338–466] |
+| Mpmc, 2 | jobs/s | 2.97 M [2.64–3.22] | 2.98 M [2.60–3.48] | 3.05 M [2.54–3.86] |
+
+Round-trip p50/p99, hot and idle, are the same in all three variants (ring at 1 runtime: hot 26 / 59–60 µs, idle 101 /
+138–142 µs; the VM's wake latency sets the floor).
+
+**Against tokio 1.54.1, 3 rounds.** Two tokio rows:
+- `tokio`: tokio's blocking pool behind monoio's `spawn_blocking`, so only the pool differs.
+- `tokio-rt`: native tokio, a multi-thread runtime of n workers calling `tokio::task::spawn_blocking`.
+
+| Measure | Ring (new) | Mpmc (new) | tokio pool | tokio-rt |
+|---|---|---|---|---|
+| Submit ns, 1 / 2 / 4 runtimes | 47–80 / 69–420 / 341–487 | 180–288 / 316–399 / 74–549 | 349–350 / 341–1158 / 1218–1580 | 642–794 / 729–1089 / 1078–1156 |
+| Jobs/s, 1 runtime | 8.3–10.1 M | 2.1–2.7 M | 2.5–2.6 M | 0.88–1.22 M |
+| Hot round trip p50, 2 runtimes (µs) | 3.2–7.6 | 4.9–7.1 | 6.7–27.5 | 15.3–18.8 |
+| 400 × 1 ms jobs from 4 runtimes (ms) | 61.1–70.7 | 60.8–69.8 | 60.9–67.9 | 60.1–68.6 |
+| A 20 ms job, then 200 empty ones (ms) | 0.15–0.38 | 0.29–0.44 | 0.16–0.38 | 0.10–0.86 |
+| Round trip while another runtime floods, p99 (µs) | 4,047–5,317 | 864–1,220 | 51,787–58,232 | 48,254–57,768 |
+
+- **Fairness is the largest gap.** tokio keeps one global FIFO queue for its blocking pool, so a runtime's round
+  trip waits behind the whole flood: about 50 ms at p99. Per-runtime lanes cut that 10× with Ring and 50× with Mpmc.
+- **Ring at 1 runtime** reached 8–10 M jobs/s and 47–80 ns per submit in this run, but 2.3 M and about 310 ns in
+  the 10-round run an hour later, for all three variants alike. The VM's state moved, so compare rows within one
+  table only.
+- **The 1 ms jobs are a tie.** They are bound by the 2 threads. The VM drifted from about 61 to 68 ms between
+  rounds, for every pool.
+
+**`event_channel` / remote wakes against tokio** (`lfq_bench`, receiver pinned to CPU 0, producers on CPU 1, 1 M
+`u64`s, best and worst of 5 per round, 3 rounds). Worst-of-5 is the steadier figure on this VM:
+
+| Producers | base (0.15) worst | 0.17 worst (lib, new) | tokio `mpsc` (bounded) worst | tokio best |
+|---|---|---|---|---|
+| 1 | 8.1–8.4 M/s | 11.7–15.8 M/s | 9.0–9.8 M/s | 17.8–17.9 M/s |
+| 2 | 10.7–11.9 | 17.5–19.1 | 11.8–13.8 | 16.5–17.9 |
+| 4 | 12.7–13.2 | 18.1–19.2 | 1.9–3.0 | 5.5–10.0 |
+
+Best-of-5 for 0.17 ranges from 18 to 66 M/s: at that rate a round that lands well on the two CPUs is a different
+regime. Foreign wakes into 256 parked tasks (`wake`): 0.17 is unchanged against 0.15 (17.6–19.7 M/s from 1 thread,
+7.3–9.7 from 4). tokio's current-thread runtime manages 10.8–11.2 and 6.9–7.8.
 
 ## Correctness checks
 

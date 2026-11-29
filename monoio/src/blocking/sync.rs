@@ -5,7 +5,7 @@
 mod imp {
     pub(crate) use std::{
         sync::{
-            atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize},
+            atomic::{fence, AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize},
             Arc, Mutex, MutexGuard,
         },
         thread,
@@ -54,7 +54,7 @@ mod imp {
 mod imp {
     pub(crate) use loom::{
         sync::{
-            atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize},
+            atomic::{fence, AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize},
             Arc, Mutex, MutexGuard,
         },
         thread,

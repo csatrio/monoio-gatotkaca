@@ -66,8 +66,9 @@ pub(crate) trait JobQueue<J>: Send + Sync + 'static {
     /// A lane for a new producer.
     fn register(&self) -> Self::Lane;
 
-    /// Push `job` to `lane`. The pool follows every push with a `SeqCst` read-modify-write of its
-    /// state; the push must be visible to a thread that synchronizes with that.
+    /// Push `job` to `lane`. The pool follows every push with a `SeqCst` fence and a load of its
+    /// state; the push (a store or read-modify-write, `Release` at least) must be visible to
+    /// `has_work`/`pop` on a thread that fences after that one.
     ///
     /// # Safety
     /// Only one thread at a time pushes to (or drains) `lane`.

@@ -2,26 +2,35 @@
 //! (see [`super::idle`]), growing on demand up to `max_threads` and shrinking after `keep_alive`.
 //!
 //! Wake protocol (tokio's, `multi_thread/{idle,worker}.rs`):
-//! - A producer pushes, then does one `SeqCst` read-modify-write of the state. If nobody searches
-//!   and someone sleeps, it takes the most recently parked worker off the sleeper list (LIFO: warm
-//!   caches; the oldest ones time out) and unparks it, counting it as unparked and searching.
+//! - A producer pushes, then issues a `SeqCst` fence and loads the state (relaxed). If nobody
+//!   searches and someone sleeps, it takes the most recently parked worker off the sleeper list
+//!   (LIFO: warm caches; the oldest ones time out) and unparks it, counting it as unparked and
+//!   searching. The producer writes nothing shared beyond its own lane, so producers on different
+//!   runtimes do not bounce the state word's cache line between them (`adaptif-gatotkaca-utils`
+//!   0.17's recommended handshake for `GkTreiberMpmc`; a `SeqCst` read-modify-write there measured
+//!   15 to 25% slower with 2 or 4 producers).
 //! - A worker with nothing to do becomes a searcher (at most about half the workers search),
 //!   scans, and parks: under the sleeper lock it leaves the unparked (and searching) count and
 //!   joins the list. The last searcher to park re-checks the queue and wakes a worker if a job
 //!   slipped in. A searcher that finds a job leaves the searching count; if it was the last one
 //!   and more jobs are queued, it wakes the next worker.
-//! - Both sides order themselves with read-modify-writes of the one state word: either the
-//!   producer's comes first and the worker's synchronizes with it (and sees the job), or the
-//!   worker's comes first and the producer sees one fewer searcher or unparked worker (and wakes).
+//! - Both sides order themselves with `SeqCst` fences: the worker changes the state word with a
+//!   read-modify-write, then fences before it looks at the queue again (`has_work_after_fence`).
+//!   Whichever fence comes first, the load after the other one sees the write before the first:
+//!   either the producer sees one fewer searcher or unparked worker (and wakes one), or the
+//!   worker's re-check sees the job. Every change that takes the searching count to 0 is
+//!   followed by such a re-check (parking, finding work, a failed thread start), so a job a
+//!   producer left to the searchers is never stranded.
 //!
 //! Growth (no thread is ever started on a producer's thread): a searcher that finds a job while no
 //! worker sleeps starts one more (counted as searching until it parks or finds work). So while the
 //! pool is below `max_threads`, a producer always finds a sleeper or a searcher. Shrinking: a worker
 //! that slept `keep_alive` exits if the pool is above `core_threads` and another worker sleeps.
 //!
-//! Shutdown: the shutdown bit lives in the state word, so the producer's read-modify-write after a
-//! push also tells it the pool is gone (it then cancels what it pushed). Workers wake, drain every
-//! lane (running mandatory jobs, dropping the others) and exit.
+//! Shutdown: the shutdown bit lives in the state word, so the producer's load after a push also
+//! tells it the pool is gone (it then cancels what it pushed). Workers wake, fence, drain every
+//! lane (running mandatory jobs, dropping the others) and exit: a push whose producer did not see
+//! the bit fenced before the bit was set, so the drain after the worker's fence finds the job.
 
 use std::{
     io,
@@ -37,7 +46,8 @@ use super::{
     idle::{State, LIVE_ONE, SEARCH_ONE, SHUTDOWN, UNPARK_ONE},
     queue::{JobQueue, Pop},
     sync::{
-        lock, spin_hint, thread, Arc, AtomicBool, AtomicU64, AtomicUsize, Mutex, Parker, Unparker,
+        fence, lock, spin_hint, thread, Arc, AtomicBool, AtomicU64, AtomicUsize, Mutex, Parker,
+        Unparker,
     },
 };
 
@@ -155,11 +165,19 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
 
     // ===== producer side =====
 
+    /// The state as a producer sees it right after publishing work: a `SeqCst` fence, then a
+    /// relaxed load. Pairs with the fence in [`has_work_after_fence`](Self::has_work_after_fence)
+    /// (and before the shutdown drain): see the module docs.
+    #[inline]
+    fn state_after_publish(&self) -> State {
+        fence(SeqCst);
+        State(self.state.load(Relaxed))
+    }
+
     /// After a push to `lane`: wake a worker if needed, or cancel the lane if the pool shut down.
     #[inline]
     fn after_push(&self, lane: &Q::Lane) {
-        // The read-modify-write orders this push against the workers' (see the module docs).
-        let state = State(self.state.fetch_add(0, SeqCst));
+        let state = self.state_after_publish();
         if state.is_shutdown() {
             // Workers may be gone already: cancel what this producer queued.
             // Safety: called by the lane's producer, from `PoolHandle::schedule`.
@@ -171,7 +189,7 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
 
     /// Wake a worker if nobody searches and someone sleeps.
     fn notify_one(&self) {
-        if State(self.state.fetch_add(0, SeqCst)).should_wake() {
+        if self.state_after_publish().should_wake() {
             self.wake_sleeper();
         }
     }
@@ -195,6 +213,18 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
             sleeper
         };
         sleeper.unparker.unpark();
+    }
+
+    // ===== worker side =====
+
+    /// A worker's re-check of the queue after it changed the state word (left the searching or
+    /// unparked count): the fence pairs with the producer's in
+    /// [`state_after_publish`](Self::state_after_publish), so a job whose producer saw the old
+    /// state (and woke nobody) is seen here.
+    #[inline]
+    fn has_work_after_fence(&self) -> bool {
+        fence(SeqCst);
+        self.queue.has_work()
     }
 
     // ===== threads =====
@@ -235,7 +265,7 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
                         .fetch_sub(LIVE_ONE + UNPARK_ONE + SEARCH_ONE, SeqCst),
                 );
                 // We counted as a searcher: if we were the last, a job may wait for nobody.
-                if prev.searching() == 1 && this.queue.has_work() {
+                if prev.searching() == 1 && this.has_work_after_fence() {
                     this.notify_one();
                 }
                 Err(e)
@@ -352,7 +382,7 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
             // anyone, so hand over to the next worker if work is left (in a lane, or in a chain
             // only a polling worker would reach).
             if prev.searching() == 1
-                && (this.queue.has_work() || this.queue.poll_interval().is_some())
+                && (this.has_work_after_fence() || this.queue.poll_interval().is_some())
             {
                 this.notify_one();
             }
@@ -386,7 +416,7 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
         };
         w.searching = false;
         // A job pushed while we searched did not wake anyone (we were searching): look again.
-        if was_last_searcher && self.queue.has_work() {
+        if was_last_searcher && self.has_work_after_fence() {
             self.notify_one();
         }
 
@@ -463,8 +493,11 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
         parked
     }
 
-    /// At shutdown: take every queued job, running the mandatory ones.
+    /// At shutdown (the bit seen): take every queued job, running the mandatory ones.
     fn drain(&self) {
+        // Pairs with the producers' fence: a push whose producer did not see the shutdown bit
+        // fenced before the bit was set, so its job is visible after this fence.
+        fence(SeqCst);
         self.queue.drain_all(&mut |job: J| {
             if job.is_mandatory() {
                 let _ = catch_unwind(AssertUnwindSafe(move || job.run()));

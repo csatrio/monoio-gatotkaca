@@ -238,8 +238,9 @@ macro_rules! with_handle {
 ///   while no other worker is idle, up to `max_threads`, so a job always finds a worker to wake
 ///   (threads are started by pool threads, never by the runtime). A worker idle for `keep_alive`
 ///   exits while more than `core_threads` workers exist and another one is idle.
-/// - **Wakes** follow tokio's protocol: a push costs the runtime one atomic read-modify-write and,
-///   only when no worker is looking for work and one sleeps, one `futex` wake.
+/// - **Wakes** follow tokio's protocol: a push costs the runtime a `SeqCst` fence and one load of
+///   the pool's state (it writes nothing the other runtimes share) and, only when no worker is
+///   looking for work and one sleeps, one `futex` wake.
 /// - **Shutdown** begins when the last clone is dropped (or with
 ///   [`shutdown_timeout`](Self::shutdown_timeout)): running tasks finish, queued
 ///   [`spawn_blocking_mandatory`] tasks run, the other queued tasks are canceled

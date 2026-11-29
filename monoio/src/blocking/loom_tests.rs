@@ -1,15 +1,16 @@
-//! loom models of the blocking pool's lock-free parts: the ring's two-step steal, and the wake
-//! protocol (no lost wake-up, no job stranded at shutdown).
+//! loom models of the blocking pool's lock-free parts: the ring's two-step steal, the fence
+//! handshake between a producer and a worker leaving the searching count, and the wake protocol
+//! (no lost wake-up, no job stranded at shutdown).
 //!
 //! RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=2 CARGO_TARGET_DIR=target/loom \
 //!     cargo test -p adaptif-gatotkaca-monoio --features sync --lib --release blocking::loom_tests
 
-use std::sync::atomic::Ordering::SeqCst;
+use std::sync::atomic::Ordering::{self, Acquire, Relaxed, Release, SeqCst};
 
 use super::{
     pool::{Config, Job, PoolHandle, Shared},
     queue::{JobQueue, Pop, RingQueue},
-    sync::{thread, Arc, AtomicUsize, Parker, Unparker},
+    sync::{fence, thread, Arc, AtomicU64, AtomicUsize, Parker, Unparker},
 };
 
 struct TestJob {
@@ -127,6 +128,52 @@ fn ring_steal_once() {
         all.sort_unstable();
         assert_eq!(all, [0, 1, 2]);
     });
+}
+
+/// The pool's handshake reduced to its core (`Shared::state_after_publish` against
+/// `Shared::has_work_after_fence`): the last searcher leaves the searching count with a `SeqCst`
+/// read-modify-write and fences, a producer publishes a job, fences and loads the count relaxed.
+/// Either the producer sees nobody searching (and wakes a worker) or the worker sees the job.
+fn handshake(producer_fence: Ordering, worker_fence: Ordering) {
+    model(move || {
+        let searching = Arc::new(AtomicU64::new(1));
+        let job = Arc::new(AtomicUsize::new(0));
+        let producer = {
+            let (searching, job) = (searching.clone(), job.clone());
+            thread::spawn(move || {
+                job.store(1, Release);
+                fence(producer_fence);
+                searching.load(Relaxed) == 0
+            })
+        };
+        searching.fetch_sub(1, SeqCst);
+        fence(worker_fence);
+        let worker_saw_job = job.load(Acquire) == 1;
+        let producer_wakes = producer.join().unwrap();
+        assert!(
+            producer_wakes || worker_saw_job,
+            "job left to a searcher that is gone"
+        );
+    });
+}
+
+#[test]
+fn fence_handshake() {
+    handshake(SeqCst, SeqCst);
+}
+
+/// The model catches a weaker producer fence (the job can be stranded).
+#[test]
+#[should_panic(expected = "job left to a searcher that is gone")]
+fn fence_handshake_fails_with_acquire_producer_fence() {
+    handshake(Acquire, SeqCst);
+}
+
+/// The model catches a worker that relies on its `SeqCst` read-modify-write alone.
+#[test]
+#[should_panic(expected = "job left to a searcher that is gone")]
+fn fence_handshake_fails_with_acquire_worker_fence() {
+    handshake(SeqCst, Acquire);
 }
 
 /// A job pushed while the only worker is starting, searching or parking gets run.
