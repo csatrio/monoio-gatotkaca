@@ -29,8 +29,9 @@ use crate::driver::{
 /// The remote-waker queue of a runtime: a `GkTreiberChannel` of wakers of its tasks. Each
 /// thread that wakes tasks of the runtime takes its own [`WakerSender`] from it (cached in its
 /// `RemoteTargets`); the driver holds the [`WakerReceiver`], drains it with `try_recv`, and
-/// publishes its [`DriverWaker`] (`poll_recv`) only before it sleeps. A send to a busy runtime
-/// is one compare-and-swap and one load.
+/// publishes its [`DriverWaker`] (`poll_recv`) only before it sleeps. A send is one `Release`
+/// compare-and-swap that reads no other shared state (utils 0.17); only the first send into an
+/// outbox the driver marked parked before it slept fences and claims the waker.
 pub(crate) type WakerQueue = GkTreiberChannel<Waker, DriverWaker, ChannelArena>;
 pub(crate) type WakerSender = GkSender<Waker, DriverWaker, ChannelArena>;
 pub(crate) type WakerReceiver = GkReceiver<Waker, DriverWaker, ChannelArena>;
@@ -51,9 +52,12 @@ pub(crate) fn waker_queue(
         .with_slab_nodes(WAKER_SLAB)
         .with_grow_nodes(WAKER_SLAB)
         .with_spin_polls(0)
-        // Wakers need no order (the driver wakes the whole batch at once), and skipping the
-        // reverse is faster with two or more waking threads.
-        .with_lifo(true);
+        // FIFO, although wakers need no order: since utils 0.17 a `lifo` receiver that drained a
+        // short chain spins (`Backoff::spin`, up to 64 hints) before its next take, so batches
+        // build up for a dedicated receiver thread. Here the receiver is the driver's drain on
+        // the runtime thread, where that spin is lost time: FIFO measured 6-29% more remote
+        // wakes/s from 1 to 4 waking threads, 7-16% fewer from 7 (8 vCPUs; UTILS-0.17.md).
+        .with_lifo(false);
     let arena = ChannelArena::new(WAKER_ARENA_INITIAL, usize::MAX);
     let err = |e| io::Error::new(io::ErrorKind::OutOfMemory, format!("waker queue: {e}"));
     let queue = WakerQueue::with_memory(config, arena).map_err(err)?;

@@ -1,0 +1,171 @@
+# adaptif-gatotkaca-utils 0.17 on the runtime's hot paths
+
+What the upgrade from utils 0.15 to 0.17 brings to the runtime's channels, how the runtime's use was tuned against the
+crate's recommendations, and the measurements (2026-11-30). The blocking pool's `GkTreiberMpmc` and its fence
+handshake are covered in `BLOCKING-POOL.md` ("utils 0.17: fence handshake" and "Thread growth").
+
+## Where the crate uses utils
+
+| Hot path | utils type | Compiled | Default |
+|---|---|---|---|
+| Remote-waker queue (`driver/thread.rs`): every wake from another thread into a runtime: `spawn_blocking` results, cross-thread `.await`, `abort()`, remote spawn | `GkTreiberChannel<Waker, DriverWaker, ChannelArena>` | feature `sync` | the only implementation |
+| `uring::event_channel` (`driver/msg_ring/event_channel.rs`): the public channel into a runtime; also each `multi_thread` worker's control channel (shutdown, `spawn_on`, compat `spawn` placement) | `GkTreiberChannel<T, BellWaker, ChannelArena>`, FIFO | always | the only implementation |
+| Blocking pool queue `BlockingQueue::Mpmc` (`blocking/mpmc.rs`) | `GkTreiberMpmc` | feature `sync` | **no**: `Ring` is the default |
+
+Both channels allocate from `ChannelArena` (`driver/gk_arena.rs`, the crate's `GkChannelMemory`).
+
+## What 0.17 changed for a `GkTreiberChannel`
+
+- **Parked markers in the outbox heads.** Before it sleeps, the receiver publishes its waker, runs a `SeqCst` fence and
+  marks every empty outbox parked. A send is then one `Release` compare-and-swap that reads nothing else. Only the send
+  that replaces a marker fences and claims the waker. In 0.15/0.16 every send was a `SeqCst` compare-and-swap plus a
+  `SeqCst` load of the waiter. Markers stay set across wakeups, so idle senders cost the next sleep nothing.
+- **The waker hand-off reads before it claims.** A producer that finds no sleeping receiver writes nothing.
+- **The library's own numbers** (Apple M3, one producer, M msgs/s against 0.16): FIFO 261 → 276, `lifo` 102 → 332.
+  With 2–6 producers FIFO is unchanged and `lifo` is 1–2.5% lower. The README calls `lifo` the fastest mode at any
+  producer count.
+
+## Audit against the crate's recommendations
+
+The integration already followed the 0.17 protocol, with one exception: the waker queue's `lifo` mode.
+
+- **Sends:** one `try_send` per message, no extra fence or load. The runtime publishes its waker only before a park
+  (`poll_recv` after a `try_recv` drain), as the crate's receive loop does.
+- **`spin_polls(0)` on both channels:** a runtime thread must not spin waiting for a message.
+- **`event_channel` stays FIFO:** order per sending thread is part of its API. Its `waiting` flag keeps a sender that
+  claims the still-published waker while the receiver is awake from ringing.
+- **Slab caps stay at 256 nodes per sender** (8 KiB of wakers, `event_channel` slabs of 256 slots). The README suggests
+  a larger `slab_nodes` for throughput, mainly for bounded channels. Here senders exist per waking thread and per
+  runtime (256 pool threads × 8 runtimes × 4096 nodes would be hundreds of MiB), and unbounded senders keep the
+  chunks they grew into, so a burst costs one allocation and nothing after it.
+- **Changed: the waker queue goes from `lifo` to FIFO.**
+  - Since 0.17, a `lifo` receiver that drained a chain shorter than 64 runs `Backoff::spin` (growing to 64 hints)
+    before its next take. The point is to let batches build up for a dedicated receiver thread that races its
+    producers.
+  - The waker queue's receiver is the driver's drain on the runtime thread. Every drain that took short chains ends in
+    that spin, and the runtime gains nothing from waiting.
+  - The library's own module docs also say FIFO is faster with one producer. Measured below.
+- **Fixed:** a stale cost comment in `driver/thread.rs` ("one compare-and-swap and one load").
+
+## Setup
+
+- colima VM on an Apple M3 host: 8 vCPUs (4 performance + 4 efficiency cores), 3 GiB, Linux 6.8, aarch64.
+  - Kernel 6.8 has no `SEND_MSG_RING`, so wakes into `defer_taskrun` rings use the futex.
+- Docker, Rust 1.100, release builds, seccomp unconfined.
+- Variants:
+  - `base`: utils 0.15, the tree before f9233e0.
+  - `new`: utils 0.17 at f9233e0, waker queue `lifo`.
+  - `fifo`: `new` with the waker queue in FIFO, the change above.
+- Rounds: 3 interleaved rounds with the variant order rotated, plus 5 alternating rounds of `new` against `fifo` on the
+  waker queue. Cells are the median and [range] over rounds.
+- Benchmarks:
+  - `lfq_bench` (scratch): `chan` = `event_channel` throughput, receiver pinned to CPU 0, producers on CPUs 1–7,
+    1 M `u64`s per producer; `wake` = remote wakes of 256 parked tasks. Best and worst of 5 per round.
+  - `wake_latency` (`monoio/examples`): `--cpu 2 --peer-cpus 3 --iters 100000 --rounds 3`.
+  - `compat_bench` (scratch, from 00e913f^): 4 workers.
+  - `blocking_bench` (scratch): table only, `Ring` pool of 4 threads.
+
+## `event_channel` throughput (M msgs/s)
+
+| Producers | base best | 0.17 best | base worst | 0.17 worst |
+|---|---|---|---|---|
+| 1 | 11.5 [11.3–11.9] | **21.3** [19.4–21.9] (+86%) | 9.6 [9.2–10.0] | **13.6** [13.5–14.6] (+42%) |
+| 2 | 127.3 [125.1–127.4] | **136.9** [136.7–137.1] (+7.5%) | 124.3 [122.5–126.6] | **134.9** [133.1–135.4] (+8.5%) |
+| 4 | 118.4 [116.0–119.1] | **127.0** [125.4–127.1] (+7.3%) | 114.6 [110.2–117.8] | **125.1** [124.6–125.4] (+9.2%) |
+| 7 | 115.5 [114.4–117.0] | **121.6** [120.4–121.9] (+5.3%) | 110.3 [73.9–113.9] | 76.1 [74.7–119.7] |
+
+- **This comes from the library alone.** The `event_channel` code did not change, and the `fifo` variant (same channel
+  code) gives the same numbers: 21.0 / 136.6 / 126.7 / 122.8 best.
+- **Why 1 producer gains most.** With one producer, the producer is the bottleneck. The receiver keeps catching up
+  and taking tiny chains, moving the outbox's cache line on every take, so the cost of each send sets the
+  throughput. 0.15 paid a `SeqCst` compare-and-swap and a `SeqCst` load per send; 0.17 pays one `Release`
+  compare-and-swap. With 2 or more producers the receiver is the bottleneck, so the cheaper send shows less.
+- **The 7-producer worst cells are bimodal** (one round at 74–76 against 110–120) in both `base` and `new`: the 7
+  producers and the receiver fill all 8 vCPUs. The `fifo` variant's worst was 119.9–120.6.
+
+## Remote-waker queue: wakes into 256 tasks (M wakes/s)
+
+Three interleaved rounds:
+
+| Waking threads | base (0.15, lifo) | new (0.17, lifo) | fifo (0.17, FIFO) |
+|---|---|---|---|
+| 1, best / worst | 19.7 / 18.4 | 20.0 / 17.5 | **25.3 / 19.8** |
+| 2, best / worst | 20.5 / 19.5 | 20.1 / 17.4 | **21.6 / 19.6** |
+| 4, best / worst | 9.9 / 9.1 | 9.9 / 9.1 | **12.4 / 11.4** |
+| 7, best / worst | 8.1 / 6.1 | 7.6 / 6.1 | 7.6 / 6.3 |
+
+Five more alternating rounds, `new` against `fifo`:
+
+| Waking threads | lifo best [range] | FIFO best [range] | lifo worst | FIFO worst |
+|---|---|---|---|---|
+| 1 | 19.6 [18.9–20.3] | **25.2** [21.6–25.9] (+29%) | 16.8 | **20.4** (+21%) |
+| 2 | 20.8 [20.3–21.3] | **22.0** [20.2–23.6] (+6%) | 19.6 | 19.8 |
+| 4 | 10.0 [9.8–10.4] | **11.6** [11.5–11.9] (+16%) | 9.3 | **11.2** (+20%) |
+| 7 | **6.6** [6.5–6.9] | 6.2 [5.5–7.6] (−7%) | **6.0** | 5.0 (−16%) |
+
+- **With `lifo`, 0.17 brings the waker queue nothing.** Each send is cheaper, but the new receiver pacing spends the
+  saving on the runtime thread.
+- **FIFO gets the saving.** It is 6–29% faster than 0.17's `lifo` (and than 0.15) with 1 to 4 waking threads.
+- **`lifo` still wins at 7 waking threads,** the case its pacing is built for: many producers feeding one busy
+  receiver, here 7 producers plus the receiver on 8 vCPUs.
+- **Why FIFO is the default.** Wakes into one runtime usually come from a few threads at once: blocking-pool workers,
+  a peer runtime, a compat `block_on`.
+
+## Wake latency into a parked runtime (µs, round trip)
+
+| Case | p50 base / new / fifo | p99 base / new / fifo |
+|---|---|---|
+| `rr`: two runtimes wake each other (waker queue) | 27.0 / 27.2 / 27.0 | 30.6 / 30.2 / 29.6 |
+| `ec`: two runtimes ping-pong over `event_channel` | 24.1 / 24.1 / 24.2 | 31.8 / 32.0 / 32.2 |
+| `tr`: a plain thread wakes a task (waker queue) | 13.7 / 13.7 / 13.7 | 15.3 / 15.3 / 15.3 |
+| `et-auto`: a plain thread sends over `event_channel` (futex wake) | 13.4 / 13.5 / 13.5 | 15.1 / 15.2 / 15.2 |
+| `et-eventfd` | 13.4 / 13.5 / 13.5 | 15.3 / 15.2 / 15.1 |
+
+- **Unchanged.** A wake into a sleeping runtime is a futex or eventfd syscall plus the VM's wakeup path, about 13 µs
+  here. The channel's part is tens of nanoseconds.
+- **The p999 cells (18–50 µs) vary more between rounds than between variants.** For example, `et-eventfd` p999 was
+  19.1–27.1 for `new` and 26.5–49.6 for `fifo`, although `et` never uses the waker queue.
+
+## Spawns and blocking round trips
+
+| Measure | base | new | fifo |
+|---|---|---|---|
+| compat `spawn` + join from `block_on` onto 4 workers, one at a time (µs) | 24.7 | 24.9 | 24.9 |
+| compat `spawn` from `block_on`, 1024 at a time over 4 workers (ns/task) | 158.6 | 159.8 | 159.8 |
+| compat `spawn` on the worker itself, batched (ns/task) | 53.2 | 53.4 | 53.3 |
+| `spawn_blocking` submit, 1 runtime (ns) | 68 | 61 | 68 |
+| `spawn_blocking` submit, 4 runtimes (ns) | 230 [187–262] | 186 [134–237] | **128** [119–156] |
+| `spawn_blocking` jobs/s, 4 runtimes (M) | 8.2 | 9.0 | **9.8** |
+| `spawn_blocking` round trip, hot p50 / p99, 1 runtime (µs) | 26.3 / 29.0 | 26.2 / 29.5 | 26.6 / 29.8 |
+| `spawn_blocking` round trip, idle p50, 1 runtime (µs) | 60.4 | 59.4 | 56.5 |
+
+- **Remote spawn + join is unchanged** within 1%. It is two cross-thread wakes, so the VM's wake latency dominates.
+- **The `spawn_blocking` rows for `new` and `fifo` also contain the pool's fence handshake** (f9233e0).
+- **With 4 runtimes, `fifo` lowers the submit cost and raises jobs/s further.** The runtime drains the pool threads'
+  results (4 waking threads) with no pacing spin.
+
+## Result
+
+- **`event_channel`:** +86% throughput with one sending thread, +5–9% with 2 to 7. This comes from the library
+  upgrade alone, with no code change.
+- **Remote-waker queue:** no gain from 0.17 in `lifo` mode. In FIFO it is +6–29% wakes/s with 1 to 4 waking threads,
+  and −7% (best) to −16% (worst) with 7 on 8 vCPUs. FIFO is now the default (`driver/thread.rs`).
+- **Latency into a sleeping runtime:** unchanged. It is set by the wake syscall, not the channel.
+- **Blocking pool:** see `BLOCKING-POOL.md`. With 4 runtimes, the FIFO waker queue lowered the `spawn_blocking`
+  submit cost from 186 to 128 ns on top of it.
+
+Checks on the FIFO tree:
+- **fmt:** clean.
+- **clippy** (`-D warnings`, with `unnecessary_cast` allowed for a lint in an untouched file that is new in clippy
+  1.100): clean.
+- **Tests:** `--lib` plus `remote_wake`, `cross_thread`, `send_handles`, `blocking_pool`, `multi_thread`,
+  `compat_runtime`, `compat_rt_common`, `compat_rt_handle`, `event_channel`, `event_channel_lockfree`,
+  `thread_per_core` and `macro_multi_thread` all pass. `msg_ring` fails the same 3 tests as `base` on this 6.8 kernel.
+- **Not run:** the full `scripts/check.sh` (needs Linux 6.13+ and nightly miri).
+
+## Not done
+
+- **Bare-metal confirmation.** The VM mixes performance and efficiency cores, and its wake floor (13 µs) hides the
+  channel's share of latency. Repeat `lfq_bench --only chan,wake` on the Ryzen (or any 6.13+ host).
+- **A hybrid for many waking threads.** If 7+ threads waking one runtime becomes a real workload, `lifo` without the
+  pacing spin would be the shape to ask utils for, e.g. a config flag that disables pacing.
