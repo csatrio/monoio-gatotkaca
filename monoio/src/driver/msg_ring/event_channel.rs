@@ -13,7 +13,9 @@
 //!   ring thread (see `driver::doorbell`), an eventfd write otherwise. A burst of messages costs
 //!   one wakeup. A sender rings only while the receiver's `waiting` flag is set (so a thread's
 //!   sender that is dropped while the receiver is awake rings nothing), and the last
-//!   `EventSender`'s drop wakes a waiting receiver.
+//!   `EventSender`'s drop wakes a waiting receiver. While a sender is still inside that ring, the
+//!   channel can't have the `BellWaker` back: it publishes a clone of the waker the receiver passed
+//!   to `poll_recv` and wakes only that (utils 0.17.1), so that waker rings too (`BellContext`).
 //! - A thread's cached sender holds its channel (and the channel's arena) until the thread
 //!   exits or drops it: at its next send into another channel, when it drops the last
 //!   `EventSender` or the receiver of any channel, or when [`drop_dead_senders`] runs (a
@@ -29,10 +31,11 @@ use std::{
     future::{poll_fn, Future},
     io,
     marker::PhantomData,
+    mem::ManuallyDrop,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
-        Mutex,
+        Arc, Mutex,
     },
     task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
     time::Duration,
@@ -287,7 +290,8 @@ impl Wake {
 }
 
 /// The receiver's waker in the channel: published before the receiver sleeps, claimed and
-/// rung by the first sender after that.
+/// rung by the first sender after that (unless an earlier sender is still ringing, see
+/// [`BellContext`]).
 struct BellWaker {
     /// The receiver's doorbell, taken from the publishing `Context` (see [`bell_context`]).
     bell: Option<BellAddr>,
@@ -307,6 +311,8 @@ impl GkWaker for BellWaker {
     /// receiver waits.
     fn unpark(&self) {
         Wake::ring_if_waiting(&self.wake, self.bell.as_ref());
+        #[cfg(test)]
+        crate::utils::test_pause::after_ring();
     }
 }
 
@@ -315,32 +321,79 @@ impl GkAsyncWaker for BellWaker {
     /// waker (exclusive access; the publish orders it before any sender's `unpark`).
     fn register(&mut self, waker: &Waker) {
         if waker.vtable() == &BELL_VTABLE {
-            // SAFETY: a waker with this vtable carries a pointer to the receiver's
-            // `Option<BellAddr>`, alive for the `poll_recv` call (see `bell_context`).
-            let addr = unsafe { &*(waker.data() as *const Option<BellAddr>) };
-            self.bell.clone_from(addr);
+            // SAFETY: a waker with this vtable points at the `BellContext` of the running
+            // `poll_recv` call (see `with_bell_context`; its clones have another vtable).
+            let ctx = unsafe { &*(waker.data() as *const BellContext<'_>) };
+            self.bell.clone_from(ctx.bell);
         }
     }
 }
 
-/// A waker that only carries the receiver's doorbell into [`BellWaker::register`]; waking it
-/// does nothing (the channel wakes through `unpark`, never through the task waker).
-static BELL_VTABLE: RawWakerVTable = RawWakerVTable::new(
-    |data| RawWaker::new(data, &BELL_VTABLE),
-    |_| {},
-    |_| {},
-    |_| {},
-);
+/// What the receiver's `poll_recv` gets as its task waker: its doorbell, for
+/// [`BellWaker::register`], and what it takes to ring it.
+///
+/// The waker must really wake. While a sender is still inside [`BellWaker::unpark`], `poll_recv`
+/// can't publish the `BellWaker`; it publishes a clone of this waker instead, and the next sender
+/// wakes that clone without calling `register` or `unpark` (`adaptif-gatotkaca-utils` 0.17.1). A
+/// clone owns what it needs ([`OwnedBell`]) and is made only on that path.
+struct BellContext<'a> {
+    bell: &'a Option<BellAddr>,
+    wake: &'a GkRefCounted<Wake>,
+}
 
-fn bell_waker(bell: &Option<BellAddr>) -> Waker {
-    // SAFETY: the vtable functions do nothing with the pointer; `register` reads it only while
-    // the receiver that owns it is polling.
-    unsafe {
-        Waker::from_raw(RawWaker::new(
-            bell as *const Option<BellAddr> as *const (),
-            &BELL_VTABLE,
-        ))
+impl BellContext<'_> {
+    fn ring(&self) {
+        Wake::ring_if_waiting(self.wake, self.bell.as_ref());
     }
+}
+
+/// A clone of the [`BellContext`] waker.
+struct OwnedBell {
+    bell: Option<BellAddr>,
+    wake: GkRefCounted<Wake>,
+}
+
+impl std::task::Wake for OwnedBell {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        Wake::ring_if_waiting(&self.wake, self.bell.as_ref());
+    }
+}
+
+/// The vtable of the borrowed waker: `data` points at a [`BellContext`]. Nothing to drop.
+static BELL_VTABLE: RawWakerVTable = RawWakerVTable::new(bell_clone, bell_wake, bell_wake, |_| {});
+
+/// # Safety
+/// `data` must point at a live [`BellContext`].
+unsafe fn bell_clone(data: *const ()) -> RawWaker {
+    // SAFETY: the caller's contract.
+    let ctx = unsafe { &*(data as *const BellContext<'_>) };
+    let owned = ManuallyDrop::new(Waker::from(Arc::new(OwnedBell {
+        bell: ctx.bell.clone(),
+        wake: ctx.wake.clone(),
+    })));
+    // The reference `owned` holds moves into the returned waker.
+    RawWaker::new(owned.data(), owned.vtable())
+}
+
+/// # Safety
+/// `data` must point at a live [`BellContext`].
+unsafe fn bell_wake(data: *const ()) {
+    // SAFETY: the caller's contract.
+    unsafe { &*(data as *const BellContext<'_>) }.ring();
+}
+
+/// Run `f` with a `Context` whose waker is `ctx`.
+fn with_bell_context<R>(ctx: &BellContext<'_>, f: impl FnOnce(&mut Context<'_>) -> R) -> R {
+    let raw = RawWaker::new(ctx as *const BellContext<'_> as *const (), &BELL_VTABLE);
+    // SAFETY: the waker stays in this function and `f` only gets it by reference, so it is not
+    // used after `ctx`'s borrow ends; what outlives the call is a clone, which borrows nothing.
+    // Its functions are thread-safe: `BellContext` only holds shared references to `Sync` data.
+    let waker = unsafe { Waker::from_raw(raw) };
+    f(&mut Context::from_waker(&waker))
 }
 
 type Chan<T> = GkTreiberChannel<T, BellWaker, ChannelArena>;
@@ -792,9 +845,12 @@ impl<T: Send + 'static> EventReceiver<T> {
             // then publish the waker (with our doorbell) and look once more: a sender either
             // claims it and rings, or we get its message here.
             self.shared.wake.waiting.store(true, Ordering::SeqCst);
-            let waker = bell_waker(&self.bell_addr);
-            let mut cx = Context::from_waker(&waker);
-            match self.rx.poll_recv(&mut cx) {
+            let ctx = BellContext {
+                bell: &self.bell_addr,
+                wake: &self.shared.wake,
+            };
+            let rx = &mut self.rx;
+            match with_bell_context(&ctx, |cx| rx.poll_recv(cx)) {
                 Poll::Ready(Ok(value)) => return Ok(self.got(value)),
                 // Not with `_keepalive` alive.
                 Poll::Ready(Err(_)) => {
@@ -948,7 +1004,138 @@ impl<T: Send + 'static> fmt::Debug for EventReceiver<T> {
 /// Run by miri (scripts/check/loom-miri.sh), which reports leaks; no ring (the eventfd only).
 #[cfg(test)]
 mod miri_tests {
+    use std::sync::{mpsc, Barrier};
+
     use super::*;
+    use crate::utils::test_pause::{sleep_on, PAUSE};
+
+    /// A channel without a ring whose receiver "sleeps" on the eventfd, and its sender A, which
+    /// has rung the receiver and is held inside `unpark`; the receiver has taken A's message and
+    /// gone back to sleep, so with the waker it gave `poll_recv`.
+    struct HeldRing {
+        tx: EventSender<u32>,
+        rx: EventReceiver<u32>,
+        fd: std::os::fd::RawFd,
+        resume: mpsc::Sender<()>,
+        finish: mpsc::Sender<()>,
+        a: std::thread::JoinHandle<()>,
+    }
+
+    fn held_ring() -> HeldRing {
+        let (tx, mut rx) = EventChannelBuilder::new().build::<u32>().unwrap();
+        let fd = rx.shared.wake.efd.as_raw_fd();
+        assert!(rx.take(true).is_err(), "armed");
+        let (reached_tx, reached) = mpsc::channel();
+        let (resume, resume_rx) = mpsc::channel();
+        let (finish, finish_rx) = mpsc::channel::<()>();
+        let a_tx = tx.clone();
+        let a = std::thread::spawn(move || {
+            PAUSE.with(|p| *p.borrow_mut() = Some((reached_tx, resume_rx)));
+            a_tx.send(1).unwrap();
+            // Keeps this thread's cached sender: its drop would wake too.
+            finish_rx.recv().unwrap();
+        });
+        reached.recv().unwrap();
+        sleep_on(fd);
+        assert!(matches!(rx.take(true), Ok(Some(1))));
+        assert!(rx.take(true).is_err(), "armed again, A still inside unpark");
+        HeldRing {
+            tx,
+            rx,
+            fd,
+            resume,
+            finish,
+            a,
+        }
+    }
+
+    /// A sender that comes while an earlier one is still inside `unpark` wakes the receiver.
+    #[test]
+    fn send_during_a_held_unpark_wakes_the_receiver() {
+        let HeldRing {
+            tx,
+            mut rx,
+            fd,
+            resume,
+            finish,
+            a,
+        } = held_ring();
+        let b_tx = tx.clone();
+        let (sent, sent_rx) = mpsc::channel();
+        let (b_finish, b_finish_rx) = mpsc::channel::<()>();
+        let b = std::thread::spawn(move || {
+            b_tx.send(2).unwrap();
+            sent.send(()).unwrap();
+            b_finish_rx.recv().unwrap();
+        });
+        sent_rx.recv().unwrap();
+        // B's ring, with A still held.
+        sleep_on(fd);
+        assert!(matches!(rx.take(true), Ok(Some(2))));
+        resume.send(()).unwrap();
+        finish.send(()).unwrap();
+        b_finish.send(()).unwrap();
+        a.join().unwrap();
+        b.join().unwrap();
+        drop(tx);
+    }
+
+    /// The receiver is dropped while the clone of its task waker is published: the clone and what
+    /// it holds are freed (miri fails the test on a leak), and the arena is let go.
+    #[test]
+    fn receiver_dropped_with_the_task_waker_published() {
+        let HeldRing {
+            tx,
+            rx,
+            resume,
+            finish,
+            a,
+            ..
+        } = held_ring();
+        let arena = tx.arena();
+        drop(rx);
+        resume.send(()).unwrap();
+        finish.send(()).unwrap();
+        a.join().unwrap();
+        drop(tx);
+        assert_eq!(arena.ref_count(), 1, "the arena is still held");
+    }
+
+    /// The receiver protocol (`take(true)`, then sleep) against two sending threads, in whatever
+    /// schedule miri's seed picks. A lost wakeup leaves every thread blocked.
+    #[test]
+    fn receiver_is_woken_by_every_burst() {
+        const N: u32 = 6;
+        let (tx, mut rx) = EventChannelBuilder::new().build::<u32>().unwrap();
+        let fd = rx.shared.wake.efd.as_raw_fd();
+        // The senders stay until the receiver has everything: dropping a thread's cached sender
+        // wakes too, which would hide a lost wakeup.
+        let done = Arc::new(Barrier::new(3));
+        let threads: Vec<_> = (0..2)
+            .map(|_| {
+                let tx = tx.clone();
+                let done = done.clone();
+                std::thread::spawn(move || {
+                    for i in 0..N {
+                        tx.send(i).unwrap();
+                        std::thread::yield_now();
+                    }
+                    done.wait();
+                })
+            })
+            .collect();
+        let mut got = 0;
+        while got < 2 * N {
+            match rx.take(true) {
+                Ok(Some(_)) => got += 1,
+                Ok(None) => panic!("closed with senders alive"),
+                Err(()) => sleep_on(fd),
+            }
+        }
+        done.wait();
+        threads.into_iter().for_each(|t| t.join().unwrap());
+        drop(tx);
+    }
 
     /// A send caches this thread's sender into the channel; once the channel is closed (both
     /// orders of dropping the last `EventSender` and the receiver) that sender goes, so nothing

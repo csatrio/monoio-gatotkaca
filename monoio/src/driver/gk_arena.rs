@@ -165,15 +165,23 @@ impl Inner {
         (!seg.is_null()).then(|| (seg, unsafe { seg.cast::<usize>().read() }))
     }
 
-    /// The header of the block at `index`, whose segment is installed.
-    fn header(&self, index: u32) -> &BlockHeader {
+    /// The block at `index`, whose segment is installed. The pointer comes from the segment's, so
+    /// it may reach the whole block: never make a block's pointer from its `&BlockHeader`, which
+    /// covers the header only.
+    fn block(&self, index: u32) -> *mut u8 {
         let k = (index >> OFFSET_BITS) as usize;
         let offset = ((index & ((1 << OFFSET_BITS) - 1)) as usize) << UNIT_SHIFT;
         let seg = self.segments[k].load(Ordering::Acquire);
         debug_assert!(!seg.is_null());
-        // SAFETY: a block index names a block in an installed segment, with its header right in
-        // front of it; segments stay mapped while the arena lives.
-        unsafe { &*seg.add(offset - BLOCK_HEADER).cast::<BlockHeader>() }
+        // SAFETY: a block index names a block in an installed segment.
+        unsafe { seg.add(offset) }
+    }
+
+    /// The header of the block at `index`, whose segment is installed.
+    fn header(&self, index: u32) -> &BlockHeader {
+        // SAFETY: every block has its header right in front of it; segments stay mapped while
+        // the arena lives.
+        unsafe { &*self.block(index).sub(BLOCK_HEADER).cast::<BlockHeader>() }
     }
 
     /// Pop a block of shape `key`, if one was freed.
@@ -201,9 +209,7 @@ impl Inner {
                 .compare_exchange_weak(head, new, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
             {
-                let header = self.header(index) as *const BlockHeader as *mut u8;
-                // SAFETY: the block starts right after its header.
-                return NonNull::new(unsafe { header.add(BLOCK_HEADER) });
+                return NonNull::new(self.block(index));
             }
             backoff.spin();
         }
@@ -514,12 +520,18 @@ mod tests {
     fn concurrent_allocate_and_free() {
         let arena = ChannelArena::new(page_size(), 1 << 30);
         let shapes = [(24, 8), (64, 8), (200, 16), (4096, 64), (40_000, 128)];
-        let handles: Vec<_> = (0..8u8)
+        // Under miri, just enough to reuse blocks of every shape from several threads.
+        let (threads, rounds) = if cfg!(miri) {
+            (3u8, 12)
+        } else {
+            (8, 20_000usize)
+        };
+        let handles: Vec<_> = (0..threads)
             .map(|t| {
                 let arena = arena.clone();
                 std::thread::spawn(move || {
                     let mut held = Vec::new();
-                    for i in 0..20_000usize {
+                    for i in 0..rounds {
                         let (size, align) = shapes[(i + t as usize) % shapes.len()];
                         let layout = Layout::from_size_align(size, align).unwrap();
                         let p = arena.allocate(layout).unwrap();
@@ -814,7 +826,148 @@ mod tests {
 /// a ring or a channel.
 #[cfg(test)]
 mod miri_tests {
+    use std::{
+        sync::{atomic::AtomicUsize, mpsc, Arc},
+        task::{Context, Poll, Waker},
+    };
+
+    use adaptif_gatotkaca_utils::{
+        GkAsyncWaker, GkTreiberChannel, GkTreiberChannelConfig, GkWaker,
+    };
+
     use super::*;
+
+    /// A freed block that is handed out again can be written whole.
+    #[test]
+    fn reused_block_is_writable() {
+        let arena = ChannelArena::new(4096, 1 << 20);
+        let layout = Layout::from_size_align(40, 8).unwrap();
+        let first = arena.allocate(layout).unwrap();
+        // SAFETY: allocated with this layout.
+        unsafe { arena.deallocate(first, layout) };
+        let again = arena.allocate(layout).unwrap();
+        assert_eq!(again, first);
+        // SAFETY: a 40-byte block that is ours, given back with its layout.
+        unsafe {
+            again.as_ptr().write_bytes(7, 40);
+            arena.deallocate(again, layout);
+        }
+        assert_eq!(arena.in_use(), 0);
+    }
+
+    /// A channel waker whose `unpark` gives other threads a turn, so that the receiver also
+    /// takes the task-cell path.
+    struct Yielding;
+
+    impl GkWaker for Yielding {
+        fn prepare(&mut self) {}
+
+        fn park(&self, _: Option<std::time::Duration>) {
+            std::thread::yield_now();
+        }
+
+        fn unpark(&self) {
+            std::thread::yield_now();
+        }
+    }
+
+    impl GkAsyncWaker for Yielding {
+        fn register(&mut self, _: &Waker) {}
+    }
+
+    /// A value that owns memory and counts its drops.
+    struct Value(Arc<AtomicUsize>, #[allow(dead_code)] String);
+
+    impl Drop for Value {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// The channel over this arena, which hands freed blocks out again: new senders, sends and
+    /// sender drops while the receiver takes and retires them, then while the receiver is
+    /// dropped. Every value is dropped once the sends and the receiver's drop have returned, with
+    /// a sender still alive, and the arena ends unused.
+    fn churn(receiver_polls: usize, lifo: bool) {
+        let arena = ChannelArena::new(4096, 1 << 22);
+        {
+            let config = GkTreiberChannelConfig::DEFAULT
+                .with_slab_nodes(1)
+                .with_grow_nodes(1)
+                .with_spin_polls(0)
+                .with_lifo(lifo);
+            let chan = GkTreiberChannel::<Value, Yielding, ChannelArena>::with_memory(
+                config,
+                arena.clone(),
+            )
+            .unwrap();
+            let mut rx = chan.receiver_with_waker(Yielding).unwrap();
+            let keep = chan.sender().unwrap();
+            let made = Arc::new(AtomicUsize::new(0));
+            let dropped = Arc::new(AtomicUsize::new(0));
+            let (alive_tx, alive_rx) = mpsc::channel();
+            let threads: Vec<_> = (0..2)
+                .map(|_| {
+                    let (chan, made, dropped) = (chan.clone(), made.clone(), dropped.clone());
+                    let alive = alive_tx.clone();
+                    std::thread::spawn(move || {
+                        for _ in 0..4 {
+                            let Ok(mut tx) = chan.sender() else { break };
+                            for _ in 0..2 {
+                                made.fetch_add(1, Ordering::SeqCst);
+                                let _ = tx.try_send(Value(dropped.clone(), "x".into()));
+                                std::thread::yield_now();
+                            }
+                        }
+                        // One sender that outlives the receiver.
+                        let mut last = chan.sender().ok();
+                        if let Some(tx) = last.as_mut() {
+                            made.fetch_add(1, Ordering::SeqCst);
+                            let _ = tx.try_send(Value(dropped.clone(), "y".into()));
+                        }
+                        let (release, held) = mpsc::channel::<()>();
+                        alive.send(release).unwrap();
+                        let _ = held.recv();
+                        drop(last);
+                    })
+                })
+                .collect();
+            let mut cx = Context::from_waker(Waker::noop());
+            for _ in 0..receiver_polls {
+                if let Poll::Ready(Ok(value)) = rx.poll_recv(&mut cx) {
+                    drop(value);
+                }
+                std::thread::yield_now();
+            }
+            drop(rx);
+            let releases: Vec<_> = (0..2).map(|_| alive_rx.recv().unwrap()).collect();
+            assert_eq!(
+                dropped.load(Ordering::SeqCst),
+                made.load(Ordering::SeqCst),
+                "a value is stranded"
+            );
+            drop(releases);
+            threads.into_iter().for_each(|t| t.join().unwrap());
+            drop(keep);
+        }
+        assert_eq!(arena.in_use(), 0, "a block was not given back");
+        assert_eq!(arena.ref_count(), 1);
+    }
+
+    #[test]
+    fn churn_receiver_dropped_early() {
+        churn(3, false);
+    }
+
+    #[test]
+    fn churn_receiver_dropped_late() {
+        churn(40, false);
+    }
+
+    #[test]
+    fn churn_lifo() {
+        churn(20, true);
+    }
 
     /// Clones on other threads, a block carved and given back through different clones: when the
     /// last handle drops, `Inner` and its segment are freed (miri fails the test on a leak).

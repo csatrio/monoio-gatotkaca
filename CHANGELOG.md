@@ -1,0 +1,42 @@
+# Changelog
+
+Changes to `adaptif-gatotkaca-monoio` and the other crates of this workspace, newest first. These crates are internal and
+not published to crates.io: a release is a git tag, `tokio-shim-v<tokio version>-gk.<N>`, which downstream workspaces pin
+for the engine and the `tokio` shim alike. This file starts at `gk.14`. For earlier changes see the tags and their
+messages, and [docs/RELEASES.md](docs/RELEASES.md) for the engine's versions.
+
+## tokio-shim-v1.54.1-gk.14 (2026-12-01)
+
+`tokio` 1.54.1+gk.14, `tokio-macros` 2.7.2+gk.14, `adaptif-gatotkaca-monoio` 0.11.0.
+
+### `adaptif-gatotkaca-monoio`
+
+#### Fixed
+
+- **Lost wakeups with `adaptif-gatotkaca-utils` 0.17.1**, in `uring::event_channel` and, with the `sync` feature, in
+  wakes from other threads. Since 0.17.1, while a sender is still inside the channel's `unpark`, a receiver that goes
+  back to sleep is woken only through the task waker it gave `poll_recv`. Both receivers gave it a waker that did
+  nothing, so the next sender woke nobody:
+  - an `event_channel` receiver could stay asleep although messages were queued, until something else polled it or the
+    last `EventSender` was dropped;
+  - a runtime could stay parked with a woken task not run, until another event woke it.
+
+  Both now pass a task waker that wakes. The earlier code asked for `adaptif-gatotkaca-utils = "0.17.0"`, which also
+  admits 0.17.1: a build of it that resolved 0.17.1 is affected.
+- **Undefined behaviour in the channels' memory arena** (under Stacked Borrows; Tree Borrows accepts the old code, and no
+  misbehaviour was observed). The pointer to a reused block was made from a reference to the block's header, which does
+  not cover the block. It is now made from the memory segment's pointer.
+
+#### Changed
+
+- Requires `adaptif-gatotkaca-utils` 0.17.1, which fixes use-after-frees and stranded sends in its channel, stacks and
+  job queue.
+
+#### Tests
+
+- Lost-wakeup tests for both sleep protocols: a forced interleaving (a sender held inside `unpark`, also with the
+  receiver dropped meanwhile) and runs against two sending threads.
+- Tests of the channel on the runtime's arena (sender churn while the receiver drains and drops), of reusing a freed
+  arena block, and of concurrent push and pop on the blocking pool's MPMC queue.
+- `scripts/check/loom-miri.sh` runs them, five more arena tests, and a second pass over several seeds that makes miri
+  reuse freed addresses (`MIRI_SEEDS`, default 8).

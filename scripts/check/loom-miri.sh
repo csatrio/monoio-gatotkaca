@@ -22,7 +22,11 @@
 #    in-memory transport with a pure-Rust test crypto provider) build with `tls-rustls` on top
 #    (MIRI_TLS_PKG). The modules of MIRI_SHIM_MODULES are unit tests of the tokio shim (the zero-copy
 #    lend registry `gk::zc` and the vendored tokio unit tests without FFI; MIRI_SHIM_PKG). Every
-#    module, of any list, must run at least one test.
+#    module, of any list, must run at least one test. The modules of MIRI_SEEDED (what runs
+#    `adaptif-gatotkaca-utils`' channel and job queue across threads) run again, once per seed of
+#    MIRI_SEEDS, with freed addresses handed out again (races of the compare-and-swap-on-an-address
+#    kind show only then) and more preemption. No `-Zmiri-strict-provenance`: utils makes pointers
+#    again from addresses.
 #
 #   scripts/check/loom-miri.sh [loom|miri]      # both by default
 set -uo pipefail
@@ -61,8 +65,10 @@ SHIM_GK_LOOM_GROUPS=(
 )
 
 # Lib test modules miri runs (a filter each; every one must run at least one test).
-# driver::gk_arena and the event channel run only their `miri_tests` (arena handles; a channel
-# without a ring); the rest of their tests use threads and sizes too slow under miri or a ring.
+# driver::gk_arena, driver::thread and the event channel run their `miri_tests` (the arena, the
+# channel over it, and the two sleep protocols over that channel without a ring, lost wakeups
+# included: a deadlock report). Of driver::gk_arena::tests, those without a ring that are quick
+# enough; the rest need a ring or minutes (many_threads_and_leftovers_are_dropped: about 4 min).
 # Left out (io_uring or other FFI miri cannot run): driver::fixed_buf, driver::buf_ring, time::deadline, blocking::tests (io_uring_setup),
 # multi_thread::steer (getifaddrs), the msghdr_pool probe test.
 MIRI_MODULES=(
@@ -70,11 +76,22 @@ MIRI_MODULES=(
   buf::vec_wrapper
   driver::msghdr_pool::tests::free_list driver::uring::lifecycle
   driver::gk_arena::miri_tests driver::msg_ring::event_channel::miri_tests
+  driver::thread::miri_tests
+  driver::gk_arena::tests::reuses_freed_blocks driver::gk_arena::tests::grows_by_segments
+  driver::gk_arena::tests::large_block driver::gk_arena::tests::concurrent_allocate_and_free
+  driver::gk_arena::tests::sender_outlives
   driver::op::send:: driver::chain
   blocking::queue blocking::mpmc blocking::idle
   io::ready io::interest io::util::split io::util::prefixed_io time::driver::wheel
   task::owned scheduler::tests
 )
+# Rerun over MIRI_SEEDS seeds with forced address reuse (see the header).
+MIRI_SEEDED=(
+  driver::gk_arena::miri_tests driver::msg_ring::event_channel::miri_tests
+  driver::thread::miri_tests blocking::mpmc
+)
+MIRI_SEEDS="${MIRI_SEEDS:-8}"
+MIRI_SEEDED_FLAGS="-Zmiri-disable-isolation -Zmiri-address-reuse-rate=1.0 -Zmiri-preemption-rate=0.1"
 # Modules that leak on purpose (a handle in driver::shared_fd, `Box::leak` for 'static buffers in
 # buf::io_buf): run with -Zmiri-ignore-leaks.
 MIRI_LEAKY=(driver::shared_fd buf::io_buf)
@@ -156,6 +173,20 @@ run_miri() {
       if [ "$n" -lt 1 ]; then gk_fail "miri: $m ran no test"; rc=1; else gk_ok "miri: $m ($n tests)"; fi
     fi
     rm -f "$log"
+  done
+  local seed
+  for m in "${MIRI_SEEDED[@]}"; do
+    gk_info "miri: $m ($MIRI_SEEDS seeds; $MIRI_SEEDED_FLAGS)"
+    for ((seed = 0; seed < MIRI_SEEDS; seed++)); do
+      log="$(mktemp)"
+      MIRIFLAGS="$MIRI_SEEDED_FLAGS -Zmiri-seed=$seed" CARGO_TARGET_DIR="$GK_ROOT/target/miri" \
+        cargo +nightly miri test "${PKG[@]}" -- "$m" >"$log" 2>&1
+      if [ $? != 0 ] || [ "$(passed "$log")" -lt 1 ]; then
+        cat "$log"; gk_fail "miri: $m (seed $seed)"; rc=1; rm -f "$log"; break
+      fi
+      rm -f "$log"
+    done
+    [ "$seed" = "$MIRI_SEEDS" ] && gk_ok "miri: $m ($MIRI_SEEDS seeds)"
   done
   return $rc
 }

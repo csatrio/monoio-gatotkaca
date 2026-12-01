@@ -6,6 +6,8 @@ pub(crate) mod gk_rc;
 pub(crate) mod linked_list;
 pub(crate) mod slab;
 pub(crate) mod spin_lock;
+#[cfg(test)]
+pub(crate) mod test_pause;
 pub(crate) mod thread_id;
 pub(crate) mod uring_detect;
 

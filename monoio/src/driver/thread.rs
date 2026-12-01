@@ -1,6 +1,9 @@
 #[cfg(feature = "unstable")]
 use std::sync::LazyLock;
-use std::{io, task::Waker};
+use std::{
+    io,
+    task::{Context, Poll, Waker},
+};
 
 use adaptif_gatotkaca_utils::{
     crossbeam_utils::CachePadded, FastU64Map, GkReceiver, GkSender, GkTreiberChannel,
@@ -66,6 +69,32 @@ pub(crate) fn waker_queue(
         .map_err(err)?;
     let keepalive = queue.sender().map_err(err)?;
     Ok((queue, receiver, keepalive))
+}
+
+/// The driver is about to sleep: mark it not awake, publish its waker to the queue and look
+/// once more. Either a sender sees the published waker (and, `awake` being false, wakes the
+/// driver) or this returns the waker it queued. `None`: nothing queued.
+///
+/// The task waker given to `poll_recv` must wake the driver too. While a sender is still inside
+/// [`DriverWaker`]'s `unpark`, `poll_recv` can't publish the `DriverWaker`; it publishes a clone
+/// of the task waker instead, and the next sender wakes only that (`adaptif-gatotkaca-utils`
+/// 0.17.1).
+pub(crate) fn publish_driver_waker(
+    receiver: &mut WakerReceiver,
+    driver: &std::sync::Arc<EventWaker>,
+) -> Option<Waker> {
+    driver
+        .awake
+        .store(false, std::sync::atomic::Ordering::Release);
+    // Pairs with the fence in `EventWaker` users (timer, Ctrl-C): either they see
+    // `awake == false` and write the eventfd, or we see their change.
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    // A waker left published while we are awake costs its claimer no write.
+    let task = Waker::from(driver.clone());
+    match receiver.poll_recv(&mut Context::from_waker(&task)) {
+        Poll::Ready(Ok(waker)) => Some(waker),
+        _ => None,
+    }
 }
 
 // Remote-waker queue of each runtime, by thread id (ids are small and unique: no hashing
@@ -246,3 +275,199 @@ impl<T> TargetCache<T> {
 
 #[cfg(all(test, loom))]
 mod loom_tests;
+
+/// Run by miri (scripts/check/loom-miri.sh) and natively: the remote-waker queue's sleep
+/// protocol, without a ring. The driver "sleeps" on the eventfd.
+#[cfg(all(test, not(loom)))]
+mod miri_tests {
+    use std::{
+        os::fd::{AsRawFd, FromRawFd},
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc, Arc, Barrier,
+        },
+        task::Wake,
+    };
+
+    use super::*;
+    use crate::utils::test_pause::{sleep_on, PAUSE};
+
+    /// A task's waker, counting its wakes.
+    #[derive(Default)]
+    struct Counted(AtomicUsize);
+
+    impl Wake for Counted {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Counted {
+        fn count(&self) -> usize {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    /// A waker queue woken through an eventfd (no ring, no futex).
+    fn driver() -> (Arc<EventWaker>, WakerQueue, WakerReceiver, WakerSender) {
+        // SAFETY: no preconditions.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
+        assert!(fd >= 0);
+        // SAFETY: a fresh fd that nothing else owns.
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let waker = Arc::new(EventWaker::new(file, None, false));
+        let (queue, receiver, keepalive) = waker_queue(waker.clone()).unwrap();
+        (waker, queue, receiver, keepalive)
+    }
+
+    fn awake(driver: &EventWaker) {
+        driver.awake.store(true, Ordering::Release);
+    }
+
+    /// Sender A has woken the driver and is held inside `unpark`; the driver has taken A's waker
+    /// and gone back to sleep.
+    struct HeldWake {
+        driver: Arc<EventWaker>,
+        queue: WakerQueue,
+        receiver: WakerReceiver,
+        keepalive: WakerSender,
+        woken: Arc<Counted>,
+        resume: mpsc::Sender<()>,
+        finish: mpsc::Sender<()>,
+        a: std::thread::JoinHandle<()>,
+    }
+
+    fn held_wake() -> HeldWake {
+        let (driver, queue, mut receiver, keepalive) = driver();
+        let woken = Arc::new(Counted::default());
+        assert!(publish_driver_waker(&mut receiver, &driver).is_none());
+        let (reached_tx, reached) = mpsc::channel();
+        let (resume, resume_rx) = mpsc::channel();
+        let (finish, finish_rx) = mpsc::channel::<()>();
+        let mut sender = queue.sender().unwrap();
+        let task = Waker::from(woken.clone());
+        let a = std::thread::spawn(move || {
+            PAUSE.with(|p| *p.borrow_mut() = Some((reached_tx, resume_rx)));
+            assert!(sender.try_send(task).is_ok());
+            finish_rx.recv().unwrap();
+        });
+        reached.recv().unwrap();
+        sleep_on(driver.as_raw_fd());
+        awake(&driver);
+        receiver.try_recv().expect("A's waker").wake();
+        assert!(receiver.try_recv().is_none());
+        assert!(publish_driver_waker(&mut receiver, &driver).is_none());
+        HeldWake {
+            driver,
+            queue,
+            receiver,
+            keepalive,
+            woken,
+            resume,
+            finish,
+            a,
+        }
+    }
+
+    /// A wake that comes while an earlier sender is still inside `unpark` wakes the driver.
+    #[test]
+    fn wake_during_a_held_unpark_wakes_the_driver() {
+        let HeldWake {
+            driver,
+            queue,
+            mut receiver,
+            keepalive,
+            woken,
+            resume,
+            finish,
+            a,
+        } = held_wake();
+        let mut sender = queue.sender().unwrap();
+        let task = Waker::from(woken.clone());
+        let (sent, sent_rx) = mpsc::channel();
+        let (b_finish, b_finish_rx) = mpsc::channel::<()>();
+        let b = std::thread::spawn(move || {
+            assert!(sender.try_send(task).is_ok());
+            sent.send(()).unwrap();
+            b_finish_rx.recv().unwrap();
+        });
+        sent_rx.recv().unwrap();
+        // B's wake, with A still held.
+        sleep_on(driver.as_raw_fd());
+        awake(&driver);
+        receiver.try_recv().expect("B's waker").wake();
+        assert_eq!(woken.count(), 2);
+        resume.send(()).unwrap();
+        finish.send(()).unwrap();
+        b_finish.send(()).unwrap();
+        a.join().unwrap();
+        b.join().unwrap();
+        drop(keepalive);
+    }
+
+    /// The receiver is dropped while the clone of the driver's task waker is published: the clone
+    /// is dropped, so nothing keeps the `EventWaker` (and its eventfd) alive.
+    #[test]
+    fn receiver_dropped_with_the_task_waker_published() {
+        let HeldWake {
+            driver,
+            queue,
+            receiver,
+            keepalive,
+            resume,
+            finish,
+            a,
+            ..
+        } = held_wake();
+        drop(receiver);
+        resume.send(()).unwrap();
+        finish.send(()).unwrap();
+        a.join().unwrap();
+        drop(keepalive);
+        drop(queue);
+        assert_eq!(Arc::strong_count(&driver), 1);
+    }
+
+    /// The driver's drain-publish-sleep loop (as in `inner_park`) against two waking threads, in
+    /// whatever schedule miri's seed picks. A lost wakeup leaves every thread blocked.
+    #[test]
+    fn driver_is_woken_by_every_remote_waker() {
+        const N: usize = 6;
+        let (driver, queue, mut receiver, keepalive) = driver();
+        let woken = Arc::new(Counted::default());
+        let done = Arc::new(Barrier::new(3));
+        let threads: Vec<_> = (0..2)
+            .map(|_| {
+                let mut sender = queue.sender().unwrap();
+                let (done, woken) = (done.clone(), woken.clone());
+                std::thread::spawn(move || {
+                    for _ in 0..N {
+                        assert!(sender.try_send(Waker::from(woken.clone())).is_ok());
+                        std::thread::yield_now();
+                    }
+                    done.wait();
+                })
+            })
+            .collect();
+        while woken.count() < 2 * N {
+            let mut need_wait = true;
+            while let Some(waker) = receiver.try_recv() {
+                waker.wake();
+                need_wait = false;
+            }
+            if need_wait {
+                if let Some(waker) = publish_driver_waker(&mut receiver, &driver) {
+                    waker.wake();
+                    need_wait = false;
+                }
+            }
+            if need_wait && woken.count() < 2 * N {
+                sleep_on(driver.as_raw_fd());
+            }
+            awake(&driver);
+        }
+        done.wait();
+        threads.into_iter().for_each(|t| t.join().unwrap());
+        drop(keepalive);
+    }
+}

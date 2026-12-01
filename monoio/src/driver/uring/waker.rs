@@ -107,6 +107,19 @@ impl EventWaker {
     }
 }
 
+/// The driver as a task: the waker `thread::publish_driver_waker` passes to the waker queue's
+/// `poll_recv`.
+#[cfg(feature = "sync")]
+impl std::task::Wake for EventWaker {
+    fn wake(self: std::sync::Arc<Self>) {
+        let _ = EventWaker::wake(&self);
+    }
+
+    fn wake_by_ref(self: &std::sync::Arc<Self>) {
+        let _ = EventWaker::wake(self);
+    }
+}
+
 impl AsRawFd for EventWaker {
     fn as_raw_fd(&self) -> RawFd {
         self.raw
@@ -146,13 +159,16 @@ impl adaptif_gatotkaca_utils::GkWaker for DriverWaker {
 
     #[inline]
     fn unpark(&self) {
-        let _ = self.0.wake();
+        let _ = EventWaker::wake(&self.0);
+        #[cfg(test)]
+        crate::utils::test_pause::after_ring();
     }
 }
 
 #[cfg(feature = "sync")]
 impl adaptif_gatotkaca_utils::GkAsyncWaker for DriverWaker {
-    /// Nothing to remember: the driver waits on the eventfd, not on a task.
+    /// Nothing to remember: the driver waits on the eventfd, not on a task. (The task waker still
+    /// has to wake the driver: see `thread::publish_driver_waker`.)
     #[inline]
     fn register(&mut self, _waker: &std::task::Waker) {}
 }

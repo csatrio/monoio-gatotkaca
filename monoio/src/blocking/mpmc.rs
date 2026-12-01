@@ -400,6 +400,52 @@ mod tests {
         assert_eq!(Arc::strong_count(&counter), 1);
     }
 
+    /// Two producers, which recycle their lanes' nodes, against two workers that reap lanes and
+    /// take shared chains over: every job comes out once.
+    #[test]
+    fn concurrent_push_and_pop() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        const N: usize = 12;
+        let q = Arc::new(MpmcQueue::<Box<usize>>::new(2, 2, Duration::ZERO));
+        let (count, sum) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let producers: Vec<_> = (0..2)
+            .map(|p| {
+                let q = q.clone();
+                std::thread::spawn(move || {
+                    let lane = q.register();
+                    for i in 0..N {
+                        // SAFETY: only this thread uses `lane`.
+                        unsafe { q.push(&lane, Box::new(p * N + i)) };
+                        std::thread::yield_now();
+                    }
+                })
+            })
+            .collect();
+        let workers: Vec<_> = (0..2)
+            .map(|_| {
+                let (q, count, sum) = (q.clone(), count.clone(), sum.clone());
+                std::thread::spawn(move || {
+                    while count.load(SeqCst) < 2 * N {
+                        if let Pop::Taken(batch) = q.pop(0) {
+                            for job in batch {
+                                sum.fetch_add(*job, SeqCst);
+                                count.fetch_add(1, SeqCst);
+                                std::thread::yield_now();
+                            }
+                        }
+                        std::thread::yield_now();
+                    }
+                })
+            })
+            .collect();
+        producers
+            .into_iter()
+            .chain(workers)
+            .for_each(|t| t.join().unwrap());
+        assert_eq!(count.load(SeqCst), 2 * N);
+        assert_eq!(sum.load(SeqCst), (0..2 * N).sum::<usize>());
+    }
+
     #[test]
     fn producer_drains_its_lane() {
         let q = MpmcQueue::<u32>::new(1, 4, Duration::from_micros(50));

@@ -898,23 +898,9 @@ impl IoUringDriver {
                 let published = {
                     // SAFETY: as in `recv_remote_waker`; the borrow ends with this block, before
                     // the waker it returns is woken.
-                    let mut inner = unsafe { UringInner::borrow_mut(&self.inner) };
-                    inner
-                        .shared_waker
-                        .awake
-                        .store(false, std::sync::atomic::Ordering::Release);
-                    // Pairs with the fence in `EventWaker` users (timer, Ctrl-C): either they see
-                    // `awake == false` and write the eventfd, or we see their change.
-                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-
-                    // Publish the queue's `DriverWaker` and look once more: either a sender sees
-                    // it (and, `awake` being false, writes the eventfd) or we take its waker here.
-                    // A waker left published while we are awake costs its claimer no write.
-                    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-                    match inner.waker_rx.poll_recv(&mut cx) {
-                        std::task::Poll::Ready(Ok(w)) => Some(w),
-                        _ => None,
-                    }
+                    let mut guard = unsafe { UringInner::borrow_mut(&self.inner) };
+                    let inner = &mut *guard;
+                    super::thread::publish_driver_waker(&mut inner.waker_rx, &inner.shared_waker)
                 };
                 if let Some(w) = published {
                     w.wake();
