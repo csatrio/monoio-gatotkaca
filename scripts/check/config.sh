@@ -1,4 +1,5 @@
 # shellcheck shell=bash
+# shellcheck disable=SC2034  # the settings are read by the scripts that source this file
 # Per-repository settings for the check scripts (monoio-gatotkaca-zc).
 
 # Cargo features used by clippy, tests and the tree guard: every feature of the engine that builds on

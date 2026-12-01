@@ -1,0 +1,5 @@
+# Sourced files are checked too; the scripts source them relative to their own directory or to
+# scripts/ ($GK_SCRIPTS_DIR).
+external-sources=true
+source-path=SCRIPTDIR
+source-path=SCRIPTDIR/..

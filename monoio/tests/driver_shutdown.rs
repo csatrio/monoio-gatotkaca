@@ -516,6 +516,7 @@ impl Drop for DropProbe {
 
 /// A future that never completes and hands a clone of its waker to `slot` on each poll (so the
 /// waker outlives the runtime there, as one kept by a channel of another runtime would).
+#[cfg(feature = "sync")]
 async fn park_waker_in(slot: std::sync::Arc<Mutex<Option<std::task::Waker>>>) {
     poll_fn(|cx| {
         *slot.lock().unwrap() = Some(cx.waker().clone());
@@ -525,6 +526,7 @@ async fn park_waker_in(slot: std::sync::Arc<Mutex<Option<std::task::Waker>>>) {
 }
 
 /// Wait for `rx` (a test thread's result) at most `secs` seconds: a hang fails the test.
+#[cfg(feature = "sync")]
 fn recv_within<T>(rx: &std::sync::mpsc::Receiver<T>, secs: u64, what: &str) -> T {
     rx.recv_timeout(Duration::from_secs(secs))
         .unwrap_or_else(|e| panic!("{what}: no result within {secs} s ({e})"))

@@ -72,5 +72,5 @@ bad="$(cargo tree -p tokio -e normal,build --prefix none --format '{p}' 2>/dev/n
 if [ -z "$bad" ]; then gk_ok "tree: the shim pulls none of mio, tokio-util, tokio-stream, tower-service, native-tls, openssl"
 else fail "tree: forbidden dependencies of the shim: $bad"; fi
 
-[ $rc = 0 ] && gk_ok "shim-build: all checks passed" || gk_fail "shim-build: FAILED"
+if [ $rc = 0 ]; then gk_ok "shim-build: all checks passed"; else gk_fail "shim-build: FAILED"; fi
 exit $rc

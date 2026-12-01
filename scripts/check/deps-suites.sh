@@ -218,9 +218,9 @@ run_suite() { # name
     (cd "$wd" && timeout "$TIMEOUT" cargo "${cfg[@]}" test -j "$JOBS" --doc --no-fail-fast "${a[@]}" -- "${docskips[@]}") >"$tlog.doc" 2>&1
     local drc=$?
     cat "$tlog.doc" >>"$tlog"; rm -f "$tlog.doc"
-    if [ $drc != 0 ] && grep -q 'no library targets found' "$tlog"; then drc=0; fi
-    [ $rc = 0 ] && rc=$drc
-    return $rc
+    if [ "$drc" != 0 ] && grep -q 'no library targets found' "$tlog"; then drc=0; fi
+    [ "$rc" = 0 ] && rc="$drc"
+    return "$rc"
   }
   gk_with_lock "deps-suites: $n tests (in $d)" run_tests || run_rc=$?
   local p f i

@@ -15,8 +15,6 @@ publish = false
 tokio = { path = "../tokio-shim", features = ["net", "io-util", "macros", "sync", "time", "rt-multi-thread"] }
 monoio = { package = "adaptif-gatotkaca-monoio", path = "../monoio", default-features = false, features = ["sync", "min-kernel-6-13"] }
 hyper = { version = "1", features = ["http1", "http2", "server"] }
-hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1", "http2"] }
-http-body-util = "0.1"
 bytes = "1"
 
 [features]
@@ -29,3 +27,6 @@ zc = ["tokio/gk-metrics"]
 # tests/hyper_client_keepalive.rs: hyper client + server on a multi-worker shim runtime (#1329).
 tokio = { path = "../tokio-shim", features = ["net", "io-util", "macros", "sync", "time", "rt-multi-thread"] }
 hyper = { version = "1", features = ["http1", "server", "client"] }
+# The examples' and tests' hyper helpers (the library has its own `TokioIo`).
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1", "http2"] }
+http-body-util = "0.1"

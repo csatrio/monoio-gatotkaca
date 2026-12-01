@@ -59,7 +59,7 @@ SHIM_LOOM_GROUPS=(
 )
 # The shim's own models, which need its `gk` feature: the lend registry of `gk::zc` (#1497; the
 # loom build compiles only `gk/zc/lent.rs` of it, `crate::net` is left out under loom).
-SHIM_GK_LOOM_PKG=(-p tokio --features full,gk --lib)
+SHIM_GK_LOOM_PKG=(-p tokio --features "full,gk" --lib)
 SHIM_GK_LOOM_GROUPS=(
   "gk::zc::lent::loom_tests 3 5"
 )
@@ -96,14 +96,14 @@ MIRI_SEEDED_FLAGS="-Zmiri-disable-isolation -Zmiri-address-reuse-rate=1.0 -Zmiri
 # buf::io_buf): run with -Zmiri-ignore-leaks.
 MIRI_LEAKY=(driver::shared_fd buf::io_buf)
 # Modules that need the rustls TLS layer (no crypto provider feature: the tests bring their own).
-MIRI_TLS_PKG=(-p adaptif-gatotkaca-monoio --features sync,tls-rustls --lib)
+MIRI_TLS_PKG=(-p adaptif-gatotkaca-monoio --features "sync,tls-rustls" --lib)
 MIRI_TLS_MODULES=(tls::rustls::stream::split_tests)
 # Unit tests of the tokio shim without io_uring FFI: the lend registry of `gk::zc` (Z1) and the vendored
 # tokio unit tests (sync, io::util, util, future, signal's ReusableBoxFuture, the engine Ready/Interest
 # mapping). Left out: tests that build a runtime (io_uring_setup: `sync::tests::notify::watch_test`,
 # `util::idle_notified_set`), sockets and signal handlers (`net::sys`, `signal::unix`,
 # `signal::registry`); `io::stdio_common` is `cfg_attr(miri, ignore)` upstream.
-MIRI_SHIM_PKG=(-p tokio --no-default-features --features full,gk --lib)
+MIRI_SHIM_PKG=(-p tokio --no-default-features --features "full,gk" --lib)
 MIRI_SHIM_MODULES=(
   gk::zc::tests gk::fixed::tests
   future::maybe_done io::engine io::util:: signal::reusable_box
@@ -126,6 +126,7 @@ run_loom_groups() {
     log="$(mktemp)"
     gk_info "loom: $filter $extra (LOOM_MAX_PREEMPTIONS=$pre; ${pkg[*]})"
     # $extra unquoted on purpose: libtest arguments, none with a space.
+    # shellcheck disable=SC2086  # $extra: several libtest arguments, split on purpose
     RUSTFLAGS="--cfg loom -C debug-assertions -C overflow-checks" LOOM_MAX_PREEMPTIONS="$pre" LOOM_MAX_BRANCHES="$branches" \
       CARGO_TARGET_DIR="$GK_ROOT/target/loom" \
       cargo test "${pkg[@]}" --release -- "$filter" $extra 2>&1 | tee "$log"
@@ -179,9 +180,8 @@ run_miri() {
     gk_info "miri: $m ($MIRI_SEEDS seeds; $MIRI_SEEDED_FLAGS)"
     for ((seed = 0; seed < MIRI_SEEDS; seed++)); do
       log="$(mktemp)"
-      MIRIFLAGS="$MIRI_SEEDED_FLAGS -Zmiri-seed=$seed" CARGO_TARGET_DIR="$GK_ROOT/target/miri" \
-        cargo +nightly miri test "${PKG[@]}" -- "$m" >"$log" 2>&1
-      if [ $? != 0 ] || [ "$(passed "$log")" -lt 1 ]; then
+      if ! MIRIFLAGS="$MIRI_SEEDED_FLAGS -Zmiri-seed=$seed" CARGO_TARGET_DIR="$GK_ROOT/target/miri" \
+        cargo +nightly miri test "${PKG[@]}" -- "$m" >"$log" 2>&1 || [ "$(passed "$log")" -lt 1 ]; then
         cat "$log"; gk_fail "miri: $m (seed $seed)"; rc=1; rm -f "$log"; break
       fi
       rm -f "$log"

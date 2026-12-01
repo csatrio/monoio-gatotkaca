@@ -111,6 +111,7 @@ async fn read_n(stream: &TcpStream, n: usize) -> Vec<u8> {
     got
 }
 
+#[cfg(feature = "async-cancel")]
 async fn settle() {
     for _ in 0..4 {
         monoio::time::sleep(Duration::from_millis(5)).await;
@@ -461,8 +462,10 @@ impl Drop for Tracked {
     }
 }
 
+#[cfg(feature = "async-cancel")]
 const N: usize = 64;
 
+#[cfg(feature = "async-cancel")]
 /// Start `N` vectored sends on a full socket, drop them all, and return the allocations the
 /// drops made.
 fn drop_in_flight(stream: &TcpStream, drops: &Rc<Cell<usize>>) -> u64 {

@@ -100,6 +100,7 @@ const _: () = {
     let () = <monoio::net::unix::UnixOwnedWriteHalf as NotSend<_>>::OK;
 };
 
+#[cfg(feature = "bytes")]
 fn assert_send<T: Send>(_: &T) {}
 
 // ---- harness ----

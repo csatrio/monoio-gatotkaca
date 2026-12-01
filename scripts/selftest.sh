@@ -49,7 +49,9 @@ GK_TREE_STRICT=1 GK_TREE_KNOWN_FILE_OVERRIDE="$tmp/known" expect fail "GK_TREE_S
 
 # --- check.sh rejects unknown step names (a typo must not end in "all checks passed")
 for a in "--only nosuch" "--skip nosuch" "--only fmt,nosuch"; do
-  rc=0; out="$("$GK_SCRIPTS_DIR/check.sh" $a 2>&1)" || rc=$?
+  rc=0
+  # shellcheck disable=SC2086  # $a: an option and its value, split on purpose
+  out="$("$GK_SCRIPTS_DIR/check.sh" $a 2>&1)" || rc=$?
   if [ $rc = 2 ] && printf '%s' "$out" | grep -q "unknown step 'nosuch'" && ! printf '%s' "$out" | grep -q "all checks passed"; then
     gk_ok "check.sh $a is rejected"
   else gk_fail "check.sh $a: wanted rc=2 and an 'unknown step' error, got rc=$rc"; fails=$((fails + 1)); fi
@@ -82,6 +84,7 @@ else gk_fail "stale lock: a live lock was removed"; fails=$((fails + 1)); fi
 for kind in empty garbage; do
   case $kind in empty) : > "$lk";; garbage) printf 'not a lock\n' > "$lk";; esac
   touch -d '1 minute ago' "$lk"
+  # shellcheck disable=SC2016  # the inner bash expands the script's variables
   if GK_LOCK_FILE="$lk" timeout 20 bash -c '. "$1/lib/common.sh"; GK_LOCK_FILE="$2"; gk_lock_acquire selftest "$3" >/dev/null 2>&1 && grep -q "^pid=$$" "$GK_LOCK_FILE" && gk_lock_release' _ "$GK_SCRIPTS_DIR" "$lk" "$kind lock" && [ ! -e "$lk" ]; then
     gk_ok "$kind lock (no pid, old): removed and taken, no hang"
   else gk_fail "$kind lock (no pid, old): not recovered"; fails=$((fails + 1)); fi
@@ -94,13 +97,17 @@ rm -f "$lk"
 # live holder: acquire must wait (not steal) while the holder lives
 sleep 30 & hp=$!
 printf 'owner=x\nhost=%s\npid=%s\nstarted=0\ncommand=live\n' "$(hostname)" "$hp" > "$lk"
-rc=0; GK_LOCK_FILE="$lk" timeout 8 bash -c '. "$1/lib/common.sh"; GK_LOCK_FILE="$2"; gk_lock_acquire selftest x >/dev/null 2>&1' _ "$GK_SCRIPTS_DIR" "$lk" || rc=$?
+rc=0
+# shellcheck disable=SC2016  # the inner bash expands the script's variables
+GK_LOCK_FILE="$lk" timeout 8 bash -c '. "$1/lib/common.sh"; GK_LOCK_FILE="$2"; gk_lock_acquire selftest x >/dev/null 2>&1' _ "$GK_SCRIPTS_DIR" "$lk" || rc=$?
 kill "$hp" 2>/dev/null; wait "$hp" 2>/dev/null
 if [ $rc = 124 ] && [ "$(sed -n 's/^pid=//p' "$lk")" = "$hp" ]; then gk_ok "live holder: acquire waits and the lock is kept"
 else gk_fail "live holder: rc=$rc (want 124, timeout)"; fails=$((fails + 1)); fi
 rm -f "$lk"
 # unwritable lock location: fails loudly instead of waiting (/dev/full as the lock dir stand-in)
-rc=0; out="$(GK_LOCK_FILE="/proc/nonexistent/test.lock" timeout 20 bash -c '. "$1/lib/common.sh"; GK_LOCK_FILE="$2"; gk_lock_acquire selftest x' _ "$GK_SCRIPTS_DIR" "/proc/nonexistent/test.lock" 2>&1)" || rc=$?
+rc=0
+# shellcheck disable=SC2016  # the inner bash expands the script's variables
+out="$(GK_LOCK_FILE="/proc/nonexistent/test.lock" timeout 20 bash -c '. "$1/lib/common.sh"; GK_LOCK_FILE="$2"; gk_lock_acquire selftest x' _ "$GK_SCRIPTS_DIR" "/proc/nonexistent/test.lock" 2>&1)" || rc=$?
 if [ $rc = 1 ] && printf '%s' "$out" | grep -q 'cannot write the test lock'; then gk_ok "unwritable lock: fails loudly (rc=1)"
 else gk_fail "unwritable lock: rc=$rc out=$out"; fails=$((fails + 1)); fi
 rm -f "$lk" "$lk.guard"
@@ -116,6 +123,7 @@ if gk_need strace "apt install strace" >/dev/null 2>&1; then
       ignore-term) zchild="{ (trap '' TERM; exec sleep $zn) & }" ;;
       setsid) zchild="(setsid sleep $zn &)" ;;
     esac
+    # shellcheck disable=SC2016  # the inner bash expands the script's variables
     ZC_SERVER_LIFETIME=2 timeout 60 bash -c '. "$1/lib/common.sh"; . "$1/zc/run.sh"
       zc_serve_and_fetch "$2/out" "$3" "cd $2/www && $4 ; exec python3 -I -m http.server $3 --bind 127.0.0.1" "http://127.0.0.1:$3/"' _ "$GK_SCRIPTS_DIR" "$tmp" "$zport" "$zchild" >/dev/null 2>&1 || rc=$?
     # exact command line match: `pgrep -f` would also match the calling shell
@@ -162,5 +170,5 @@ tvx fail "shim version is stale"    "1.54.1+gk.1" "2.7.2+gk.5" "tokio-shim-v1.54
 tvx fail "macros version is stale"  "1.54.1+gk.5" "2.7.2+gk.1" "tokio-shim-v1.54.1-gk.5"
 
 "$GK_SCRIPTS_DIR/zc-check.sh" --selftest || fails=$((fails + 1))
-[ $fails = 0 ] && gk_info "selftest: all good" || gk_info "selftest: $fails failure(s)"
+if [ $fails = 0 ]; then gk_info "selftest: all good"; else gk_info "selftest: $fails failure(s)"; fi
 exit $((fails > 0))

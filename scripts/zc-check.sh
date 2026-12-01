@@ -36,6 +36,7 @@ if [ $selftest = 1 ]; then
 fi
 [ $only_selftest = 1 ] && exit $rc
 
+# shellcheck disable=SC2317,SC2086  # run_cases: called through gk_with_lock; its unquoted $-tests are counters
 run_cases() {
   local f name outdir ran=0 skipped=0 failed=0 why
   outdir="$(mktemp -d)"

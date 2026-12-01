@@ -60,6 +60,9 @@ rustls = { version = "0.23.46", default-features = false, features = ["std", "tl
 futures = "0.3.34"
 local-sync = "0.1.1"
 tempfile = "3.27.0"
+# The tests and examples use `#[monoio::test]` and `#[monoio::main]`: with this, they also build
+# under `--no-default-features` (the lib's own build does not see dev-dependencies).
+monoio = { package = "adaptif-gatotkaca-monoio", path = ".", default-features = false, features = ["macros"] }
 
 # The `*::loom_tests` models, with `--cfg loom`. A normal (not dev-) dependency so that the lib also builds
 # under `--cfg loom` as a dependency: the tokio shim's own loom models (scripts/check/loom-miri.sh) build
@@ -120,6 +123,11 @@ tls-rustls-aws-lc-rs = ["tls-rustls", "rustls/aws_lc_rs"]
 # provider as for `tls-rustls`
 ktls = ["tls-rustls", "min-kernel-6-13"]
 default = ["async-cancel", "bytes", "macros", "utils"]
+
+# pins its threads
+[[example]]
+name = "wake_latency"
+required-features = ["utils"]
 
 # load reproducer for round 2 (docs/performance-improvement/round2/W0-repro.md)
 [[example]]

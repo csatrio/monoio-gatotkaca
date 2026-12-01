@@ -19,14 +19,15 @@ up="${TOKIO_TESTS_DIR:-}"
 if [ -z "$up" ]; then
   for d in "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/tokio-1.54.1/tests; do [ -d "$d" ] && up="$d"; done
 fi
-[ -n "$up" ] && [ -d "$up" ] || {
+if [ -z "$up" ] || [ ! -d "$up" ]; then
   gk_fail "tokio 1.54.1 tests not found (set TOKIO_TESTS_DIR, or 'cargo fetch' a crate depending on tokio = \"=1.54.1\")"
   exit 1
-}
+fi
 [ -f "$skipped_md" ] || { gk_fail "missing $skipped_md"; exit 1; }
 
 rc=0
 # Rows of the SKIPPED.md file table: "| `name` | reason |" (name without .rs).
+# shellcheck disable=SC2016  # the backticks are literal Markdown, not a command substitution
 mapfile -t listed < <(sed -n 's/^| `\([A-Za-z0-9_]*\)` |.*/\1/p' "$skipped_md" | sort)
 declare -A is_listed=()
 for f in "${listed[@]}"; do

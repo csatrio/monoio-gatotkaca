@@ -5,11 +5,12 @@
 //! allocates nothing. A counting allocator (per thread) checks the allocations; every test
 //! runs on a fresh thread so the pool starts empty.
 
+#[cfg(feature = "async-cancel")]
+use std::time::Duration;
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
     net::SocketAddr,
-    time::Duration,
 };
 
 use monoio::{
@@ -77,6 +78,7 @@ where
     .unwrap();
 }
 
+#[cfg(feature = "async-cancel")]
 /// Run the driver a few times so that pending CQEs are processed.
 async fn settle() {
     for _ in 0..8 {

@@ -483,11 +483,14 @@ async fn detach_copies_and_recycles_at_once() {
     #[cfg(feature = "metrics")]
     assert_eq!(ring.stats().recycled, 1);
 
-    b.write_all(b"bytes").unwrap();
-    let buf = ring.take(recv_one(&a, &ring).await).unwrap();
-    assert_eq!(buf.into_bytes(), &b"bytes"[..]);
-    #[cfg(feature = "metrics")]
-    assert_eq!(ring.stats().recycled, 2);
+    #[cfg(feature = "bytes")]
+    {
+        b.write_all(b"bytes").unwrap();
+        let buf = ring.take(recv_one(&a, &ring).await).unwrap();
+        assert_eq!(buf.into_bytes(), &b"bytes"[..]);
+        #[cfg(feature = "metrics")]
+        assert_eq!(ring.stats().recycled, 2);
+    }
 }
 
 #[monoio::test(timer_enabled = true)]

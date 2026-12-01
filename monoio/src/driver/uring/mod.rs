@@ -2772,9 +2772,12 @@ impl std::ops::DerefMut for InnerMut<'_> {
     }
 }
 
-#[cfg(debug_assertions)]
+/// In every build, so that the explicit `drop`s that end a borrow early mean the same in release
+/// (nothing to do there) as with debug assertions.
 impl Drop for InnerMut<'_> {
+    #[inline]
     fn drop(&mut self) {
+        #[cfg(debug_assertions)]
         borrow_track::release(self.key);
     }
 }

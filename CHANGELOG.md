@@ -40,3 +40,11 @@ messages, and [docs/RELEASES.md](docs/RELEASES.md) for the engine's versions.
   arena block, and of concurrent push and pop on the blocking pool's MPMC queue.
 - `scripts/check/loom-miri.sh` runs them, five more arena tests, and a second pass over several seeds that makes miri
   reuse freed addresses (`MIRI_SEEDS`, default 8).
+
+### Lint cleanup
+
+- Clippy with `-D warnings` is clean in debug and release, with and without default features. The driver's borrow
+  guard now implements `Drop` in every build (empty without debug assertions).
+- The tests and examples build under `--no-default-features` (a dev-dependency enables `macros`; test items are gated on
+  the features they need). `tokio-shim-tests` takes `hyper-util` and `http-body-util` as dev-dependencies.
+- `shellcheck` is clean (`.shellcheckrc` at the root).
