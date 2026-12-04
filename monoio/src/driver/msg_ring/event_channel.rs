@@ -1,7 +1,7 @@
 //! A channel from any thread into a runtime thread, without locks on the message path.
 //!
-//! - Messages go through a `GkTreiberChannel` (`adaptif-gatotkaca-utils`, FIFO per producer)
-//!   on a [`ChannelArena`](crate::driver::gk_arena::ChannelArena): each sending thread pushes
+//! - Messages go through a `GkTreiberChannel` (`adaptif-gatotkaca-utils`, FIFO per producer):
+//!   each sending thread pushes
 //!   onto its own stack with one compare-and-swap, and the receiver takes one stack at a time
 //!   with one swap. Each thread keeps one `GkSender` per channel in a thread-local cache, so an
 //!   [`EventSender`] stays `Send + Sync + Clone`.
@@ -17,7 +17,7 @@
 //!   channel can't have the `BellWaker` back: it publishes a clone of the waker the receiver
 //!   passed to `poll_recv` and wakes only that (utils 0.17.1 and later), so that waker rings too
 //!   (`BellContext`).
-//! - A thread's cached sender holds its channel (and the channel's arena) until the thread
+//! - A thread's cached sender holds its channel until the thread
 //!   exits or drops it: at its next send into another channel, when it drops the last
 //!   `EventSender` or the receiver of any channel, or when [`drop_dead_senders`] runs (a
 //!   multi-thread runtime's shutdown, once its workers are gone). Each drops every cached sender
@@ -43,13 +43,12 @@ use std::{
 };
 
 use adaptif_gatotkaca_utils::{
-    crossbeam_utils::CachePadded, FastU64Map, GkAsyncWaker, GkReceiver, GkSender, GkTreiberChannel,
-    GkTreiberChannelConfig, GkTreiberChannelError, GkTrySendError, GkWaker,
+    crossbeam_utils::CachePadded, FastU64Map, GkAsyncWaker, GkHeapMemory, GkReceiver, GkSender,
+    GkTreiberChannel, GkTreiberChannelConfig, GkTreiberChannelError, GkTrySendError, GkWaker,
 };
 
 use super::super::{
     doorbell::{self, BellAddr, Doorbell},
-    gk_arena::ChannelArena,
     raw::{self, opcode, types, RawOp},
 };
 use crate::utils::gk_rc::{gk_new, impl_gk_rc, GkRefCounted, GkSharedFd};
@@ -166,12 +165,10 @@ impl EventChannelBuilder {
             .with_slab_nodes(slab)
             .with_grow_nodes(slab)
             .with_spin_polls(0);
-        // The arena maps lazily; `queued` enforces the capacity, so no byte limit here.
-        let arena = ChannelArena::new(slab * 32, usize::MAX);
         let err = |e: GkTreiberChannelError| {
             io::Error::new(io::ErrorKind::OutOfMemory, format!("event_channel: {e}"))
         };
-        let chan = GkTreiberChannel::with_memory(config, arena.clone()).map_err(err)?;
+        let chan = GkTreiberChannel::with_memory(config, GkHeapMemory).map_err(err)?;
         let rx = chan
             .receiver_with_waker(BellWaker {
                 bell: None,
@@ -194,7 +191,6 @@ impl EventChannelBuilder {
             receiver_alive: AtomicBool::new(true),
             wake,
             close_bell: Mutex::new(None),
-            _arena: arena,
         });
         let receiver = EventReceiver {
             shared: shared.clone(),
@@ -397,9 +393,9 @@ fn with_bell_context<R>(ctx: &BellContext<'_>, f: impl FnOnce(&mut Context<'_>) 
     f(&mut Context::from_waker(&waker))
 }
 
-type Chan<T> = GkTreiberChannel<T, BellWaker, ChannelArena>;
-type ChanSender<T> = GkSender<T, BellWaker, ChannelArena>;
-type ChanReceiver<T> = GkReceiver<T, BellWaker, ChannelArena>;
+type Chan<T> = GkTreiberChannel<T, BellWaker, GkHeapMemory>;
+type ChanSender<T> = GkSender<T, BellWaker, GkHeapMemory>;
+type ChanReceiver<T> = GkReceiver<T, BellWaker, GkHeapMemory>;
 
 /// Channel ids, for the per-thread sender cache.
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -421,9 +417,6 @@ struct Shared<T: Send + 'static> {
     /// The receiver's doorbell for the last sender's drop. Locked when the receiver binds a
     /// new doorbell and by the last sender's drop only.
     close_bell: Mutex<Option<BellAddr>>,
-    /// The channel's arena, held here too: the channel's own handles to it live in the arena's
-    /// memory, which LeakSanitizer does not scan (see `gk_arena`).
-    _arena: ChannelArena,
 }
 
 struct Queued {
@@ -513,7 +506,7 @@ fn take_dead(cache: &mut FastU64Map<Box<dyn AnyCached>>) -> Vec<Box<dyn AnyCache
 }
 
 /// Drop this thread's cached senders into closed channels (receiver or every `EventSender`
-/// gone). Each holds its channel's `Shared` and arena. Does nothing while the cache is borrowed
+/// gone). Each holds its channel's `Shared`. Does nothing while the cache is borrowed
 /// (a cached sender's drop that drops a message whose `Drop` gets here) or torn down.
 pub(crate) fn drop_dead_senders() {
     let dead = SENDERS
@@ -548,7 +541,7 @@ fn send_with<T: Send + 'static>(c: &mut Cached<T>, value: T) -> Sent<T> {
             c.credits -= 1;
             Sent::Ok
         }
-        // Only when the arena can't map more memory.
+        // Only when the channel's memory can't allocate more nodes.
         Err(GkTrySendError::Full(v)) => Sent::Full(v),
         Err(GkTrySendError::Closed(v)) => Sent::Closed(v),
     }
@@ -679,12 +672,6 @@ impl<T: Send + 'static> EventSender<T> {
     /// Whether the receiver was dropped.
     pub fn is_closed(&self) -> bool {
         !self.shared.receiver_alive.load(Ordering::Acquire)
-    }
-
-    /// The channel's arena.
-    #[cfg(test)]
-    fn arena(&self) -> ChannelArena {
-        self.shared.chan.memory().clone()
     }
 }
 
@@ -1082,7 +1069,7 @@ mod miri_tests {
     }
 
     /// The receiver is dropped while the clone of its task waker is published: the clone and what
-    /// it holds are freed (miri fails the test on a leak), and the arena is let go.
+    /// it holds are freed (miri fails the test on a leak).
     #[test]
     fn receiver_dropped_with_the_task_waker_published() {
         let HeldRing {
@@ -1093,13 +1080,11 @@ mod miri_tests {
             a,
             ..
         } = held_ring();
-        let arena = tx.arena();
         drop(rx);
         resume.send(()).unwrap();
         finish.send(()).unwrap();
         a.join().unwrap();
         drop(tx);
-        assert_eq!(arena.ref_count(), 1, "the arena is still held");
     }
 
     /// The receiver protocol (`take(true)`, then sleep) against two sending threads, in whatever
@@ -1139,13 +1124,11 @@ mod miri_tests {
     }
 
     /// A send caches this thread's sender into the channel; once the channel is closed (both
-    /// orders of dropping the last `EventSender` and the receiver) that sender goes, so nothing
-    /// but the test's own handle holds the arena (#1461).
+    /// orders of dropping the last `EventSender` and the receiver) that sender goes.
     #[test]
     fn closed_channel_releases_cached_sender() {
         for receiver_first in [true, false] {
             let (tx, rx) = EventChannelBuilder::new().build::<u32>().unwrap();
-            let arena = tx.arena();
             tx.send(1).unwrap();
             assert!(SENDERS.with(|c| c.borrow().contains_key(&tx.shared.id)));
             if receiver_first {
@@ -1155,11 +1138,6 @@ mod miri_tests {
                 drop(tx);
                 drop(rx);
             }
-            assert_eq!(
-                arena.ref_count(),
-                1,
-                "receiver first: {receiver_first}: the arena is still held"
-            );
         }
     }
 }

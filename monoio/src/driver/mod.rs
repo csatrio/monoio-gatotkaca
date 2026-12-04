@@ -9,8 +9,6 @@ mod chain;
 pub(crate) mod doorbell;
 mod fixed_buf;
 pub(crate) mod fixed_files;
-#[cfg_attr(not(feature = "sync"), allow(dead_code))]
-pub(crate) mod gk_arena;
 pub(crate) mod kernel;
 mod msg_ring;
 pub(crate) mod msghdr_pool;

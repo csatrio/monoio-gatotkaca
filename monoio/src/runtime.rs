@@ -226,19 +226,12 @@ impl Context {
     }
 
     /// Drop the remote targets of runtimes dropped since the last sweep (#1462): their senders
-    /// and arena handles would otherwise keep each dead runtime's waker arena mapped until this
+    /// would otherwise keep memory of each dead runtime's waker queue allocated until this
     /// thread wakes that id again, which it never does. `true` if any was dropped. `wait`:
     /// wait for the registry's lock (a park); a wake does not (`TargetCache::sweep`).
     ///
     /// A target is dropped only once its runtime's id left the registry, which its driver does
-    /// when it drops, and ids are never reused: a live runtime's target stays. Dropping one
-    /// gives back this thread's sender and one handle to the arena; the arena's `Inner` and
-    /// segments are freed only with its last handle (`ChannelArena` counts them), and the
-    /// queue's other holders (its channel, the dead driver's receiver while it drains, other
-    /// threads' senders) each hold their own. Nothing in flight points into the arena on this
-    /// thread's behalf either: a wake's `MSG_RING` (`driver::doorbell::send_msg_ring`) is a
-    /// synchronous register call with a constant `user_data`, done by the time `try_send`
-    /// returns, and the eventfd and futex wakes go to the `EventWaker`, not the arena.
+    /// when it drops, and ids are never reused: a live runtime's target stays.
     #[cfg(feature = "sync")]
     pub(crate) fn sweep_remote_targets(&self, wait: bool) -> bool {
         let registry = crate::driver::thread::waker_registry();
@@ -279,9 +272,6 @@ pub(crate) fn wake_remote(id: usize, waker: std::task::Waker) {
 #[cfg(feature = "sync")]
 pub(crate) struct RemoteTarget {
     sender: crate::driver::thread::WakerSender,
-    /// The queue's arena, held here too: the sender's handles to it live in the arena's memory,
-    /// which LeakSanitizer does not scan (see `gk_arena`).
-    _arena: crate::driver::gk_arena::ChannelArena,
 }
 
 /// Per-thread cache of [`RemoteTarget`]s, with the last one used checked first. Targets of
@@ -298,7 +288,6 @@ impl RemoteTarget {
         Some(RemoteTarget {
             // Registers this thread with the runtime's queue (one slab).
             sender: queue.sender().ok()?,
-            _arena: queue.memory().clone(),
         })
     }
 }

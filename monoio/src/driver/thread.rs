@@ -24,10 +24,8 @@ use std::sync::{
     Mutex,
 };
 
-use crate::driver::{
-    gk_arena::ChannelArena,
-    uring::waker::{DriverWaker, EventWaker},
-};
+use crate::driver::uring::waker::{DriverWaker, EventWaker};
+use adaptif_gatotkaca_utils::GkHeapMemory;
 
 /// The remote-waker queue of a runtime: a `GkTreiberChannel` of wakers of its tasks. Each
 /// thread that wakes tasks of the runtime takes its own [`WakerSender`] from it (cached in its
@@ -35,15 +33,13 @@ use crate::driver::{
 /// publishes its [`DriverWaker`] (`poll_recv`) only before it sleeps. A send is one `Release`
 /// compare-and-swap that reads no other shared state (utils 0.17); only the first send into an
 /// outbox the driver marked parked before it slept fences and claims the waker.
-pub(crate) type WakerQueue = GkTreiberChannel<Waker, DriverWaker, ChannelArena>;
-pub(crate) type WakerSender = GkSender<Waker, DriverWaker, ChannelArena>;
-pub(crate) type WakerReceiver = GkReceiver<Waker, DriverWaker, ChannelArena>;
+pub(crate) type WakerQueue = GkTreiberChannel<Waker, DriverWaker, GkHeapMemory>;
+pub(crate) type WakerSender = GkSender<Waker, DriverWaker, GkHeapMemory>;
+pub(crate) type WakerReceiver = GkReceiver<Waker, DriverWaker, GkHeapMemory>;
 
 /// Wakers one sending thread can have in flight to one runtime before it grows (32 bytes
 /// each: 8 KiB per sending thread and runtime).
 const WAKER_SLAB: usize = 256;
-/// First segment of a runtime's waker arena; segments double, without a limit.
-const WAKER_ARENA_INITIAL: usize = 64 << 10;
 
 /// Create the remote-waker queue of a new runtime, woken through `eventfd`. Also returns a
 /// sender the driver keeps: the channel then never runs out of senders, so `poll_recv` always
@@ -61,9 +57,8 @@ pub(crate) fn waker_queue(
         // the runtime thread, where that spin is lost time: FIFO measured 6-29% more remote
         // wakes/s from 1 to 4 waking threads, 7-16% fewer from 7 (8 vCPUs; UTILS-0.17.md).
         .with_lifo(false);
-    let arena = ChannelArena::new(WAKER_ARENA_INITIAL, usize::MAX);
     let err = |e| io::Error::new(io::ErrorKind::OutOfMemory, format!("waker queue: {e}"));
-    let queue = WakerQueue::with_memory(config, arena).map_err(err)?;
+    let queue = WakerQueue::with_memory(config, GkHeapMemory).map_err(err)?;
     let receiver = queue
         .receiver_with_waker(DriverWaker(eventfd))
         .map_err(err)?;

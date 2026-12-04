@@ -65,21 +65,16 @@ SHIM_GK_LOOM_GROUPS=(
 )
 
 # Lib test modules miri runs (a filter each; every one must run at least one test).
-# driver::gk_arena, driver::thread and the event channel run their `miri_tests` (the arena, the
-# channel over it, and the two sleep protocols over that channel without a ring, lost wakeups
-# included: a deadlock report). Of driver::gk_arena::tests, those without a ring that are quick
-# enough; the rest need a ring or minutes (many_threads_and_leftovers_are_dropped: about 4 min).
+# driver::thread and the event channel run their `miri_tests` (the two sleep protocols over the
+# channel without a ring, lost wakeups included: a deadlock report).
 # Left out (io_uring or other FFI miri cannot run): driver::fixed_buf, driver::buf_ring, time::deadline, blocking::tests (io_uring_setup),
 # multi_thread::steer (getifaddrs), the msghdr_pool probe test.
 MIRI_MODULES=(
   utils::slab utils::linked_list utils::spin_lock utils::rand utils::gk_rc
   buf::vec_wrapper
   driver::msghdr_pool::tests::free_list driver::uring::lifecycle
-  driver::gk_arena::miri_tests driver::msg_ring::event_channel::miri_tests
+  driver::msg_ring::event_channel::miri_tests
   driver::thread::miri_tests
-  driver::gk_arena::tests::reuses_freed_blocks driver::gk_arena::tests::grows_by_segments
-  driver::gk_arena::tests::large_block driver::gk_arena::tests::concurrent_allocate_and_free
-  driver::gk_arena::tests::sender_outlives
   driver::op::send:: driver::chain
   blocking::queue blocking::mpmc blocking::idle
   io::ready io::interest io::util::split io::util::prefixed_io time::driver::wheel
@@ -87,7 +82,7 @@ MIRI_MODULES=(
 )
 # Rerun over MIRI_SEEDS seeds with forced address reuse (see the header).
 MIRI_SEEDED=(
-  driver::gk_arena::miri_tests driver::msg_ring::event_channel::miri_tests
+  driver::msg_ring::event_channel::miri_tests
   driver::thread::miri_tests blocking::mpmc
 )
 MIRI_SEEDS="${MIRI_SEEDS:-8}"
