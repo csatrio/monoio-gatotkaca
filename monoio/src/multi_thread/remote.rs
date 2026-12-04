@@ -6,10 +6,12 @@ use std::{
     future::Future,
     panic::{catch_unwind, AssertUnwindSafe},
     pin::Pin,
-    sync::{atomic::Ordering, Arc, Mutex, Weak},
+    sync::{atomic::AtomicBool, atomic::Ordering, Arc, Mutex, Weak},
     task::{Context, Poll, Waker},
     thread,
 };
+
+use adaptif_gatotkaca_utils::{GkOneshotNode, GkOneshotReceiver, GkOneshotSender, GkPoolBox};
 
 use super::{CatchUnwind, Handle, Msg, WORKER};
 use crate::{
@@ -35,12 +37,11 @@ impl Handle {
             self.shared.remote,
             "multi_thread: remote spawn is off; enable it with MultiThreadBuilder::remote_spawn(true)"
         );
-        let (done, join) = oneshot();
-        let id = join.slot.id;
+        let (done, join, pending) = oneshot();
+        let id = pending.id;
         // A worker's runtime never drops a task parked on a wakeup it holds (a timer, an op,
         // a channel), so the worker cancels what is left when it shuts down.
-        let slot: Weak<dyn Cancel + Send + Sync> = Arc::downgrade(&join.slot) as _;
-        self.shared.workers[i].remote.add(slot);
+        self.shared.workers[i].remote.add(pending);
         let job: Box<dyn FnOnce() + Send> =
             Box::new(move || match catch_unwind(AssertUnwindSafe(f)) {
                 Ok(fut) => {
@@ -115,19 +116,11 @@ fn send(ctl: &EventSender<Msg>, mut msg: Msg) {
 
 // ===== pending slots of a worker =====
 
-trait Cancel {
-    fn cancel(&self);
-    fn is_done(&self) -> bool;
-}
-
-impl<T> Cancel for Slot<T> {
-    fn cancel(&self) {
-        self.set(Err(JoinError::cancelled(self.id)));
-    }
-
-    fn is_done(&self) -> bool {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).done
-    }
+/// One pending remote task: a flag set when the task's `Done` is dropped.
+struct PendingEntry {
+    /// `None` once every strong reference to the flag is gone (the `Done` was dropped,
+    /// either by `complete` or by the spawned task being cancelled).
+    done: Weak<AtomicBool>,
 }
 
 /// Join slots of the remote tasks spawned on one worker.
@@ -136,31 +129,81 @@ pub(super) struct Pending(Mutex<PendingSlots>);
 
 #[derive(Default)]
 struct PendingSlots {
-    slots: Vec<Weak<dyn Cancel + Send + Sync>>,
+    slots: Vec<PendingEntry>,
     /// Drop finished slots when the list reaches this length.
     prune_at: usize,
 }
 
 impl Pending {
-    fn add(&self, slot: Weak<dyn Cancel + Send + Sync>) {
+    fn add(&self, slot: PendingSlot) {
         let mut p = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if p.slots.len() >= p.prune_at {
-            p.slots
-                .retain(|w| w.upgrade().is_some_and(|s| !s.is_done()));
+            p.slots.retain(|e| e.done.upgrade().is_none());
             p.prune_at = (p.slots.len() * 2).max(64);
         }
-        p.slots.push(slot);
+        p.slots.push(PendingEntry { done: slot.done });
     }
 
-    /// The worker runs no more: every task still pending on it is canceled.
+    /// The worker runs no more: just clear the tracking list. Tasks are cancelled by
+    /// dropping their `Done<T>` during runtime shutdown: queued closures are dropped
+    /// with the control channel; spawned tasks are dropped when the runtime drops.
+    /// Both paths drop the `GkOneshotSender`, which closes the oneshot, and the
+    /// `RemoteJoinHandle` gets `DISCONNECTED`.
     pub(super) fn cancel_all(&self) {
-        let slots = std::mem::take(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()).slots);
-        for slot in slots {
-            if let Some(s) = slot.upgrade() {
-                s.cancel();
-            }
+        let _ = std::mem::take(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()).slots);
+    }
+}
+
+// ===== oneshot =====
+
+/// The sender side, captured in the closure sent to the worker.
+struct Done<T> {
+    sender: Option<GkOneshotSender<Result<T, JoinError>, Waker>>,
+    /// Kept alive until `Done` is dropped: when the last strong ref is gone (this one),
+    /// `Pending` knows the task is done.
+    _done: Arc<AtomicBool>,
+}
+
+impl<T> Done<T> {
+    fn complete(mut self, result: Result<T, JoinError>) {
+        if let Some(sender) = self.sender.take() {
+            let _ = sender.send(result);
         }
     }
+}
+
+/// Everything `Pending` needs to track one remote task.
+struct PendingSlot {
+    done: Weak<AtomicBool>,
+    id: Id,
+}
+
+/// Creates a `GkOneshotNode` on the heap via `GkPoolBox`, splits it, and returns the
+/// sender (for the worker closure), the receiver (for the `RemoteJoinHandle`), and the
+/// pending tracker (for `Pending`). Lock-free completion path; the `Mutex` only serialises
+/// `Pending` bookkeeping, never the join or the wake-up.
+fn oneshot<T: Send + 'static>() -> (Done<T>, RemoteJoinHandle<T>, PendingSlot) {
+    let id = Id::next();
+    let done_flag = Arc::new(AtomicBool::new(false));
+
+    let (sender, receiver) = GkOneshotNode::split(GkPoolBox::new(GkOneshotNode::<
+        Result<T, JoinError>,
+        Waker,
+    >::new(())));
+
+    let done = Done {
+        sender: Some(sender),
+        _done: done_flag.clone(),
+    };
+    let join = RemoteJoinHandle {
+        receiver: Some(receiver),
+        id,
+    };
+    let pending = PendingSlot {
+        done: Arc::downgrade(&done_flag),
+        id,
+    };
+    (done, join, pending)
 }
 
 // ===== join handle =====
@@ -169,7 +212,8 @@ impl Pending {
 /// a panic [`JoinError`] if the task (or the closure building it) panicked, or a cancelled one
 /// if its runtime was dropped first. Dropping it detaches the task.
 pub struct RemoteJoinHandle<T> {
-    slot: Arc<Slot<T>>,
+    receiver: Option<GkOneshotReceiver<Result<T, JoinError>, Waker>>,
+    id: Id,
 }
 
 impl<T> fmt::Debug for RemoteJoinHandle<T> {
@@ -180,75 +224,10 @@ impl<T> fmt::Debug for RemoteJoinHandle<T> {
     }
 }
 
-struct Slot<T> {
-    /// The id its `JoinError`s carry (the remote job has no task of its own until it runs).
-    id: Id,
-    state: Mutex<SlotState<T>>,
-}
-
-struct SlotState<T> {
-    result: Option<Result<T, JoinError>>,
-    waker: Option<Waker>,
-    done: bool,
-}
-
-/// Sends the result; dropping it unsent reports `Canceled`.
-struct Done<T>(Option<Arc<Slot<T>>>);
-
-fn oneshot<T>() -> (Done<T>, RemoteJoinHandle<T>) {
-    let slot = Arc::new(Slot {
-        id: Id::next(),
-        state: Mutex::new(SlotState {
-            result: None,
-            waker: None,
-            done: false,
-        }),
-    });
-    (Done(Some(slot.clone())), RemoteJoinHandle { slot })
-}
-
-impl<T> Done<T> {
-    fn complete(mut self, result: Result<T, JoinError>) {
-        if let Some(slot) = self.0.take() {
-            slot.set(result);
-        }
-    }
-}
-
-impl<T> Drop for Done<T> {
-    fn drop(&mut self) {
-        if let Some(slot) = self.0.take() {
-            slot.set(Err(JoinError::cancelled(slot.id)));
-        }
-    }
-}
-
-impl<T> Slot<T> {
-    /// The first result wins (a canceled slot ignores a later one).
-    fn set(&self, result: Result<T, JoinError>) {
-        let waker = {
-            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if s.done {
-                return;
-            }
-            s.result = Some(result);
-            s.done = true;
-            s.waker.take()
-        };
-        if let Some(w) = waker {
-            w.wake();
-        }
-    }
-}
-
 impl<T> RemoteJoinHandle<T> {
     /// Whether the task finished (or was canceled).
     pub fn is_finished(&self) -> bool {
-        self.slot
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .done
+        self.receiver.is_none()
     }
 }
 
@@ -256,15 +235,23 @@ impl<T> Future for RemoteJoinHandle<T> {
     type Output = Result<T, JoinError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut s = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(result) = s.result.take() {
-            return Poll::Ready(result);
+        let this = self.get_mut();
+        let receiver = match this.receiver.as_mut() {
+            Some(rx) => Pin::new(rx),
+            // Already resolved or cancelled.
+            None => return Poll::Ready(Err(JoinError::cancelled(this.id))),
+        };
+        match receiver.poll(cx) {
+            Poll::Ready(Ok(result)) => {
+                this.receiver = None;
+                Poll::Ready(result)
+            }
+            Poll::Ready(Err(_)) => {
+                // DISCONNECTED: the sender was dropped without completing (cancelled).
+                this.receiver = None;
+                Poll::Ready(Err(JoinError::cancelled(this.id)))
+            }
+            Poll::Pending => Poll::Pending,
         }
-        assert!(!s.done, "RemoteJoinHandle polled after completion");
-        match &s.waker {
-            Some(w) if w.will_wake(cx.waker()) => {}
-            _ => s.waker = Some(cx.waker().clone()),
-        }
-        Poll::Pending
     }
 }
