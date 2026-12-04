@@ -97,13 +97,14 @@ fn server_config() -> Arc<ServerConfig> {
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     let key = PrivateKeyDer::from_pem_slice(KEY).unwrap();
-    let mut cfg =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(chain, key)
-            .unwrap();
+    let mut cfg = ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(chain, key)
+    .unwrap();
     cfg.enable_secret_extraction = true;
     cfg.require_ems = true;
     Arc::new(cfg)
@@ -113,7 +114,7 @@ fn client_config(
     version: &'static SupportedProtocolVersion,
     suite: CipherSuite,
 ) -> Arc<ClientConfig> {
-    let mut provider = rustls::crypto::ring::default_provider();
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     provider.cipher_suites.retain(|s| s.suite() == suite);
     assert_eq!(provider.cipher_suites.len(), 1, "{suite:?}");
     let mut roots = rustls::RootCertStore::empty();

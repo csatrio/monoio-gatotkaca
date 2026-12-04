@@ -22,7 +22,7 @@ name = "monoio"
 features = [
     "async-cancel", "bytes", "macros", "utils", "sync", "signal", "signal-termination",
     "metrics", "zero-copy", "splice", "mkdirat", "unlinkat", "renameat", "symlinkat",
-    "tls-rustls-ring", "test-util",
+    "tls-rustls-aws-lc-rs", "test-util",
 ]
 rustdoc-args = ["--cfg", "docsrs"]
 targets = ["x86_64-unknown-linux-gnu"]
@@ -56,7 +56,7 @@ nix = { version = "0.31.3", features = ["sched", "ucontext", "process"], optiona
 
 [dev-dependencies]
 # crypto provider for the TLS tests; the library itself leaves the choice to the user
-rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "ring"] }
+rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
 futures = "0.3.34"
 local-sync = "0.1.1"
 tempfile = "3.27.0"

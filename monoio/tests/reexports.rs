@@ -44,9 +44,14 @@ fn rustls() {
     let _: Option<(TlsAcceptor, TlsConnector)> = None;
 }
 
-#[cfg(feature = "tls-rustls-ring")]
+/// `tls-rustls-aws-lc-rs` or `tls-rustls-ring` alone gives rustls a process-wide default provider.
+/// (With both, rustls cannot pick one and `builder()` panics: install one first.)
+#[cfg(any(
+    all(feature = "tls-rustls-aws-lc-rs", not(feature = "tls-rustls-ring")),
+    all(feature = "tls-rustls-ring", not(feature = "tls-rustls-aws-lc-rs")),
+))]
 #[test]
-fn rustls_ring_provider_comes_with_the_feature() {
+fn rustls_provider_comes_with_the_feature() {
     use monoio::tls::rustls::rustls::{ClientConfig, RootCertStore};
 
     // Panics without a crypto provider.

@@ -317,7 +317,8 @@ mod tests {
                 assert!(s.supports(v, c), "{v:?} {c:?}");
             }
         }
-        for suite in rustls::crypto::ring::ALL_CIPHER_SUITES {
+        // aws-lc-rs: the dev-dependency's provider, so present in every test build.
+        for suite in rustls::crypto::aws_lc_rs::ALL_CIPHER_SUITES {
             assert!(s.supports_suite(*suite), "{:?}", suite.suite());
         }
         assert!(s.to_string().starts_with("kTLS available"), "{s}");

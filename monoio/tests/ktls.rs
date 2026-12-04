@@ -23,7 +23,7 @@ use monoio::{
 };
 use rustls::{
     crypto::{
-        ring::{cipher_suite as cs, default_provider},
+        aws_lc_rs::{cipher_suite as cs, default_provider},
         CryptoProvider,
     },
     pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName},

@@ -26,6 +26,11 @@ messages, and [docs/RELEASES.md](docs/RELEASES.md) for the engine's versions.
   inline in the waker's allocation instead of a second `Box<dyn FnOnce>`, the blocking queues' drain callbacks are
   generic, and the unused `Box<dyn Unpark>` / `Arc<dyn Unpark>` impls are gone. What stays `dyn` holds user
   closures, open generic sets, or a public or std signature.
+- The workspace uses rustls' aws-lc-rs crypto provider instead of ring, which rustls 0.23.48 deprecates (no
+  post-quantum key exchange): the TLS and kTLS tests (dev-dependency), the `ktls-server` and `tls-*` examples,
+  `tokio-shim-tests`' `ktls` feature, the shim's `gk-ktls` tests and the feature set of `scripts/check.sh`.
+  The library's `tls-rustls-ring` feature stays, documented as deprecated; enabling it with `tls-rustls-aws-lc-rs`
+  leaves rustls without a default provider. aws-lc-rs needs a C toolchain to build.
 
 ## tokio-shim-v1.54.1-gk.14 (2026-12-01)
 

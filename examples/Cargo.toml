@@ -21,7 +21,7 @@ monoio = { workspace = true, features = [
     "bytes",
     "macros",
     "utils",
-    "tls-rustls-ring",
+    "tls-rustls-aws-lc-rs",
 ] }
 
 # Enable tracing and tracing-subscriber for print out runtime debug

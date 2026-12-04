@@ -224,7 +224,7 @@ tokio-util = { version = "0.7.20", features = ["rt"] }
 # `futures` is used by the vendored unit tests (`src/tokio_test`) and the ported tests' helpers.
 futures = { version = "0.3", default-features = false, features = ["std", "async-await", "executor"] }
 # tests/gk_ktls.rs: the ring provider for the server config and the client.
-rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "ring"] }
+rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
 # gk: the real tokio-test (upstream tokio's dev-dependency); its `tokio` is the shim through the workspace patch.
 tokio-test = "0.4.6"
 # tests/time_pause.rs (`paused_time_is_deterministic`), as upstream tokio's dev-dependency.

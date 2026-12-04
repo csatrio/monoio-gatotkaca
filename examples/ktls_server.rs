@@ -60,20 +60,21 @@ fn port() -> u16 {
 }
 
 /// A kTLS-ready config: secret extraction on, extended master secret required for TLS 1.2, only
-/// suites the kernel runs (ring's defaults are all TLS 1.3 / ECDHE AEAD suites).
+/// suites the kernel runs (aws-lc-rs' defaults are all TLS 1.3 / ECDHE AEAD suites).
 fn config() -> Arc<ServerConfig> {
     let chain = CertificateDer::pem_slice_iter(include_bytes!("../monoio/tests/certs/server.crt"))
         .collect::<Result<Vec<_>, _>>()
         .expect("invalid certificate");
     let key = PrivateKeyDer::from_pem_slice(include_bytes!("../monoio/tests/certs/server.key"))
         .expect("invalid private key");
-    let mut cfg =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
-            .expect("protocol versions")
-            .with_no_client_auth()
-            .with_single_cert(chain, key)
-            .expect("invalid cert chain or key");
+    let mut cfg = ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+    .expect("protocol versions")
+    .with_no_client_auth()
+    .with_single_cert(chain, key)
+    .expect("invalid cert chain or key");
     cfg.enable_secret_extraction = true;
     cfg.require_ems = true;
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];

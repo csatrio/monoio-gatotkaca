@@ -184,9 +184,9 @@ Default: `async-cancel`, `bytes`, `macros`, `utils`.
 | `unlinkat` | `unlinkat` op (kernel 5.11+). |
 | `renameat` | `renameat` op (kernel 5.11+). |
 | `symlinkat` | `symlinkat` op (kernel 5.15+). |
-| `tls-rustls` | `monoio::tls::rustls` (rustls 0.23, TLS 1.2/1.3). Needs a crypto provider: add `tls-rustls-ring` or `tls-rustls-aws-lc-rs`. |
-| `tls-rustls-ring` | `tls-rustls` plus rustls' `ring` crypto provider. |
-| `tls-rustls-aws-lc-rs` | `tls-rustls` plus rustls' `aws_lc_rs` provider (needs a C toolchain). |
+| `tls-rustls` | `monoio::tls::rustls` (rustls 0.23, TLS 1.2/1.3). Needs a crypto provider: add `tls-rustls-aws-lc-rs` (recommended, the one the workspace uses) or `tls-rustls-ring`. |
+| `tls-rustls-ring` | `tls-rustls` plus rustls' `ring` crypto provider. Deprecated by rustls 0.23.48 (no post-quantum key exchange); kept for users who cannot build aws-lc. Do not enable it together with `tls-rustls-aws-lc-rs`: rustls then has no default provider and `ServerConfig::builder()` panics. |
+| `tls-rustls-aws-lc-rs` | `tls-rustls` plus rustls' `aws_lc_rs` provider (needs a C toolchain); offers post-quantum hybrid key exchange (X25519MLKEM768). Used by the workspace's tests, examples, the shim's `gk-ktls` tests and `scripts/check.sh`. |
 | `ktls` | Kernel TLS for rustls server sessions (`TcpStream::into_ktls`, `net::ktls`); implies `tls-rustls` and `min-kernel-6-13`; needs the `tls` module. See "TLS". |
 | `min-kernel-6-1` / `min-kernel-6-7` / `min-kernel-6-13` | Assume at least that kernel (`defer_taskrun` / plus `futex_wait` / plus `send_msg_ring`): those checks become constants and their fallbacks are compiled out; the first runtime `build()` fails with `Unsupported` on a kernel without them. See "Kernel defaults". |
 | `metrics` | Compile the counters: `DriverStats` (with `enter_left_taskrun`, `drain_enters`, ...), `IoUringDriver::{stats, reset_stats}`, `monoio::{driver_stats, reset_driver_stats}`, `RuntimeStats` (with `ops_completed`, ...), `monoio::{runtime_stats, reset_runtime_stats}`, `Runtime::{stats, reset_stats}`, and the counter fields of `BufRingStats` (`enobufs`, `high_water`, `taken`, `recycled`, `grown`, `retired`), `FixedBufStats`, `FixedFileStats`, `EventChannelStats` (plus `EventReceiver::wakeups`). Off: none of them exist and the hot paths carry no counter updates; pool state (`in_use`, `published`, `capacity`, ...) is always there. Measure performance on builds without it; use it only to diagnose. |
@@ -196,7 +196,7 @@ Default: `async-cancel`, `bytes`, `macros`, `utils`.
 ## TLS
 Enable `tls-rustls` (the only backend: native-tls/openssl are not supported). It wraps any `AsyncReadRent + AsyncWriteRent` (usually `TcpStream`) and yield a stream implementing the rent traits, `Split` (so `into_split()` works) and `shutdown()` (sends close_notify). Handshakes return `Result<_, TlsError>`, which converts into `io::Error`. Tests: `monoio/tests/tls_*.rs`; runnable demos: the `tls-*` examples.
 
-**rustls** (`monoio::tls::rustls`). Enable `tls-rustls-ring` (or `tls-rustls-aws-lc-rs`) for a crypto provider; the rustls crate is re-exported as `monoio::tls::rustls::rustls` (`ServerConfig`, `ClientConfig`, `RootCertStore`, `pki_types`, PEM parsing), so you need no `rustls` dependency. Pass rustls configs straight in:
+**rustls** (`monoio::tls::rustls`). Enable `tls-rustls-aws-lc-rs` (or the deprecated `tls-rustls-ring`) for a crypto provider; the rustls crate is re-exported as `monoio::tls::rustls::rustls` (`ServerConfig`, `ClientConfig`, `RootCertStore`, `pki_types`, PEM parsing), so you need no `rustls` dependency. Pass rustls configs straight in:
 ```rust
 use monoio::tls::rustls::{rustls::pki_types::ServerName, TlsAcceptor, TlsConnector};
 
