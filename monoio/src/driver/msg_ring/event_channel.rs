@@ -14,8 +14,9 @@
 //!   one wakeup. A sender rings only while the receiver's `waiting` flag is set (so a thread's
 //!   sender that is dropped while the receiver is awake rings nothing), and the last
 //!   `EventSender`'s drop wakes a waiting receiver. While a sender is still inside that ring, the
-//!   channel can't have the `BellWaker` back: it publishes a clone of the waker the receiver passed
-//!   to `poll_recv` and wakes only that (utils 0.17.1), so that waker rings too (`BellContext`).
+//!   channel can't have the `BellWaker` back: it publishes a clone of the waker the receiver
+//!   passed to `poll_recv` and wakes only that (utils 0.17.1 and later), so that waker rings too
+//!   (`BellContext`).
 //! - A thread's cached sender holds its channel (and the channel's arena) until the thread
 //!   exits or drops it: at its next send into another channel, when it drops the last
 //!   `EventSender` or the receiver of any channel, or when [`drop_dead_senders`] runs (a
@@ -334,8 +335,8 @@ impl GkAsyncWaker for BellWaker {
 ///
 /// The waker must really wake. While a sender is still inside [`BellWaker::unpark`], `poll_recv`
 /// can't publish the `BellWaker`; it publishes a clone of this waker instead, and the next sender
-/// wakes that clone without calling `register` or `unpark` (`adaptif-gatotkaca-utils` 0.17.1). A
-/// clone owns what it needs ([`OwnedBell`]) and is made only on that path.
+/// wakes that clone without calling `register` or `unpark` (`adaptif-gatotkaca-utils` 0.17.1 and
+/// later). A clone owns what it needs ([`OwnedBell`]) and is made only on that path.
 struct BellContext<'a> {
     bell: &'a Option<BellAddr>,
     wake: &'a GkRefCounted<Wake>,

@@ -6,7 +6,7 @@ chosen with `DefaultThreadPool::builder().queue(..)`:
 - **`BlockingQueue::Ring`** (default): one ring per runtime, adapted from tokio's local run queue. The runtime pushes
   with a slot write and a `Release` store. Workers take one job at a time with tokio's two-step claim. A full ring
   spills into a locked overflow. A spill counter keeps each runtime's jobs in strict FIFO order.
-- **`BlockingQueue::Mpmc`**: `GkTreiberMpmc` from `adaptif-gatotkaca-utils` (0.15, now 0.17). One Treiber stack per runtime; a
+- **`BlockingQueue::Mpmc`**: `GkTreiberMpmc` from `adaptif-gatotkaca-utils` (0.15, now 0.18). One Treiber stack per runtime; a
   worker reaps a whole stack and shares the rest of it in a chain slot. An idle worker takes over a chain whose
   worker has not moved for `rescue_after` (50 µs). Job nodes are recycled per lane.
 

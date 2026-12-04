@@ -78,7 +78,7 @@ pub(crate) fn waker_queue(
 /// The task waker given to `poll_recv` must wake the driver too. While a sender is still inside
 /// [`DriverWaker`]'s `unpark`, `poll_recv` can't publish the `DriverWaker`; it publishes a clone
 /// of the task waker instead, and the next sender wakes only that (`adaptif-gatotkaca-utils`
-/// 0.17.1).
+/// 0.17.1 and later).
 pub(crate) fn publish_driver_waker(
     receiver: &mut WakerReceiver,
     driver: &std::sync::Arc<EventWaker>,

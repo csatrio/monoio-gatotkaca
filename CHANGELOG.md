@@ -5,6 +5,20 @@ not published to crates.io: a release is a git tag, `tokio-shim-v<tokio version>
 for the engine and the `tokio` shim alike. This file starts at `gk.14`. For earlier changes see the tags and their
 messages, and [docs/RELEASES.md](docs/RELEASES.md) for the engine's versions.
 
+## Unreleased
+
+### `adaptif-gatotkaca-monoio`
+
+#### Changed
+
+- Requires `adaptif-gatotkaca-utils` 0.18.1 (was 0.17.1). The runtime's paths are unchanged: both
+  `GkTreiberChannel`s (the remote-waker queue and `uring::event_channel`) and the blocking pool's `GkTreiberMpmc`
+  use the same API, configuration and protocols. 0.18 adds pooled intrusive nodes, a oneshot on one and
+  `gk_dispatch!` (none used here), moves a channel's registry link beside its outbox head (one cache line per
+  sender per receive), makes `recv_timeout` treat `Duration::MAX` as no deadline, and aborts on a handle count
+  beyond `isize::MAX` as `Arc` does. See
+  [docs/performance-improvement/UTILS-0.17.md](docs/performance-improvement/UTILS-0.17.md) ("0.18.1").
+
 ## tokio-shim-v1.54.1-gk.14 (2026-12-01)
 
 `tokio` 1.54.1+gk.14, `tokio-macros` 2.7.2+gk.14, `adaptif-gatotkaca-monoio` 0.11.0.

@@ -4,6 +4,29 @@ What the upgrade from utils 0.15 to 0.17 brings to the runtime's channels, how t
 crate's recommendations, and the measurements (2026-11-30). The blocking pool's `GkTreiberMpmc` and its fence
 handshake are covered in `BLOCKING-POOL.md` ("utils 0.17: fence handshake" and "Thread growth").
 
+## 0.18.1 (2026-12-04)
+
+`adaptif-gatotkaca-utils` 0.17.1 → 0.18.1. No API the runtime uses changed: both channels and the blocking pool's
+`GkTreiberMpmc` keep the same types, configuration (`GkTreiberChannelConfig` with `slab_nodes`, `grow_nodes` and
+`spin_polls(0)`; FIFO for the waker queue) and paths. What the release adds or changes:
+
+- **Pooled intrusive nodes** (`GkTreiberPool`, `GkPoolBox`) and **a oneshot on one** (`gk_oneshot`, `gk_oneshot_with`,
+  `GkTreiberPool::oneshot`, `GkOneshotNode`, `GkWaiter`/`GkWakeHandle`) for request/response between threads. The
+  runtime uses neither: it queues `Box`ed or inline task nodes, and it already has `uring::msg_ring` and
+  `event_channel` for cross-thread requests.
+- **`gk_dispatch!`**, the crate's replacement for trait objects in queues and fields; the crate itself now has no
+  `dyn`. The runtime's `dyn` uses (a user-supplied `ThreadPool`, runtime hooks) are not on these paths and are
+  unchanged.
+- **One cache line per sender on a receive**: a channel's registry link moved beside the outbox head and its
+  owner-gone flag, so a receiver that visits a sender reads (and rarely writes) one line. Internal layout only; the
+  crate measured no gain beyond its run-to-run noise.
+- `recv_timeout` treats a timeout too long to add to the clock (`Duration::MAX`) as no deadline, and a channel or job
+  queue with more than `isize::MAX` handles aborts the process as `Arc` does. The runtime calls neither path (it does
+  not use `recv_timeout`; its handle counts are bounded).
+
+The 0.17 measurements below still describe the code the runtime runs: the send path, the parked markers and the
+waker hand-off are unchanged, and the crate reports no slower cell of its channel benchmark against 0.17.1.
+
 ## Where the crate uses utils
 
 | Hot path | utils type | Compiled | Default |

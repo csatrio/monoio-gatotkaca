@@ -47,6 +47,8 @@ Breaking: the engine gets tokio's task model for the `tokio` shim (salvo-zc fork
 - `JoinHandle::{abort, abort_handle, id}`, `task::AbortHandle`: abort from any thread; the task's future is dropped at its next poll on its owner thread (an in-flight io_uring op is cancelled by its normal drop path), and the handle resolves to `JoinError::is_cancelled()`. A task that completed first keeps its output.
 - `task::{Id, id, try_id}` (ids taken per thread in blocks of 65,536, no shared atomic per spawn), `task::JoinSet` (joins in completion order, polling only woken entries), `task::LocalSet`, `task::spawn_local`, `task::block_in_place` (runs inline), `task::compat` (the set the `tokio` shim re-exports).
 
+**Dependencies**: `adaptif-gatotkaca-utils` 0.17.1 → 0.18.1. No API the runtime uses changed: both channels and the blocking pool's `GkTreiberMpmc` keep their types, configuration and protocols. The new pooled nodes, oneshot and `gk_dispatch!` are unused; the receiver now walks one cache line per sender; `recv_timeout` accepts `Duration::MAX`; a handle count beyond `isize::MAX` aborts. See [performance-improvement/UTILS-0.17.md](performance-improvement/UTILS-0.17.md) ("0.18.1").
+
 ## 0.10.0 (2026-11-09)
 A multi-ring runtime (`RuntimeBuilder::multi_thread()`: one io_uring ring per thread, connections balanced by the kernel with `SO_REUSEPORT`), a shared `spawn_blocking` pool, and defaults chosen from what the running kernel supports. `adaptif-gatotkaca-monoio-macros` 0.3.0 goes with it (its `worker_threads` expansion needs `monoio::multi_thread`). Commits `0.9.1..0.10.0`.
 
