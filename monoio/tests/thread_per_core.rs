@@ -248,7 +248,7 @@ fn panic_stops_other_cores() {
     let start = Instant::now();
     let results = handle.join();
     assert!(start.elapsed() < Duration::from_secs(10));
-    let msg = |p: &Box<dyn std::any::Any + Send>| {
+    let msg = |p: &monoio::task::PanicPayload| {
         p.downcast_ref::<&str>()
             .map(|s| s.to_string())
             .or_else(|| p.downcast_ref::<String>().cloned())

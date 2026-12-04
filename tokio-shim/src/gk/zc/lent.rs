@@ -68,7 +68,7 @@ struct FixedEntry {
     ptr: usize,
     len: usize,
     /// Upgraded only while a write looks the range up; dead once the buffer's holders are gone.
-    source: Weak<dyn FixedSource>,
+    source: WeakSource,
     /// Bytes of the range not sent yet (zero-copy, or by `writev` from the lent memory itself):
     /// the entry leaves the registry at 0.
     remaining: usize,
@@ -93,36 +93,83 @@ impl Entry {
     }
 }
 
-/// Where the registered buffer of a lent `FixedBytes` is (a trait so that the registry tests and
-/// models run without a ring, under miri and loom).
-pub(crate) trait FixedSource: Send + Sync {
+/// The registered buffer of a found range, held (alive) while this lives: a ring buffer's
+/// [`Home`], or in tests a `TestBuf` stand-in, so that the registry tests and models run without
+/// a ring, under miri and loom (an enum, not a trait object: one `match` per call).
+#[derive(Clone)]
+pub(crate) enum Source {
+    Home(Arc<Home>),
+    #[cfg(test)]
+    Test(Arc<test_buf::TestBuf>),
+}
+
+impl Source {
     /// A registered view of exactly `[ptr, ptr + len)` (no copy) if that lies in the buffer and
     /// the buffer can be used on this thread; it keeps the buffer out of its pool while it lives.
-    fn range_here(&self, ptr: usize, len: usize) -> Option<FrozenFixedBuf>;
+    pub(crate) fn range_here(&self, ptr: usize, len: usize) -> Option<FrozenFixedBuf> {
+        match self {
+            Source::Home(h) => h.range_here(ptr, len),
+            #[cfg(test)]
+            Source::Test(_) => None,
+        }
+    }
 
     /// An owned `Bytes` of exactly `[ptr, ptr + len)` (no copy) if that lies in the buffer; it
     /// keeps the buffer out of its pool while it lives (a send on another thread than the
     /// buffer's home).
-    fn owned(self: Arc<Self>, ptr: usize, len: usize) -> Option<Bytes>;
-}
-
-impl FixedSource for Home {
-    fn range_here(&self, ptr: usize, len: usize) -> Option<FrozenFixedBuf> {
-        Home::range_here(self, ptr, len)
+    pub(crate) fn owned(self, ptr: usize, len: usize) -> Option<Bytes> {
+        match self {
+            Source::Home(h) => Home::owned(h, ptr, len),
+            #[cfg(test)]
+            Source::Test(t) => test_buf::TestBuf::owned(t, ptr, len),
+        }
     }
 
-    fn owned(self: Arc<Self>, ptr: usize, len: usize) -> Option<Bytes> {
-        Home::owned(self, ptr, len)
+    /// The registry's weak handle of this buffer.
+    pub(crate) fn downgrade(&self) -> WeakSource {
+        match self {
+            Source::Home(h) => WeakSource::Home(Arc::downgrade(h)),
+            #[cfg(test)]
+            Source::Test(t) => WeakSource::Test(Arc::downgrade(t)),
+        }
     }
 }
-
-/// The registered buffer of a found range, held (alive) while this lives.
-#[derive(Clone)]
-pub(crate) struct Source(pub(crate) Arc<dyn FixedSource>);
 
 impl PartialEq for Source {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        match (self, other) {
+            (Source::Home(a), Source::Home(b)) => Arc::ptr_eq(a, b),
+            #[cfg(test)]
+            (Source::Test(a), Source::Test(b)) => Arc::ptr_eq(a, b),
+            #[cfg(test)]
+            _ => false,
+        }
+    }
+}
+
+/// A [`Source`], weakly: what the registry and a retry keep, which never holds the buffer.
+#[derive(Clone)]
+pub(crate) enum WeakSource {
+    Home(Weak<Home>),
+    #[cfg(test)]
+    Test(Weak<test_buf::TestBuf>),
+}
+
+impl WeakSource {
+    pub(crate) fn upgrade(&self) -> Option<Source> {
+        match self {
+            WeakSource::Home(w) => w.upgrade().map(Source::Home),
+            #[cfg(test)]
+            WeakSource::Test(w) => w.upgrade().map(Source::Test),
+        }
+    }
+
+    pub(crate) fn strong_count(&self) -> usize {
+        match self {
+            WeakSource::Home(w) => w.strong_count(),
+            #[cfg(test)]
+            WeakSource::Test(w) => w.strong_count(),
+        }
     }
 }
 
@@ -212,7 +259,7 @@ impl Lent {
         &self,
         ptr: usize,
         len: usize,
-        source: Weak<dyn FixedSource>,
+        source: WeakSource,
         pool_capacity: usize,
     ) {
         self.push(
@@ -309,9 +356,7 @@ impl Lent {
                     Kind::Fixed(f) => match f.source.upgrade() {
                         Some(source) => {
                             e[i].used = true;
-                            Found::Fixed {
-                                source: Source(source),
-                            }
+                            Found::Fixed { source }
                         }
                         // Its last holder went away since the sweep: nothing can write it.
                         None => {
@@ -477,9 +522,8 @@ pub(crate) mod test_buf {
         }
 
         /// The registry's handle of a lend of `this`.
-        pub(crate) fn weak(this: &Arc<TestBuf>) -> Weak<dyn FixedSource> {
-            let w: Weak<TestBuf> = Arc::downgrade(this);
-            w
+        pub(crate) fn weak(this: &Arc<TestBuf>) -> WeakSource {
+            WeakSource::Test(Arc::downgrade(this))
         }
 
         /// Lends all of `this` to `l`.
@@ -502,12 +546,10 @@ pub(crate) mod test_buf {
         }
     }
 
-    impl FixedSource for TestBuf {
-        fn range_here(&self, _: usize, _: usize) -> Option<FrozenFixedBuf> {
-            None
-        }
-
-        fn owned(self: Arc<Self>, ptr: usize, len: usize) -> Option<Bytes> {
+    impl TestBuf {
+        /// An owned `Bytes` of `[ptr, ptr + len)` if it lies in the buffer (never a registered
+        /// view: a test buffer has no ring).
+        pub(crate) fn owned(self: Arc<Self>, ptr: usize, len: usize) -> Option<Bytes> {
             let off = ptr.checked_sub(self.ptr())?;
             if off.checked_add(len)? > self.len() {
                 return None;

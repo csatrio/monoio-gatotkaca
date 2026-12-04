@@ -1,3 +1,4 @@
+// gk: doc examples return `std::io::Result<()>` instead of a boxed error trait object (no trait objects).
 #![cfg_attr(not(feature = "sync"), allow(dead_code, unreachable_pub))]
 
 //! A multi-producer, multi-consumer channel that only retains the *last* sent
@@ -87,7 +88,7 @@
 //! use tokio::sync::watch;
 //! use tokio::time::{Duration, sleep};
 //!
-//! # async fn dox() -> Result<(), Box<dyn std::error::Error>> {
+//! # async fn dox() -> std::io::Result<()> {
 //! let (tx, mut rx) = watch::channel("hello");
 //!
 //! tokio::spawn(async move {
@@ -102,7 +103,7 @@
 //! });
 //!
 //! sleep(Duration::from_millis(100)).await;
-//! tx.send("world")?;
+//! tx.send("world").map_err(std::io::Error::other)?;
 //! # Ok(())
 //! # }
 //! ```
@@ -529,7 +530,7 @@ mod state {
 /// use tokio::sync::watch;
 /// use tokio::time::{Duration, sleep};
 ///
-/// # async fn dox() -> Result<(), Box<dyn std::error::Error>> {
+/// # async fn dox() -> std::io::Result<()> {
 /// let (tx, mut rx) = watch::channel("hello");
 ///
 /// tokio::spawn(async move {
@@ -544,7 +545,7 @@ mod state {
 /// });
 ///
 /// sleep(Duration::from_millis(100)).await;
-/// tx.send("world")?;
+/// tx.send("world").map_err(std::io::Error::other)?;
 /// # Ok(())
 /// # }
 /// ```

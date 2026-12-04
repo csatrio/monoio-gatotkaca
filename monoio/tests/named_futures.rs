@@ -18,7 +18,6 @@ use monoio::{
         WritevFuture,
     },
     net::{MsgFlags, TcpListener, TcpStream, UnixStream},
-    BufResult,
 };
 
 // ---- counting allocator (per thread, so parallel tests don't disturb each other) ----
@@ -640,8 +639,7 @@ fn steady_state_ops_do_not_allocate() {
         // For scale: the facade pattern this replaces (one `Box::pin` per op).
         let before = allocs();
         for _ in 0..N {
-            let fut: Pin<Box<dyn Future<Output = BufResult<usize, Vec<u8>>>>> =
-                Box::pin(a.send_op(req));
+            let fut = Box::pin(a.send_op(req));
             let (res, r) = fut.await;
             req = r;
             assert_eq!(res.unwrap(), 64);

@@ -3,7 +3,7 @@
 Run on Linux >= 6.13 with the `tls` kernel module (`sudo modprobe tls`) and io_uring enabled.
 
 ```
-scripts/check.sh                 # kernel fmt clippy test loom-miri tree shim  (what must pass before a merge to main)
+scripts/check.sh                 # kernel fmt clippy test loom-miri tree dyn shim subset  (what must pass before a merge to main)
 scripts/check.sh --zc            # + the zero-copy proof (required for socket/TLS/file/body/codec/QUIC changes)
 scripts/check.sh --tag           # before a release tag: --zc
 scripts/check.sh --only tree     # one step; --skip a,b; --fail-fast; extra cargo test args after `--`
@@ -18,6 +18,7 @@ scripts/selftest.sh              # tests the tooling itself (tree guard, test lo
 | test | `check/test.sh` | `cargo test --workspace --no-fail-fast <features>` under `/tmp/test.lock` |
 | loom-miri | `check/loom-miri.sh` | the engine's loom models (every `*::loom_tests` group with its `LOOM_MAX_PREEMPTIONS` and a minimum test count, `--cfg loom`, release, `target/loom`) plus the tokio shim's vendored loom models (`SHIM_LOOM_GROUPS`), and miri over the engine's and the shim's lib modules without io_uring FFI (nightly + `miri` component, `target/miri`), then the modules that run `adaptif-gatotkaca-utils`' channel and job queue across threads again over `MIRI_SEEDS` seeds (default 8) with forced address reuse; under `/tmp/test.lock` |
 | tree | `check/tree-guard.sh` | `tower-service`, native-tls/openssl/boring, a second async runtime, a non-shim or second `tokio` must be absent from the whole tree (normal+build+dev, all targets, the repo feature set) |
+| dyn | `check/dyn-guard.sh` | trait objects (`dyn` in code and doctests, counted per file by `check/dyn-scan.py`) only where `check/dyn-guard.allow` lists them with the reason (values of any user type, signatures std/rustls impose, two vendored tokio files, tests that the API works behind a trait object); new code uses a generic, `impl Trait` or an enum (`gk_dispatch!`) |
 | shim | `check/shim-build.sh` | the `tokio` shim (tokio-shim/, tokio-shim-macros/): every feature builds alone, fmt, clippy, doc, cargo deny (licenses, bans), vendored files match `vendor-tokio.toml`, one tokio = the shim and it pulls no mio/tokio-util/openssl |
 | zc | `zc-check.sh` | zero-copy proof, see below |
 

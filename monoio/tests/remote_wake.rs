@@ -68,30 +68,36 @@ fn many_threads_wake(defer: bool) {
     assert_eq!(total, THREADS * PER * (PER - 1) / 2);
 }
 
-type Job = Box<dyn FnOnce() + Send>;
+adaptif_gatotkaca_utils::gk_dispatch! {
+    /// What the waker thread runs.
+    enum Job {
+        fn run(self);
+        /// Completes a oneshot the runtime's task awaits (a wake of that task).
+        Reply { tx: futures::channel::oneshot::Sender<i32>, round: i32 } => tx.send(round).unwrap(),
+        /// Wakes a task of a runtime that is gone.
+        Wake { waker: Waker } => waker.wake(),
+    }
+}
 
 /// A thread that cached a runtime's queue wakes a task of it after the runtime is gone: the
 /// waker is dropped, the cache entry evicted, and the thread still wakes tasks of a new runtime.
 #[test]
 fn wake_after_runtime_exit() {
-    let (jobs, rx) = mpsc::channel::<Job>();
+    let (jobs, rx) = mpsc::channel::<(Job, mpsc::Sender<()>)>();
     let waker_thread = thread::spawn(move || {
-        while let Ok(job) = rx.recv() {
-            job();
+        while let Ok((job, done)) = rx.recv() {
+            job.run();
+            done.send(()).unwrap();
         }
     });
     let run = |job: Job| {
         let (done, wait) = mpsc::channel();
-        jobs.send(Box::new(move || {
-            job();
-            done.send(()).unwrap();
-        }))
-        .unwrap();
+        jobs.send((job, done)).unwrap();
         wait.recv().unwrap();
     };
 
     let parked: Arc<Mutex<Option<Waker>>> = Default::default();
-    for round in 0..2 {
+    for round in 0..2i32 {
         let mut rt = RuntimeBuilder::<IoUringDriver>::new().build().unwrap();
         rt.block_on(async {
             // A task that never finishes, its waker handed to the other thread.
@@ -103,13 +109,13 @@ fn wake_after_runtime_exit() {
             monoio::task::yield_now().await;
             // A wake from the other thread is delivered (and caches this runtime there).
             let (tx, rx) = futures::channel::oneshot::channel();
-            run(Box::new(move || tx.send(round).unwrap()));
+            run(Job::Reply { tx, round });
             assert_eq!(rx.await.unwrap(), round);
         });
         drop(rt);
         // The runtime is gone; its receiver with it.
         let w = parked.lock().unwrap().take().unwrap();
-        run(Box::new(move || w.wake()));
+        run(Job::Wake { waker: w });
     }
     drop(jobs);
     waker_thread.join().unwrap();

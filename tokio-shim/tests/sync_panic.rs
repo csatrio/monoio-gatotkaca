@@ -9,7 +9,7 @@
 ))]
 #![cfg(panic = "unwind")]
 
-use std::{error::Error, sync::Arc};
+use std::sync::Arc;
 use tokio::{
     runtime::{Builder, Runtime},
     sync::{broadcast, mpsc, oneshot, Mutex, RwLock, Semaphore},
@@ -21,7 +21,7 @@ mod support {
 use support::panic::test_panic;
 
 #[test]
-fn broadcast_channel_panic_caller() -> Result<(), Box<dyn Error>> {
+fn broadcast_channel_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let (_, _) = broadcast::channel::<u32>(0);
     });
@@ -33,7 +33,7 @@ fn broadcast_channel_panic_caller() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn mutex_blocking_lock_panic_caller() -> Result<(), Box<dyn Error>> {
+fn mutex_blocking_lock_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let rt = current_thread();
         rt.block_on(async {
@@ -49,7 +49,7 @@ fn mutex_blocking_lock_panic_caller() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn oneshot_blocking_recv_panic_caller() -> Result<(), Box<dyn Error>> {
+fn oneshot_blocking_recv_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let rt = current_thread();
         rt.block_on(async {
@@ -65,7 +65,7 @@ fn oneshot_blocking_recv_panic_caller() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn rwlock_with_max_readers_panic_caller() -> Result<(), Box<dyn Error>> {
+fn rwlock_with_max_readers_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let _ = RwLock::<u8>::with_max_readers(0, (u32::MAX >> 3) + 1);
     });
@@ -77,7 +77,7 @@ fn rwlock_with_max_readers_panic_caller() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn rwlock_blocking_read_panic_caller() -> Result<(), Box<dyn Error>> {
+fn rwlock_blocking_read_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let rt = current_thread();
         rt.block_on(async {
@@ -93,7 +93,7 @@ fn rwlock_blocking_read_panic_caller() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn rwlock_blocking_write_panic_caller() -> Result<(), Box<dyn Error>> {
+fn rwlock_blocking_write_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let rt = current_thread();
         rt.block_on(async {
@@ -109,7 +109,7 @@ fn rwlock_blocking_write_panic_caller() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn mpsc_bounded_channel_panic_caller() -> Result<(), Box<dyn Error>> {
+fn mpsc_bounded_channel_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let (_, _) = mpsc::channel::<u8>(0);
     });
@@ -121,7 +121,7 @@ fn mpsc_bounded_channel_panic_caller() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn mpsc_bounded_receiver_blocking_recv_panic_caller() -> Result<(), Box<dyn Error>> {
+fn mpsc_bounded_receiver_blocking_recv_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let rt = current_thread();
         let (_tx, mut rx) = mpsc::channel::<u8>(1);
@@ -137,7 +137,7 @@ fn mpsc_bounded_receiver_blocking_recv_panic_caller() -> Result<(), Box<dyn Erro
 }
 
 #[test]
-fn mpsc_bounded_receiver_blocking_recv_many_panic_caller() -> Result<(), Box<dyn Error>> {
+fn mpsc_bounded_receiver_blocking_recv_many_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let rt = current_thread();
         let (_tx, mut rx) = mpsc::channel::<u8>(1);
@@ -153,7 +153,7 @@ fn mpsc_bounded_receiver_blocking_recv_many_panic_caller() -> Result<(), Box<dyn
 }
 
 #[test]
-fn mpsc_bounded_sender_blocking_send_panic_caller() -> Result<(), Box<dyn Error>> {
+fn mpsc_bounded_sender_blocking_send_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let rt = current_thread();
         let (tx, _rx) = mpsc::channel::<u8>(1);
@@ -169,7 +169,7 @@ fn mpsc_bounded_sender_blocking_send_panic_caller() -> Result<(), Box<dyn Error>
 }
 
 #[test]
-fn mpsc_unbounded_receiver_blocking_recv_panic_caller() -> Result<(), Box<dyn Error>> {
+fn mpsc_unbounded_receiver_blocking_recv_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let rt = current_thread();
         let (_tx, mut rx) = mpsc::unbounded_channel::<u8>();
@@ -185,7 +185,7 @@ fn mpsc_unbounded_receiver_blocking_recv_panic_caller() -> Result<(), Box<dyn Er
 }
 
 #[test]
-fn mpsc_unbounded_receiver_blocking_recv_many_panic_caller() -> Result<(), Box<dyn Error>> {
+fn mpsc_unbounded_receiver_blocking_recv_many_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let rt = current_thread();
         let (_tx, mut rx) = mpsc::unbounded_channel::<u8>();
@@ -202,7 +202,7 @@ fn mpsc_unbounded_receiver_blocking_recv_many_panic_caller() -> Result<(), Box<d
 }
 
 #[test]
-fn semaphore_merge_unrelated_owned_permits() -> Result<(), Box<dyn Error>> {
+fn semaphore_merge_unrelated_owned_permits() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let sem1 = Arc::new(Semaphore::new(42));
         let sem2 = Arc::new(Semaphore::new(42));
@@ -218,7 +218,7 @@ fn semaphore_merge_unrelated_owned_permits() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn semaphore_merge_unrelated_permits() -> Result<(), Box<dyn Error>> {
+fn semaphore_merge_unrelated_permits() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let sem1 = Semaphore::new(42);
         let sem2 = Semaphore::new(42);

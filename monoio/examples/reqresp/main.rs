@@ -533,42 +533,45 @@ fn main() {
     );
 
     let mut line = String::from("RESULT");
-    let mut kv = |k: &str, v: &dyn Display| {
-        let _ = write!(line, " {k}={v}");
-    };
-    for (k, v) in &label {
-        kv(k, v);
+    // A macro, so each value is formatted as its own type (no `Display` trait object).
+    macro_rules! kv {
+        ($k:expr, $v:expr $(,)?) => {{
+            let _ = write!(line, " {}={}", $k, $v);
+        }};
     }
-    kv("frames_per_s", &format_args!("{frames_per_s:.0}"));
-    kv("frames_per_cpu_s", &frames_per_cpu_s);
-    kv("p50_us", &p50);
-    kv("p99_us", &p99);
-    kv("max_us", &max);
-    kv("max_gap_ms", &max_gap_ms);
-    kv("bulk_mb_s", &bulk_mb_s);
-    kv("user_instr_per_frame", &user_instr);
-    kv("user_cycles_per_frame", &user_cycles);
-    kv("cycles_per_frame", &cycles);
-    kv("server_cpu", &format_args!("{:.3}", srv.cpu / srv.wall));
-    kv("window_s", &format_args!("{:.3}", srv.wall));
-    kv("frames", &srv.frames);
-    kv(
+    for (k, v) in &label {
+        kv!(k, v);
+    }
+    kv!("frames_per_s", &format_args!("{frames_per_s:.0}"));
+    kv!("frames_per_cpu_s", &frames_per_cpu_s);
+    kv!("p50_us", &p50);
+    kv!("p99_us", &p99);
+    kv!("max_us", &max);
+    kv!("max_gap_ms", &max_gap_ms);
+    kv!("bulk_mb_s", &bulk_mb_s);
+    kv!("user_instr_per_frame", &user_instr);
+    kv!("user_cycles_per_frame", &user_cycles);
+    kv!("cycles_per_frame", &cycles);
+    kv!("server_cpu", &format_args!("{:.3}", srv.cpu / srv.wall));
+    kv!("window_s", &format_args!("{:.3}", srv.wall));
+    kv!("frames", &srv.frames);
+    kv!(
         "frame_mb_s",
         &format_args!("{:.1}", srv.frame_bytes as f64 / 1e6 / srv.wall),
     );
-    kv("client_frames", &hist.n);
-    kv("p90_us", &us(hist.quantile(0.9)));
-    kv("p999_us", &us(hist.quantile(0.999)));
-    kv(
+    kv!("client_frames", &hist.n);
+    kv!("p90_us", &us(hist.quantile(0.9)));
+    kv!("p999_us", &us(hist.quantile(0.999)));
+    kv!(
         "mean_us",
         &us((hist.n > 0).then(|| hist.sum / hist.n.max(1))),
     );
-    kv("conn_frames_min", &conn_min);
-    kv("conn_frames_max", &conn_max);
-    kv("ramp_s", &format_args!("{:.3}", srv.ramp));
-    kv("server_errors", &srv.errors);
-    kv("client_failed", &failed);
-    kv("enobufs", &srv.enobufs);
+    kv!("conn_frames_min", &conn_min);
+    kv!("conn_frames_max", &conn_max);
+    kv!("ramp_s", &format_args!("{:.3}", srv.ramp));
+    kv!("server_errors", &srv.errors);
+    kv!("client_failed", &failed);
+    kv!("enobufs", &srv.enobufs);
     println!("{line}");
     if let Some(stats) = srv.stats {
         println!("STATS{stats}");

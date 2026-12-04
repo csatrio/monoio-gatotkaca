@@ -9,7 +9,6 @@
 #[path = "support/gk_tempfile.rs"] // gk: no `tempfile` dev-dependency
 mod tempfile;
 
-use std::error::Error;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::{Builder, Runtime};
 
@@ -21,7 +20,7 @@ use support::panic::test_panic;
 #[test]
 #[cfg_attr(miri, ignore)] // No UDP sockets in miri.
 #[ignore = "gk: known difference: enable_io is accepted and ignored, IO is always on (runtime/mod.rs), so no panic on a runtime without IO"]
-fn udp_socket_from_std_panic_caller() -> Result<(), Box<dyn Error>> {
+fn udp_socket_from_std_panic_caller() -> std::io::Result<()> {
     use std::net::SocketAddr;
     use tokio::net::UdpSocket;
 
@@ -44,7 +43,7 @@ fn udp_socket_from_std_panic_caller() -> Result<(), Box<dyn Error>> {
 
 #[test]
 #[ignore = "gk: known difference: enable_io is accepted and ignored, IO is always on (runtime/mod.rs), so no panic on a runtime without IO"]
-fn tcp_listener_from_std_panic_caller() -> Result<(), Box<dyn Error>> {
+fn tcp_listener_from_std_panic_caller() -> std::io::Result<()> {
     let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     std_listener.set_nonblocking(true).unwrap();
 
@@ -63,7 +62,7 @@ fn tcp_listener_from_std_panic_caller() -> Result<(), Box<dyn Error>> {
 
 #[test]
 #[ignore = "gk: known difference: enable_io is accepted and ignored, IO is always on (runtime/mod.rs), so no panic on a runtime without IO"]
-fn tcp_stream_from_std_panic_caller() -> Result<(), Box<dyn Error>> {
+fn tcp_stream_from_std_panic_caller() -> std::io::Result<()> {
     let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
 
     let std_stream = std::net::TcpStream::connect(std_listener.local_addr().unwrap()).unwrap();
@@ -86,7 +85,7 @@ fn tcp_stream_from_std_panic_caller() -> Result<(), Box<dyn Error>> {
 #[cfg(unix)]
 #[cfg_attr(miri, ignore)] // No Unix domain sockets in miri.
 #[ignore = "gk: known difference: enable_io is accepted and ignored, IO is always on (runtime/mod.rs), so no panic on a runtime without IO"]
-fn unix_listener_bind_panic_caller() -> Result<(), Box<dyn Error>> {
+fn unix_listener_bind_panic_caller() -> std::io::Result<()> {
     use tokio::net::UnixListener;
 
     let dir = tempfile::tempdir().unwrap();
@@ -108,7 +107,7 @@ fn unix_listener_bind_panic_caller() -> Result<(), Box<dyn Error>> {
 #[test]
 #[cfg(unix)]
 #[cfg_attr(miri, ignore)] // No Unix domain sockets in miri.
-fn unix_listener_from_std_panic_caller() -> Result<(), Box<dyn Error>> {
+fn unix_listener_from_std_panic_caller() -> std::io::Result<()> {
     use tokio::net::UnixListener;
 
     let dir = tempfile::tempdir().unwrap();
@@ -131,7 +130,7 @@ fn unix_listener_from_std_panic_caller() -> Result<(), Box<dyn Error>> {
 #[test]
 #[cfg(unix)]
 #[cfg_attr(miri, ignore)] // No Unix domain sockets in miri.
-fn unix_stream_from_std_panic_caller() -> Result<(), Box<dyn Error>> {
+fn unix_stream_from_std_panic_caller() -> std::io::Result<()> {
     use tokio::net::UnixStream;
 
     let dir = tempfile::tempdir().unwrap();
@@ -156,7 +155,7 @@ fn unix_stream_from_std_panic_caller() -> Result<(), Box<dyn Error>> {
 #[cfg(unix)]
 #[cfg_attr(miri, ignore)] // No Unix domain sockets in miri.
 #[ignore = "gk: known difference: enable_io is accepted and ignored, IO is always on (runtime/mod.rs), so no panic on a runtime without IO"]
-fn unix_datagram_from_std_panic_caller() -> Result<(), Box<dyn Error>> {
+fn unix_datagram_from_std_panic_caller() -> std::io::Result<()> {
     use std::os::unix::net::UnixDatagram as StdUDS;
     use tokio::net::UnixDatagram;
 
@@ -183,7 +182,7 @@ fn unix_datagram_from_std_panic_caller() -> Result<(), Box<dyn Error>> {
 
 #[test]
 #[cfg(windows)]
-fn server_options_max_instances_panic_caller() -> Result<(), Box<dyn Error>> {
+fn server_options_max_instances_panic_caller() -> std::io::Result<()> {
     use tokio::net::windows::named_pipe::ServerOptions;
 
     let panic_location_file = test_panic(move || {

@@ -1,3 +1,4 @@
+// gk: doc examples return `std::io::Result<()>` instead of a boxed error trait object (no trait objects).
 //! Unix pipe types.
 
 // gk: `mio` is the shim's replacement module (non-blocking std sockets driven by engine readiness).
@@ -42,7 +43,7 @@ cfg_io_util! {
 /// # use tokio::io::AsyncReadExt;
 /// # use std::error::Error;
 ///
-/// # async fn dox() -> Result<(), Box<dyn Error>> {
+/// # async fn dox() -> std::io::Result<()> {
 /// let (tx, mut rx) = pipe::pipe()?;
 /// let mut buffer = String::new();
 ///
@@ -94,7 +95,7 @@ pub fn pipe() -> io::Result<(Sender, Receiver)> {
 ///
 /// const FIFO_NAME: &str = "path/to/a/fifo";
 ///
-/// # async fn dox() -> Result<(), Box<dyn Error>> {
+/// # async fn dox() -> std::io::Result<()> {
 /// let rx = pipe::OpenOptions::new().open_receiver(FIFO_NAME)?;
 /// let tx = pipe::OpenOptions::new().open_sender(FIFO_NAME)?;
 /// # Ok(())
@@ -111,7 +112,7 @@ pub fn pipe() -> io::Result<(Sender, Receiver)> {
 /// // Our program has exclusive access to this path.
 /// const FIFO_NAME: &str = "path/to/a/new/fifo";
 ///
-/// # async fn dox() -> Result<(), Box<dyn Error>> {
+/// # async fn dox() -> std::io::Result<()> {
 /// mkfifo(FIFO_NAME, Mode::S_IRWXU)?;
 /// let tx = pipe::OpenOptions::new()
 ///     .read_write(true)
@@ -196,7 +197,7 @@ impl OpenOptions {
     /// // Our program has exclusive access to this path.
     /// const FIFO_NAME: &str = "path/to/a/new/fifo";
     ///
-    /// # async fn dox() -> Result<(), Box<dyn Error>> {
+    /// # async fn dox() -> std::io::Result<()> {
     /// mkfifo(FIFO_NAME, Mode::S_IRWXU)?;
     /// let rx = pipe::OpenOptions::new()
     ///     .unchecked(true)
@@ -315,7 +316,7 @@ enum PipeEnd {
 ///
 /// const FIFO_NAME: &str = "path/to/a/fifo";
 ///
-/// # async fn dox() -> Result<(), Box<dyn std::error::Error>> {
+/// # async fn dox() -> std::io::Result<()> {
 /// // Wait for a reader to open the file.
 /// let tx = loop {
 ///     match pipe::OpenOptions::new().open_sender(FIFO_NAME) {
@@ -351,7 +352,7 @@ enum PipeEnd {
 ///
 /// const FIFO_NAME: &str = "path/to/a/fifo";
 ///
-/// # async fn dox() -> Result<(), Box<dyn std::error::Error>> {
+/// # async fn dox() -> std::io::Result<()> {
 /// let mut tx = pipe::OpenOptions::new()
 ///     .read_write(true)
 ///     .open_sender(FIFO_NAME)?;
@@ -452,7 +453,7 @@ impl Sender {
     ///
     /// const FIFO_NAME: &str = "path/to/a/fifo";
     ///
-    /// # async fn dox() -> Result<(), Box<dyn Error>> {
+    /// # async fn dox() -> std::io::Result<()> {
     /// let file = OpenOptions::new()
     ///     .write(true)
     ///     .custom_flags(libc::O_NONBLOCK)
@@ -858,7 +859,7 @@ impl AsFd for Sender {
 ///
 /// const FIFO_NAME: &str = "path/to/a/fifo";
 ///
-/// # async fn dox() -> Result<(), Box<dyn std::error::Error>> {
+/// # async fn dox() -> std::io::Result<()> {
 /// let mut rx = pipe::OpenOptions::new().open_receiver(FIFO_NAME)?;
 /// loop {
 ///     let mut msg = vec![0; 256];
@@ -898,7 +899,7 @@ impl AsFd for Sender {
 ///
 /// const FIFO_NAME: &str = "path/to/a/fifo";
 ///
-/// # async fn dox() -> Result<(), Box<dyn Error>> {
+/// # async fn dox() -> std::io::Result<()> {
 /// let mut rx = pipe::OpenOptions::new()
 ///     .read_write(true)
 ///     .open_receiver(FIFO_NAME)?;
@@ -1000,7 +1001,7 @@ impl Receiver {
     ///
     /// const FIFO_NAME: &str = "path/to/a/fifo";
     ///
-    /// # async fn dox() -> Result<(), Box<dyn Error>> {
+    /// # async fn dox() -> std::io::Result<()> {
     /// let file = OpenOptions::new()
     ///     .read(true)
     ///     .custom_flags(libc::O_NONBLOCK)

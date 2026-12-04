@@ -9,8 +9,8 @@
 ))]
 #![cfg(panic = "unwind")]
 
+use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::{error::Error, pin::Pin};
 use tokio::io::{self, duplex, simplex, split, AsyncRead, AsyncWrite, ReadBuf, SimplexStream};
 
 mod support {
@@ -63,7 +63,7 @@ mod unix {
 }
 
 #[test]
-fn read_buf_initialize_unfilled_to_panic_caller() -> Result<(), Box<dyn Error>> {
+fn read_buf_initialize_unfilled_to_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let mut buffer = Vec::<u8>::new();
         let mut read_buf = ReadBuf::new(&mut buffer);
@@ -78,7 +78,7 @@ fn read_buf_initialize_unfilled_to_panic_caller() -> Result<(), Box<dyn Error>> 
 }
 
 #[test]
-fn read_buf_advance_panic_caller() -> Result<(), Box<dyn Error>> {
+fn read_buf_advance_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let mut buffer = Vec::<u8>::new();
         let mut read_buf = ReadBuf::new(&mut buffer);
@@ -93,7 +93,7 @@ fn read_buf_advance_panic_caller() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn read_buf_set_filled_panic_caller() -> Result<(), Box<dyn Error>> {
+fn read_buf_set_filled_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let mut buffer = Vec::<u8>::new();
         let mut read_buf = ReadBuf::new(&mut buffer);
@@ -108,7 +108,7 @@ fn read_buf_set_filled_panic_caller() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn read_buf_put_slice_panic_caller() -> Result<(), Box<dyn Error>> {
+fn read_buf_put_slice_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let mut buffer = Vec::<u8>::new();
         let mut read_buf = ReadBuf::new(&mut buffer);
@@ -125,7 +125,7 @@ fn read_buf_put_slice_panic_caller() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn unsplit_panic_caller() -> Result<(), Box<dyn Error>> {
+fn unsplit_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let (r1, _w1) = split(RW);
         let (_r2, w2) = split(RW);
@@ -139,7 +139,7 @@ fn unsplit_panic_caller() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn duplex_zero_capacity_panic_caller() -> Result<(), Box<dyn Error>> {
+fn duplex_zero_capacity_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let _ = duplex(0);
     });
@@ -151,7 +151,7 @@ fn duplex_zero_capacity_panic_caller() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn simplex_zero_capacity_panic_caller() -> Result<(), Box<dyn Error>> {
+fn simplex_zero_capacity_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let _ = simplex(0);
     });
@@ -163,7 +163,7 @@ fn simplex_zero_capacity_panic_caller() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn new_unsplit_zero_capacity_panic_caller() -> Result<(), Box<dyn Error>> {
+fn new_unsplit_zero_capacity_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let _ = SimplexStream::new_unsplit(0);
     });
@@ -177,7 +177,7 @@ fn new_unsplit_zero_capacity_panic_caller() -> Result<(), Box<dyn Error>> {
 #[test]
 #[cfg(all(unix, not(target_os = "emscripten")))]
 #[ignore = "gk: known difference: IO is always enabled (enable_io is accepted and ignored), so nothing panics on a runtime built without it"]
-fn async_fd_register_panic_caller() -> Result<(), Box<dyn Error>> {
+fn async_fd_register_panic_caller() -> std::io::Result<()> {
     use tokio::io::unix::AsyncFd;
     use tokio::runtime::Builder;
 
@@ -200,7 +200,7 @@ fn async_fd_register_panic_caller() -> Result<(), Box<dyn Error>> {
 #[test]
 #[cfg(all(unix, not(target_os = "emscripten")))]
 #[ignore = "gk: known difference: IO is always enabled (enable_io is accepted and ignored), so nothing panics on a runtime built without it"]
-fn async_fd_register_with_interest_panic_caller() -> Result<(), Box<dyn Error>> {
+fn async_fd_register_with_interest_panic_caller() -> std::io::Result<()> {
     use tokio::io::unix::AsyncFd;
     use tokio::io::Interest;
     use tokio::runtime::Builder;
@@ -225,7 +225,7 @@ fn async_fd_register_with_interest_panic_caller() -> Result<(), Box<dyn Error>> 
 #[cfg(all(unix, not(target_os = "emscripten")))]
 #[allow(deprecated)]
 #[ignore = "gk: known difference: IO is always enabled (enable_io is accepted and ignored), so nothing panics on a runtime built without it"]
-fn async_fd_new_panic_caller() -> Result<(), Box<dyn Error>> {
+fn async_fd_new_panic_caller() -> std::io::Result<()> {
     use tokio::io::unix::AsyncFd;
     use tokio::runtime::Builder;
 
@@ -249,7 +249,7 @@ fn async_fd_new_panic_caller() -> Result<(), Box<dyn Error>> {
 #[cfg(all(unix, not(target_os = "emscripten")))]
 #[allow(deprecated)]
 #[ignore = "gk: known difference: IO is always enabled (enable_io is accepted and ignored), so nothing panics on a runtime built without it"]
-fn async_fd_with_interest_panic_caller() -> Result<(), Box<dyn Error>> {
+fn async_fd_with_interest_panic_caller() -> std::io::Result<()> {
     use tokio::io::unix::AsyncFd;
     use tokio::io::Interest;
     use tokio::runtime::Builder;
@@ -274,7 +274,7 @@ fn async_fd_with_interest_panic_caller() -> Result<(), Box<dyn Error>> {
 #[cfg(all(unix, not(target_os = "emscripten")))]
 #[allow(deprecated)]
 #[ignore = "gk: known difference: IO is always enabled (enable_io is accepted and ignored), so nothing panics on a runtime built without it"]
-fn async_fd_try_new_panic_caller() -> Result<(), Box<dyn Error>> {
+fn async_fd_try_new_panic_caller() -> std::io::Result<()> {
     use tokio::io::unix::AsyncFd;
     use tokio::runtime::Builder;
 
@@ -298,7 +298,7 @@ fn async_fd_try_new_panic_caller() -> Result<(), Box<dyn Error>> {
 #[cfg(all(unix, not(target_os = "emscripten")))]
 #[allow(deprecated)]
 #[ignore = "gk: known difference: IO is always enabled (enable_io is accepted and ignored), so nothing panics on a runtime built without it"]
-fn async_fd_try_with_interest_panic_caller() -> Result<(), Box<dyn Error>> {
+fn async_fd_try_with_interest_panic_caller() -> std::io::Result<()> {
     use tokio::io::unix::AsyncFd;
     use tokio::io::Interest;
     use tokio::runtime::Builder;
@@ -320,7 +320,7 @@ fn async_fd_try_with_interest_panic_caller() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn buf_reader_with_capacity_panic_caller() -> Result<(), Box<dyn Error>> {
+fn buf_reader_with_capacity_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let _ = io::BufReader::with_capacity(0, io::empty());
     });
@@ -332,7 +332,7 @@ fn buf_reader_with_capacity_panic_caller() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn buf_stream_with_capacity_panic_caller() -> Result<(), Box<dyn Error>> {
+fn buf_stream_with_capacity_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let _ = io::BufStream::with_capacity(0, 1, io::duplex(1).0);
     });

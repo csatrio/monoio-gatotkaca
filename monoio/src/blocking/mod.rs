@@ -5,7 +5,7 @@
 //! a [`JoinHandle`] to await its result. [`DefaultThreadPool`] is the pool this crate provides:
 //! one pool can be shared by many runtimes (attach a clone to each), it grows on demand up to
 //! `max_threads` and shrinks after `keep_alive`, and every runtime pushes to its own lock-free
-//! queue. Any type implementing [`ThreadPool`] can be attached instead.
+//! queue. It is the only pool a runtime takes (no trait object on the `spawn_blocking` path).
 
 use std::{fmt, future::Future, io, task::Poll, time::Duration};
 
@@ -28,20 +28,12 @@ use self::{
     queue::{RingQueue, MAX_RING, MIN_RING},
 };
 
-/// Users may implement a ThreadPool and attach it to runtime.
-/// We also provide an implementation, [`DefaultThreadPool`].
-pub trait ThreadPool {
-    /// Monoio runtime will call `schedule_task` on `spawn_blocking`.
-    /// ThreadPool impl must execute it now or later. Dropping the task instead cancels it: its
-    /// [`JoinHandle`] resolves to a cancelled [`JoinError`].
-    fn schedule_task(&self, task: BlockingTask);
-}
-
 pub use crate::task::JoinError;
 
-/// BlockingTask is contrusted by monoio, ThreadPool impl
-/// will execute it with `.run()`.
-pub struct BlockingTask {
+/// One `spawn_blocking` closure on its way to a [`DefaultThreadPool`], which runs it with
+/// `.run()`. Dropping it unrun cancels it: its [`JoinHandle`] resolves to a cancelled
+/// [`JoinError`].
+pub(crate) struct BlockingTask {
     task: Option<crate::task::Task<NoopScheduler>>,
     /// From [`spawn_blocking_mandatory`]: run even when still queued at shutdown.
     mandatory: bool,
@@ -70,7 +62,7 @@ impl Drop for BlockingTask {
 impl BlockingTask {
     /// Run task.
     #[inline]
-    pub fn run(mut self) {
+    pub(crate) fn run(mut self) {
         let task = self.task.take().unwrap();
         task.run();
     }
@@ -78,7 +70,7 @@ impl BlockingTask {
     /// Whether the task came from [`spawn_blocking_mandatory`]: a pool should run it rather than
     /// drop it when it is still queued at shutdown.
     #[inline]
-    pub fn is_mandatory(&self) -> bool {
+    pub(crate) fn is_mandatory(&self) -> bool {
         self.mandatory
     }
 }
@@ -103,7 +95,7 @@ impl Job for BlockingTask {
     }
 }
 
-/// BlockingStrategy can be set if there is no ThreadPool attached.
+/// BlockingStrategy can be set if there is no thread pool attached.
 /// It controls how to handle `spawn_blocking` without thread pool.
 #[derive(Clone, Copy, Debug)]
 pub enum BlockingStrategy {
@@ -177,7 +169,7 @@ where
 }
 
 /// [`spawn_blocking`] on `pool` directly, from any thread (no runtime needed).
-pub(crate) fn spawn_blocking_on<F, R>(pool: &dyn ThreadPool, func: F) -> JoinHandle<R>
+pub(crate) fn spawn_blocking_on<F, R>(pool: &DefaultThreadPool, func: F) -> JoinHandle<R>
 where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
@@ -230,7 +222,7 @@ macro_rules! with_handle {
 /// The thread pool this crate provides for [`spawn_blocking`].
 ///
 /// - **Shared by runtimes.** Attach a clone to each runtime
-///   (`attach_thread_pool(Box::new(pool.clone()))`). Every clone pushes to its own queue: a ring
+///   (`attach_thread_pool(pool.clone())`). Every clone pushes to its own queue: a ring
 ///   (lock-free; no read-modify-write per push) with an overflow list for bursts beyond its
 ///   capacity. Workers take one job at a time from any queue, so a worker blocked in a long call
 ///   holds no other job, and each runtime's jobs start in FIFO order.
@@ -299,9 +291,10 @@ impl Clone for DefaultThreadPool {
     }
 }
 
-impl ThreadPool for DefaultThreadPool {
+impl DefaultThreadPool {
+    /// Queue `task` (`spawn_blocking` calls it through the runtime's attached pool).
     #[inline]
-    fn schedule_task(&self, task: BlockingTask) {
+    pub(crate) fn schedule_task(&self, task: BlockingTask) {
         with_handle!(&self.handle, h => h.schedule(task));
     }
 }
@@ -530,7 +523,7 @@ impl crate::task::Schedule for NoopScheduler {
 }
 
 pub(crate) enum BlockingHandle {
-    Attached(Box<dyn crate::blocking::ThreadPool + Send + 'static>),
+    Attached(DefaultThreadPool),
     Empty(BlockingStrategy),
 }
 
@@ -566,45 +559,22 @@ where
 mod tests {
     use super::DefaultThreadPool;
 
-    /// NaiveThreadPool always create a new thread on executing tasks.
-    struct NaiveThreadPool;
-
-    impl super::ThreadPool for NaiveThreadPool {
-        fn schedule_task(&self, task: super::BlockingTask) {
-            std::thread::spawn(move || {
-                task.run();
-            });
-        }
-    }
-
-    /// FakeThreadPool always drop tasks.
-    struct FakeThreadPool;
-
-    impl super::ThreadPool for FakeThreadPool {
-        fn schedule_task(&self, _task: super::BlockingTask) {}
-    }
-
+    /// A task dropped unrun (what the pool does with it at shutdown) resolves cancelled.
     #[test]
-    fn hello_blocking() {
-        let shared_pool = Box::new(NaiveThreadPool);
+    fn dropped_task_is_cancelled() {
         let mut rt = crate::RuntimeBuilder::<crate::IoUringDriver>::new()
-            .attach_thread_pool(shared_pool)
-            .enable_timer()
             .build()
             .unwrap();
         rt.block_on(async {
-            let begin = std::time::Instant::now();
-            let join = crate::spawn_blocking(|| {
-                // Simulate a heavy computation.
-                std::thread::sleep(std::time::Duration::from_millis(400));
-                "hello spawn_blocking!".to_string()
+            let fut = super::BlockingFuture(Some(|| 1));
+            let (task, join) = super::new_task(super::DEFAULT_THREAD_ID, fut, super::NoopScheduler);
+            drop(super::BlockingTask {
+                task: Some(task),
+                mandatory: false,
+                #[cfg(feature = "test-util")]
+                _inhibit: None,
             });
-            let sleep_async = crate::time::sleep(std::time::Duration::from_millis(400));
-            let (result, _) = crate::join!(join, sleep_async);
-            let eps = begin.elapsed();
-            assert!(eps < std::time::Duration::from_millis(800));
-            assert!(eps >= std::time::Duration::from_millis(400));
-            assert_eq!(result.unwrap(), "hello spawn_blocking!");
+            assert!(join.await.unwrap_err().is_cancelled());
         });
     }
 
@@ -645,22 +615,8 @@ mod tests {
     }
 
     #[test]
-    fn drop_task() {
-        let shared_pool = Box::new(FakeThreadPool);
-        let mut rt = crate::RuntimeBuilder::<crate::IoUringDriver>::new()
-            .attach_thread_pool(shared_pool)
-            .enable_timer()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let ret = crate::spawn_blocking(|| 1).await;
-            assert!(ret.unwrap_err().is_cancelled());
-        });
-    }
-
-    #[test]
     fn default_pool() {
-        let shared_pool = Box::new(DefaultThreadPool::new(6));
+        let shared_pool = DefaultThreadPool::new(6);
         let mut rt = crate::RuntimeBuilder::<crate::IoUringDriver>::new()
             .attach_thread_pool(shared_pool)
             .enable_timer()

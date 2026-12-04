@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-use monoio::time::{sleep, timeout, timeout_coarse, with_deadline, Deadline, Instant};
+use monoio::time::{sleep, timeout, timeout_coarse, with_deadline, Deadline, Instant, Sleep};
 
 const MS: Duration = Duration::from_millis(1);
 
@@ -681,10 +681,39 @@ fn timeouts_dropped_young_leave_nothing_behind() {
 
 // ===== timers used from inside a wake =====
 
+type Shared<T> = Rc<std::cell::RefCell<Pin<Box<T>>>>;
+
+adaptif_gatotkaca_utils::gk_dispatch! {
+    /// What the hook waker runs (once) when the driver wakes it: one case per test.
+    enum InWake {
+        fn run(self);
+        /// Arms one timer, arms another that is already due, creates and drops two.
+        Register { later: Shared<Deadline>, due: Shared<Deadline>, armed_at: Rc<Cell<Option<Instant>>> } => {
+            armed_at.set(Some(Instant::now()));
+            later.borrow_mut().as_mut().arm_at(Instant::now() + 15 * MS);
+            // Already due when it is registered.
+            due.borrow_mut().as_mut().arm_at(Instant::now() - MS);
+            // Created, registered and dropped right here: near (a slot) and far (fresh).
+            for after in [3 * MS, Duration::from_secs(3)] {
+                let mut tmp = Box::pin(Deadline::new());
+                tmp.as_mut().arm(after);
+                drop(tmp);
+            }
+        },
+        /// Drops two timers of the pass and pushes one out.
+        DropAndReset { victims: Vec<Pin<Box<Sleep>>>, kept: Shared<Sleep>, in_pass: Rc<Cell<bool>>, at: Instant } => {
+            // The others are due in this pass and have not fired yet.
+            in_pass.set(victims.iter().all(|s| !s.is_elapsed()));
+            // Two are dropped, one is pushed out by 20 ms.
+            drop(victims);
+            kept.borrow_mut().as_mut().reset(at + 20 * MS);
+        },
+    }
+}
+
 thread_local! {
     /// What the hook waker runs when the driver wakes it.
-    static IN_WAKE: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
-        const { std::cell::RefCell::new(None) };
+    static IN_WAKE: std::cell::RefCell<Option<InWake>> = const { std::cell::RefCell::new(None) };
 }
 
 /// A waker that runs `IN_WAKE` (code that uses timers) and then wakes the task. The driver calls
@@ -696,8 +725,8 @@ struct Hook {
 impl std::task::Wake for Hook {
     fn wake(self: std::sync::Arc<Self>) {
         let hook = IN_WAKE.with(|f| f.borrow_mut().take());
-        if let Some(mut hook) = hook {
-            hook();
+        if let Some(hook) = hook {
+            hook.run();
         }
         self.task.wake_by_ref();
     }
@@ -726,21 +755,11 @@ fn timers_registered_inside_a_wake() {
         let armed_at = Rc::new(Cell::new(None));
         let (later2, due2, armed_at2) = (later.clone(), due.clone(), armed_at.clone());
         IN_WAKE.with(|f| {
-            *f.borrow_mut() = Some(Box::new(move || {
-                armed_at2.set(Some(Instant::now()));
-                later2
-                    .borrow_mut()
-                    .as_mut()
-                    .arm_at(Instant::now() + 15 * MS);
-                // Already due when it is registered.
-                due2.borrow_mut().as_mut().arm_at(Instant::now() - MS);
-                // Created, registered and dropped right here: near (a slot) and far (fresh).
-                for after in [3 * MS, Duration::from_secs(3)] {
-                    let mut tmp = Box::pin(Deadline::new());
-                    tmp.as_mut().arm(after);
-                    drop(tmp);
-                }
-            }));
+            *f.borrow_mut() = Some(InWake::Register {
+                later: later2,
+                due: due2,
+                armed_at: armed_at2,
+            });
         });
 
         with_hook(sleep(10 * MS)).await;
@@ -787,13 +806,12 @@ fn timers_dropped_and_reset_inside_a_wake() {
         let in_pass = Rc::new(Cell::new(false));
         let in_pass2 = in_pass.clone();
         IN_WAKE.with(|f| {
-            *f.borrow_mut() = Some(Box::new(move || {
-                // The others are due in this pass and have not fired yet.
-                in_pass2.set(victims.iter().all(|s| !s.is_elapsed()));
-                // Two are dropped, one is pushed out by 20 ms.
-                victims.clear();
-                kept2.borrow_mut().as_mut().reset(at + 20 * MS);
-            }));
+            *f.borrow_mut() = Some(InWake::DropAndReset {
+                victims,
+                kept: kept2,
+                in_pass: in_pass2,
+                at,
+            });
         });
 
         with_hook(first).await;

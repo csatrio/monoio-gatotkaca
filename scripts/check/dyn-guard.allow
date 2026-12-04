@@ -1,0 +1,28 @@
+# Trait objects (`dyn` in code) the dyn guard tolerates: `<count> <path>  # why it cannot go`.
+# Everything else uses a generic, `impl Trait`, or an enum (`gk_dispatch!` from adaptif-gatotkaca-utils,
+# a `macro_rules!` macro, or a plain enum). A file with more than its count fails the guard; fewer is
+# reported as stale (lower the count, or delete the line).
+#
+# Open sets: values of any type the caller chooses, stored or sent where one type must be named.
+6 monoio/src/driver/msg_ring/event_channel.rs  # per-thread sender cache: one entry per channel of any T
+3 monoio/src/driver/raw.rs  # the user's CQE hook closure (uring::set_cqe_hook)
+1 monoio/src/driver/uring/lifecycle.rs  # data of a dropped multishot op: any T of a raw MultiOp<T>
+2 monoio/src/multi_thread/compat.rs  # user hooks and thread-name closure (tokio's Builder API)
+4 monoio/src/multi_thread/mod.rs  # remote-spawn closure, block_on job (user factory), builder/name closures
+4 monoio/src/multi_thread/remote.rs  # spawn_on closure and its result slot, one type per user future
+1 monoio/src/runtime.rs  # the user's park/unpark hooks
+1 monoio/src/utils/thread_per_core.rs  # the user's per-core RuntimeBuilder closure
+# Signatures another crate imposes.
+1 monoio/src/io/async_fd.rs  # std::error::Error::source
+1 monoio/src/net/tcp/ktls/handshake.rs  # std::error::Error::source
+1 tokio-shim/src/io/async_fd.rs  # std::error::Error::source
+9 monoio/src/tls/rustls/stream/split_tests.rs  # the toy rustls crypto provider: rustls' trait signatures
+1 monoio/tests/ktls.rs  # rustls' &'static dyn Tls13AeadAlgorithm
+2 tokio-shim/src/util/typeid.rs  # vendored: the lifetime-erasing cast is the only stable TypeId of a non-'static type
+4 tokio-shim/src/signal/reusable_box.rs  # vendored: holds an `async fn` future, unnameable on stable
+# Tests that the public API works behind a trait object (what users write): removing them drops the check.
+2 monoio/tests/task_send_assertions.rs  # JoinError into Box<dyn Error + Send + Sync> and `?`
+24 tokio-shim/tests/async_send_sync.rs  # tokio's Send/Sync/Unpin assertions over boxed trait objects
+1 tokio-shim/tests/io_async_read.rs  # AsyncRead is object safe
+3 tokio-shim/tests/time_shim.rs  # Timeout<Box<dyn Future>> Send/Sync; Elapsed is a dyn Error
+2 tokio-shim/tests/vendored_smoke.rs  # AsyncRead/AsyncWrite are object safe

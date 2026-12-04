@@ -73,7 +73,7 @@ pub use runtime_stats::{reset_runtime_stats, runtime_stats, RuntimeStats};
 /// Basic usage
 ///
 /// ```no_run
-/// fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// fn main() -> std::io::Result<()> {
 ///     monoio::start::<monoio::IoUringDriver, _>(async {
 ///         // Open a file
 ///         let file = monoio::fs::File::open("hello.txt").await?;
@@ -113,7 +113,7 @@ where
 /// # Examples
 ///
 /// ```no_run
-/// fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// fn main() -> std::io::Result<()> {
 ///     monoio::start::<monoio::IoUringDriver, _>(async {
 ///         // Open a file
 ///         let file = monoio::fs::File::open("hello.txt").await?;

@@ -740,8 +740,8 @@ impl<D> RuntimeBuilder<D> {
         self
     }
 
-    /// A copy of every setting except the blocking handle (a `Box<dyn ThreadPool>` can't be
-    /// copied; the copy gets the default strategy), for building one runtime per thread.
+    /// A copy of every setting except the blocking handle (the copy gets the default strategy;
+    /// callers attach their own pool clone), for building one runtime per thread.
     pub(crate) fn clone_template(&self) -> Self {
         Self {
             entries: self.entries,
@@ -806,10 +806,7 @@ impl<D> RuntimeBuilder<D> {
     /// All `spawn_blocking` will be executed on given thread pool.
     #[cfg(feature = "sync")]
     #[must_use]
-    pub fn attach_thread_pool(
-        mut self,
-        tp: Box<dyn crate::blocking::ThreadPool + Send + 'static>,
-    ) -> Self {
+    pub fn attach_thread_pool(mut self, tp: crate::blocking::DefaultThreadPool) -> Self {
         self.blocking_handle = crate::blocking::BlockingHandle::Attached(tp);
         self
     }

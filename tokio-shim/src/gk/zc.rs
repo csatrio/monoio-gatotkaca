@@ -109,7 +109,7 @@ use bytes::Bytes;
 use monoio::net::tcp::WriteBytesZc;
 use monoio::uring::FrozenFixedBuf;
 
-use self::lent::{FixedSource, Found, Lent};
+use self::lent::{Found, Lent, WeakSource};
 use super::fixed::FixedBytes;
 use crate::net::TcpStream;
 
@@ -201,7 +201,7 @@ impl ZcLender {
         }
         match self.0.upgrade() {
             Some(shared) => {
-                let source: Weak<dyn FixedSource> = Arc::downgrade(home) as Weak<_>;
+                let source = WeakSource::Home(Arc::downgrade(home));
                 shared.lent.lend_fixed(
                     buf.bytes().as_ptr() as usize,
                     buf.len(),
@@ -327,7 +327,7 @@ struct InFlight {
     /// buffer, weakly. A retry offers the same bytes only while it is alive: once the caller's
     /// clones are gone (and the send's notification came) the pool may hand the memory to a new
     /// read, whose bytes at the same address are other bytes.
-    fixed: Option<Weak<dyn FixedSource>>,
+    fixed: Option<WeakSource>,
     state: InFlightState,
 }
 
@@ -502,13 +502,10 @@ impl ZcState {
             // range (on the thread that read it), else as an owned `Bytes` of it; either op holds
             // the buffer until the notification (the registry holds none).
             Found::Fixed { source } => {
-                let weak = Arc::downgrade(&source.0);
-                let started = match source.0.range_here(ptr, len) {
+                let weak = source.downgrade();
+                let started = match source.range_here(ptr, len) {
                     Some(view) => Some(shared.start_fixed(fd, view)),
-                    None => source
-                        .0
-                        .owned(ptr, len)
-                        .map(|bytes| shared.start(fd, bytes)),
+                    None => source.owned(ptr, len).map(|bytes| shared.start(fd, bytes)),
                 };
                 (started, false, Some(weak))
             }
@@ -796,13 +793,12 @@ mod tests {
         let p = b.ptr();
         // From 256 B on (a plain lend needs 16 KiB), with its buffer.
         let s = fixed_hit(&l, p + 1000, FIXED_ZC_MIN_LEN);
-        let as_dyn: Arc<dyn FixedSource> = b.clone();
-        assert_eq!(s, Source(as_dyn));
+        assert_eq!(s, Source::Test(b.clone()));
         // The owned fallback (another thread than the buffer's home) is exactly the range.
-        let owned = s.0.clone().owned(p + 1000, FIXED_ZC_MIN_LEN).unwrap();
+        let owned = s.clone().owned(p + 1000, FIXED_ZC_MIN_LEN).unwrap();
         assert_eq!(owned.as_ptr() as usize, p + 1000);
         assert_eq!(owned.len(), FIXED_ZC_MIN_LEN);
-        assert!(s.0.clone().owned(p + 1000, 64 * 1024).is_none());
+        assert!(s.clone().owned(p + 1000, 64 * 1024).is_none());
         drop((s, owned));
         // Shorter, not at the end: `Short` (it goes through `writev`), still lent.
         assert_eq!(l.find(p + 1000, FIXED_ZC_MIN_LEN - 1), Found::Short);
@@ -1002,15 +998,15 @@ mod tests {
         TestBuf::lend_to(&old, &l);
         // Simulate reuse: a dead handle with the same range as a live, unlent buffer.
         let new = pool.buf(8192, 8);
-        let dead: Weak<dyn FixedSource> = {
+        let dead = {
             let gone = pool.buf(8192, 9);
             TestBuf::weak(&gone)
         };
         l.lend_fixed(new.ptr(), new.len(), dead, TEST_POOL_CAPACITY);
         assert_eq!(l.find(new.ptr(), 1024), Found::None, "a dead entry matched");
-        let as_dyn: Arc<dyn FixedSource> = new.clone();
+
         TestBuf::lend_to(&new, &l);
-        assert_eq!(fixed_hit(&l, new.ptr(), 1024), Source(as_dyn));
+        assert_eq!(fixed_hit(&l, new.ptr(), 1024), Source::Test(new.clone()));
         // Lends sweep dead entries too.
         drop(old);
         l.lend(big(ZC_MIN_LEN, 1));
@@ -1038,10 +1034,9 @@ mod tests {
         }
         assert_eq!(l.len(), n + MAX_LENT);
         for (i, c) in chunks.iter().enumerate() {
-            let as_dyn: Arc<dyn FixedSource> = c.clone();
             assert_eq!(
                 fixed_hit(&l, c.ptr(), c.len()),
-                Source(as_dyn),
+                Source::Test(c.clone()),
                 "live chunk {i} of {n} was evicted"
             );
         }

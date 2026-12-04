@@ -3,7 +3,8 @@
 
     python3 -I scripts/vendor.py manifest   # rewrite vendor-tokio.toml (keeps the [patch-notes] section)
     python3 -I scripts/vendor.py check      # fail if a "patched" file has no `gk:` marker, the manifest is
-                                            # stale, ../tokio-shim-macros differs from tokio-macros 2.7.2,
+                                            # stale, ../tokio-shim-macros differs from tokio-macros 2.7.2
+                                            # (except MACROS_PATCHED files, which carry `gk:` markers),
                                             # or a src/tokio_test line differs from tokio-test 0.4.6 without
                                             # a `gk:` marker on that line
 
@@ -63,8 +64,13 @@ def upstream_crate(crate, path):
     return None
 
 
+# tokio-shim-macros files patched on purpose: they differ from tokio-macros and carry `gk:` markers.
+MACROS_PATCHED = {"src/entry.rs"}
+
+
 def check_macros():
-    """tokio-shim-macros/src and its LICENSE copy must equal tokio-macros 2.7.2."""
+    """tokio-shim-macros/src and its LICENSE copy must equal tokio-macros 2.7.2, except the files in
+    MACROS_PATCHED, which must differ and carry a `gk:` marker."""
     bad = 0
     pairs = [(p, "src/" + str(p.relative_to(MACROS_DIR / "src"))) for p in sorted((MACROS_DIR / "src").rglob("*.rs"))]
     pairs.append((MACROS_DIR / "LICENSE-MIT-TOKIO", "LICENSE"))
@@ -73,6 +79,10 @@ def check_macros():
         if want is None:
             print(f"FAIL  tokio-shim-macros/{local.relative_to(MACROS_DIR)}: no upstream {MACROS[0]}/{up}")
             bad = 1
+        elif up in MACROS_PATCHED:
+            if want == local.read_bytes() or b"gk:" not in local.read_bytes():
+                print(f"FAIL  tokio-shim-macros/{local.relative_to(MACROS_DIR)}: listed as patched but equal to upstream or without a `gk:` marker")
+                bad = 1
         elif want != local.read_bytes():
             print(f"FAIL  tokio-shim-macros/{local.relative_to(MACROS_DIR)} differs from {MACROS[0]}/{up}")
             bad = 1

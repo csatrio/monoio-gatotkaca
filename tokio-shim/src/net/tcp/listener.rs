@@ -1,3 +1,4 @@
+// gk: doc examples return `std::io::Result<()>` instead of a boxed error trait object (no trait objects).
 // gk: `mio` is the shim's replacement module (non-blocking std sockets driven by engine readiness).
 use crate::net::sys as mio;
 use crate::io::{Interest, PollEvented};
@@ -225,7 +226,7 @@ impl TcpListener {
     /// use tokio::net::TcpListener;
     ///
     /// #[tokio::main]
-    /// async fn main() -> Result<(), Box<dyn Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     let std_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     ///     std_listener.set_nonblocking(true)?;
     ///     let listener = TcpListener::from_std(std_listener)?;
@@ -261,7 +262,7 @@ impl TcpListener {
     /// use std::error::Error;
     ///
     /// #[tokio::main]
-    /// async fn main() -> Result<(), Box<dyn Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     let tokio_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     ///     let std_listener = tokio_listener.into_std()?;
     ///     std_listener.set_nonblocking(false)?;

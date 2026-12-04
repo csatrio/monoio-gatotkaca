@@ -194,7 +194,7 @@ fn local_threadpool_timer() {
 fn local_threadpool_blocking_run() {
     ON_RT_THREAD.with(|cell| cell.set(true));
     let mut rt = RuntimeBuilder::<IoUringDriver>::new()
-        .attach_thread_pool(Box::new(monoio::blocking::DefaultThreadPool::new(2)))
+        .attach_thread_pool(monoio::blocking::DefaultThreadPool::new(2))
         .enable_timer()
         .build()
         .unwrap();

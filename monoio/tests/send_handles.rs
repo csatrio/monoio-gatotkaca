@@ -430,17 +430,15 @@ fn fixed_slot_stream_on_foreign_ring() {
     b.join().unwrap();
 }
 
-type BoxFut = Box<dyn Future<Output = ()> + Send>;
-
 #[test]
 fn timer_and_stream_in_spawned_send_future() {
     let (addr, rx) = accept_on_runtime_a();
     let mut p = peer(addr);
-    let (ftx, frx) = mpsc::channel::<BoxFut>();
+    let (ftx, frx) = mpsc::channel();
     let a = thread::spawn(move || {
         build().block_on(async move {
             let s = rx.recv_timeout(T5).unwrap();
-            let fut: BoxFut = Box::new(async move {
+            let fut = Box::pin(async move {
                 let s = s;
                 let sl = sleep(Duration::from_millis(20));
                 let mut sl = pin!(sl);
@@ -467,7 +465,7 @@ fn timer_and_stream_in_spawned_send_future() {
     });
     let b = thread::spawn(move || {
         let fut = frx.recv_timeout(T5).unwrap();
-        build().block_on(Box::into_pin(fut));
+        build().block_on(fut);
     });
     assert_eq!(read_exact_std(&mut p, 4), b"late");
     p.write_all(b"ok").unwrap();

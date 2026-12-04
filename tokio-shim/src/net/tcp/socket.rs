@@ -1,3 +1,4 @@
+// gk: doc examples return `std::io::Result<()>` instead of a boxed error trait object (no trait objects).
 // gk: `mio` is the shim's replacement module (non-blocking std sockets driven by engine readiness).
 use crate::net::sys as mio;
 use crate::net::{TcpListener, TcpStream};
@@ -488,7 +489,7 @@ impl TcpSocket {
     /// ```no_run
     /// use tokio::net::TcpSocket;
     ///
-    /// # async fn dox() -> Result<(), Box<dyn std::error::Error>> {
+    /// # async fn dox() -> std::io::Result<()> {
     /// let socket = TcpSocket::new_v4()?;
     ///
     /// socket.set_nodelay(true)?;
@@ -510,7 +511,7 @@ impl TcpSocket {
     /// ```no_run
     /// use tokio::net::TcpSocket;
     ///
-    /// # async fn dox() -> Result<(), Box<dyn std::error::Error>> {
+    /// # async fn dox() -> std::io::Result<()> {
     /// let socket = TcpSocket::new_v4()?;
     ///
     /// println!("{:?}", socket.nodelay()?);

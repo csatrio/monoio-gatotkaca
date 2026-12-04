@@ -24,13 +24,12 @@ pub mod plain;
 pub mod vec;
 
 use std::{
-    any::Any,
     cell::{Cell, OnceCell},
     io,
     rc::Rc,
 };
 
-use monoio::net::TcpStream;
+use monoio::{net::TcpStream, uring::BufRing};
 
 use crate::deadline;
 
@@ -114,7 +113,8 @@ pub struct Counters {
 pub struct Ctx {
     pub cfg: Config,
     pub count: Counters,
-    state: OnceCell<Box<dyn Any>>,
+    /// The `mshot` path's buffer ring (the only path with runtime-wide state).
+    state: OnceCell<BufRing>,
 }
 
 impl Ctx {
@@ -135,18 +135,14 @@ impl Ctx {
     }
 
     /// Store the path's runtime-wide state (from `setup`, once).
-    pub fn put_state<T: 'static>(&self, state: T) {
-        assert!(
-            self.state.set(Box::new(state)).is_ok(),
-            "path state set twice"
-        );
+    pub fn put_state(&self, state: BufRing) {
+        assert!(self.state.set(state).is_ok(), "path state set twice");
     }
 
     /// The state stored by [`put_state`](Self::put_state).
-    pub fn state<T: 'static>(&self) -> &T {
+    pub fn state(&self) -> &BufRing {
         self.state
             .get()
-            .and_then(|s| s.downcast_ref())
             .expect("path state missing: setup() stores it")
     }
 }

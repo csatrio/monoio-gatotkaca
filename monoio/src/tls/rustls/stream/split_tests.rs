@@ -340,9 +340,41 @@ struct Rounds {
     all_pending: u32,
 }
 
+/// A tuple of pinned futures of different types, polled in order (a tuple and this trait, not an
+/// array of trait objects).
+trait Futures<const N: usize> {
+    /// Poll every future not `done` yet, in order; `(pending, finished)`: how many are still
+    /// pending, and whether one finished in this pass.
+    fn poll_each(&mut self, cx: &mut Context<'_>, done: &mut [bool; N]) -> (usize, bool);
+}
+
+macro_rules! impl_futures {
+    ($n:literal: $($f:ident $i:tt),+) => {
+        impl<$($f: Future<Output = ()>),+> Futures<$n> for ($(Pin<&mut $f>,)+) {
+            fn poll_each(&mut self, cx: &mut Context<'_>, done: &mut [bool; $n]) -> (usize, bool) {
+                let (mut pending, mut finished) = (0, false);
+                $(
+                    if !done[$i] {
+                        if self.$i.as_mut().poll(cx).is_ready() {
+                            done[$i] = true;
+                            finished = true;
+                        } else {
+                            pending += 1;
+                        }
+                    }
+                )+
+                (pending, finished)
+            }
+        }
+    };
+}
+
+impl_futures!(2: A 0, B 1);
+impl_futures!(4: A 0, B 1, C 2, D 3);
+
 /// Poll the futures round-robin, in order, with a no-op waker until all are done (no runtime:
 /// miri cannot run io_uring). Panics on a deadlock or a livelock.
-fn run<const N: usize>(link: &Link, mut futs: [Pin<&mut dyn Future<Output = ()>>; N]) -> Rounds {
+fn run<const N: usize>(link: &Link, mut futs: impl Futures<N>) -> Rounds {
     let mut cx = Context::from_waker(Waker::noop());
     let mut done = [false; N];
     let mut rounds = Rounds {
@@ -356,17 +388,7 @@ fn run<const N: usize>(link: &Link, mut futs: [Pin<&mut dyn Future<Output = ()>>
             rounds.total < MAX_ROUNDS,
             "no end after {MAX_ROUNDS} rounds"
         );
-        let (mut pending, mut finished) = (0, false);
-        for (fut, done) in futs.iter_mut().zip(&mut done) {
-            if !*done {
-                if fut.as_mut().poll(&mut cx).is_ready() {
-                    *done = true;
-                    finished = true;
-                } else {
-                    pending += 1;
-                }
-            }
-        }
+        let (pending, finished) = futs.poll_each(&mut cx, &mut done);
         if pending == 0 {
             return rounds;
         }
@@ -526,7 +548,7 @@ fn connect(coalesce: bool) -> (Client, Server, Link) {
         let s = std::pin::pin!(async {
             server.handshake().await.expect("server handshake");
         });
-        run(&link, [c, s]);
+        run(&link, (c, s));
     }
     let session = client.session.get_mut();
     assert_eq!(
@@ -589,7 +611,7 @@ fn concurrent_halves(coalesce: bool) {
         let sw_f = std::pin::pin!(async {
             send(&mut sw, &b, B1).await;
         });
-        run(&link, [cr_f, sr_f, cw_f, sw_f])
+        run(&link, (cr_f, sr_f, cw_f, sw_f))
     };
     assert!(got_a == a, "client to server data differs");
     assert!(got_b == b, "server to client data differs");
@@ -629,7 +651,7 @@ fn concurrent_halves(coalesce: bool) {
         let sw_f = std::pin::pin!(async {
             send(&mut sw, &b2, &[W(1000), W(1500), Flush]).await;
         });
-        run(&link, [cr_f, sr_f, cw_f, sw_f]);
+        run(&link, (cr_f, sr_f, cw_f, sw_f));
     }
     assert!(got_a2 == a2 && got_b2 == b2, "phase 2 data differs");
     assert!(server_rekeyed);
@@ -654,7 +676,7 @@ fn concurrent_halves(coalesce: bool) {
             got_c3 = recv(&mut server, c3.len(), |_, _| ()).await;
             send(&mut server, &d3, &[W(900), Flush]).await;
         });
-        run(&link, [c, s]);
+        run(&link, (c, s));
     }
     assert!(got_c3 == c3 && got_d3 == d3, "unsplit data differs");
 
@@ -676,7 +698,7 @@ fn concurrent_halves(coalesce: bool) {
         let sw_f = std::pin::pin!(async {
             send(&mut sw, &e, &[W(700), Shutdown]).await;
         });
-        run(&link, [cr_f, sr_f, cw_f, sw_f]);
+        run(&link, (cr_f, sr_f, cw_f, sw_f));
     }
     assert_eq!(server_got.as_deref(), Some(&[][..]));
     assert!(
@@ -742,7 +764,7 @@ fn drop_half_while_other_suspended() {
         assert!(cw_f.as_mut().poll(&mut cx).is_pending());
         drop(cr);
 
-        run(&link, [sr_f, cw_f]);
+        run(&link, (sr_f, cw_f));
     }
     assert!(
         got.as_deref() == Some(&x[..]),

@@ -27,7 +27,7 @@ use crate::{
 /// use monoio::fs::OpenOptions;
 ///
 /// #[monoio::main]
-/// async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// async fn main() -> std::io::Result<()> {
 ///     let file = OpenOptions::new().read(true).open("foo.txt").await?;
 ///     Ok(())
 /// }
@@ -40,7 +40,7 @@ use crate::{
 /// use monoio::fs::OpenOptions;
 ///
 /// #[monoio::main]
-/// async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// async fn main() -> std::io::Result<()> {
 ///     let file = OpenOptions::new()
 ///         .read(true)
 ///         .write(true)
@@ -73,7 +73,7 @@ impl OpenOptions {
     /// use monoio::fs::OpenOptions;
     ///
     /// #[monoio::main]
-    /// async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     let file = OpenOptions::new().read(true).open("foo.txt").await?;
     ///     Ok(())
     /// }
@@ -104,7 +104,7 @@ impl OpenOptions {
     /// use monoio::fs::OpenOptions;
     ///
     /// #[monoio::main]
-    /// async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     let file = OpenOptions::new().read(true).open("foo.txt").await?;
     ///     Ok(())
     /// }
@@ -128,7 +128,7 @@ impl OpenOptions {
     /// use monoio::fs::OpenOptions;
     ///
     /// #[monoio::main]
-    /// async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     let file = OpenOptions::new().write(true).open("foo.txt").await?;
     ///     Ok(())
     /// }
@@ -160,7 +160,7 @@ impl OpenOptions {
     /// use monoio::fs::OpenOptions;
     ///
     /// #[monoio::main]
-    /// async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     let file = OpenOptions::new().append(true).open("foo.txt").await?;
     ///     Ok(())
     /// }
@@ -183,7 +183,7 @@ impl OpenOptions {
     /// use monoio::fs::OpenOptions;
     ///
     /// #[monoio::main]
-    /// async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     let file = OpenOptions::new()
     ///         .write(true)
     ///         .truncate(true)
@@ -208,7 +208,7 @@ impl OpenOptions {
     /// use monoio::fs::OpenOptions;
     ///
     /// #[monoio::main]
-    /// async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     let file = OpenOptions::new()
     ///         .write(true)
     ///         .create(true)
@@ -247,7 +247,7 @@ impl OpenOptions {
     /// use monoio::fs::OpenOptions;
     ///
     /// #[monoio::main]
-    /// async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     let file = OpenOptions::new()
     ///         .write(true)
     ///         .create_new(true)
@@ -293,7 +293,7 @@ impl OpenOptions {
     /// use monoio::fs::OpenOptions;
     ///
     /// #[monoio::main]
-    /// async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     let file = OpenOptions::new().read(true).open("foo.txt").await?;
     ///     Ok(())
     /// }

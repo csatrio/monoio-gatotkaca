@@ -229,7 +229,7 @@ fn read_dir_on_thread_pool() {
     let n = 200;
     let dir = dir_with_files(n);
     let mut rt = monoio::RuntimeBuilder::<monoio::IoUringDriver>::new()
-        .attach_thread_pool(Box::new(monoio::blocking::DefaultThreadPool::new(2)))
+        .attach_thread_pool(monoio::blocking::DefaultThreadPool::new(2))
         .build()
         .unwrap();
     rt.block_on(async {

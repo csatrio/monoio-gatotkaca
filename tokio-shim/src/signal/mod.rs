@@ -1,3 +1,4 @@
+// gk: doc examples return `std::io::Result<()>` instead of a boxed error trait object (no trait objects).
 //! Asynchronous signal handling for Tokio.
 //!
 //! # Differences from tokio (gk)
@@ -26,7 +27,7 @@
 //! use tokio::signal;
 //!
 //! #[tokio::main]
-//! async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! async fn main() -> std::io::Result<()> {
 //!     signal::ctrl_c().await?;
 //!     println!("ctrl-c received!");
 //!     Ok(())
@@ -40,7 +41,7 @@
 //! use tokio::signal::unix::{signal, SignalKind};
 //!
 //! #[tokio::main]
-//! async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! async fn main() -> std::io::Result<()> {
 //!     // An infinite stream of hangup signals.
 //!     let mut stream = signal(SignalKind::hangup())?;
 //!

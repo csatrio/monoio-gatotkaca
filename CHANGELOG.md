@@ -31,6 +31,35 @@ messages, and [docs/RELEASES.md](docs/RELEASES.md) for the engine's versions.
   `tokio-shim-tests`' `ktls` feature, the shim's `gk-ktls` tests and the feature set of `scripts/check.sh`.
   The library's `tls-rustls-ring` feature stays, documented as deprecated; enabling it with `tls-rustls-aws-lc-rs`
   leaves rustls without a default provider. aws-lc-rs needs a C toolchain to build.
+- **Breaking:** `RuntimeBuilder::attach_thread_pool` takes a `blocking::DefaultThreadPool` (was
+  `Box<dyn ThreadPool + Send>`): `attach_thread_pool(pool.clone())` instead of `attach_thread_pool(Box::new(..))`.
+  `spawn_blocking` reaches the pool through a field, no box and no virtual call.
+- `JoinError::into_panic`/`try_into_panic` and `multi_thread::WorkerError` name their payload `task::PanicPayload`,
+  an alias of what `std::thread::Result` carries (the same `Box<dyn Any + Send>` type as before).
+- Doc examples return `std::io::Result<()>` instead of `Box<dyn Error>`.
+
+#### Removed
+
+- **Breaking:** the `blocking::ThreadPool` trait (custom pools) and the public `blocking::BlockingTask`. A runtime
+  takes `DefaultThreadPool` only.
+
+#### Tooling
+
+- `scripts/check.sh` has a `dyn` step (`scripts/check/dyn-guard.sh`): trait objects only where
+  `scripts/check/dyn-guard.allow` lists them with the reason (closures and data of any user type, signatures std
+  and rustls impose, two vendored tokio files, tests that the public API works behind a trait object). The tests,
+  examples and the rustls split tests that used one only to erase a type now use generics, tuples or `gk_dispatch!`
+  enums.
+
+### `tokio` (shim) and `tokio-macros`
+
+- `#[tokio::test]` and `#[tokio::main]` check the body's output type with a generic function instead of a
+  `dyn Future` coercion; a test's `block_on` takes the pinned future itself (`gk:` patch of `tokio-macros`,
+  `scripts/vendor.py` lists it in `MACROS_PATCHED`).
+- `gk::zc`: a lent registered buffer is a `Source` enum (the ring buffer's home, or a test buffer) instead of an
+  `Arc<dyn FixedSource>`.
+- Vendored doc examples return `std::io::Result<()>` (`gk:` markers; three map a non-io error with
+  `io::Error::other`).
 
 ## tokio-shim-v1.54.1-gk.14 (2026-12-01)
 

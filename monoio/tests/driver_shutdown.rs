@@ -432,8 +432,7 @@ fn op_future_outliving_its_runtime() {
         let (fut, clients) = rt.block_on(async {
             let (mut servers, clients) = connections(1).await;
             let mut s = servers.pop().unwrap();
-            let mut fut: Pin<Box<dyn Future<Output = std::io::Result<usize>>>> =
-                Box::pin(async move { s.read(vec![0u8; 4096]).await.0 });
+            let mut fut = Box::pin(async move { s.read(vec![0u8; 4096]).await.0 });
             assert!(poll_once(&mut fut).await.is_pending());
             (fut, clients)
         });

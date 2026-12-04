@@ -1,3 +1,4 @@
+// gk: doc examples return `std::io::Result<()>` instead of a boxed error trait object (no trait objects).
 // gk: `mio` is the shim's replacement module (non-blocking std sockets driven by engine readiness).
 use crate::net::sys as mio;
 use crate::io::{AsyncRead, AsyncWrite, Interest, PollEvented, ReadBuf, Ready};
@@ -159,7 +160,7 @@ impl UnixStream {
     /// use std::io;
     ///
     /// #[tokio::main]
-    /// async fn main() -> Result<(), Box<dyn Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     let dir = tempfile::tempdir().unwrap();
     ///     let bind_path = dir.path().join("bind_path");
     ///     let stream = UnixStream::connect(bind_path).await?;
@@ -228,7 +229,7 @@ impl UnixStream {
     /// use std::io;
     ///
     /// #[tokio::main]
-    /// async fn main() -> Result<(), Box<dyn Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     // Connect to a peer
     ///     let dir = tempfile::tempdir().unwrap();
     ///     let bind_path = dir.path().join("bind_path");
@@ -330,7 +331,7 @@ impl UnixStream {
     /// use std::io;
     ///
     /// #[tokio::main]
-    /// async fn main() -> Result<(), Box<dyn Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     // Connect to a peer
     ///     let dir = tempfile::tempdir().unwrap();
     ///     let bind_path = dir.path().join("bind_path");
@@ -403,7 +404,7 @@ impl UnixStream {
     /// use std::io::{self, IoSliceMut};
     ///
     /// #[tokio::main]
-    /// async fn main() -> Result<(), Box<dyn Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     // Connect to a peer
     ///     let dir = tempfile::tempdir().unwrap();
     ///     let bind_path = dir.path().join("bind_path");
@@ -476,7 +477,7 @@ impl UnixStream {
         /// use std::io;
         ///
         /// #[tokio::main]
-        /// async fn main() -> Result<(), Box<dyn Error>> {
+        /// async fn main() -> std::io::Result<()> {
         ///     // Connect to a peer
         ///     let dir = tempfile::tempdir().unwrap();
         ///     let bind_path = dir.path().join("bind_path");
@@ -548,7 +549,7 @@ impl UnixStream {
     /// use std::io;
     ///
     /// #[tokio::main]
-    /// async fn main() -> Result<(), Box<dyn Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     // Connect to a peer
     ///     let dir = tempfile::tempdir().unwrap();
     ///     let bind_path = dir.path().join("bind_path");
@@ -636,7 +637,7 @@ impl UnixStream {
     /// use std::io;
     ///
     /// #[tokio::main]
-    /// async fn main() -> Result<(), Box<dyn Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     // Connect to a peer
     ///     let dir = tempfile::tempdir().unwrap();
     ///     let bind_path = dir.path().join("bind_path");
@@ -696,7 +697,7 @@ impl UnixStream {
     /// use std::io;
     ///
     /// #[tokio::main]
-    /// async fn main() -> Result<(), Box<dyn Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     // Connect to a peer
     ///     let dir = tempfile::tempdir().unwrap();
     ///     let bind_path = dir.path().join("bind_path");
@@ -835,7 +836,7 @@ impl UnixStream {
     /// use std::os::unix::net::UnixStream as StdUnixStream;
     /// # use std::error::Error;
     ///
-    /// # async fn dox() -> Result<(), Box<dyn Error>> {
+    /// # async fn dox() -> std::io::Result<()> {
     /// let std_stream = StdUnixStream::connect("/path/to/the/socket")?;
     /// std_stream.set_nonblocking(true)?;
     /// let stream = UnixStream::from_std(std_stream)?;
@@ -877,7 +878,7 @@ impl UnixStream {
     /// # use tokio::io::AsyncWriteExt;
     ///
     /// #[tokio::main]
-    /// async fn main() -> Result<(), Box<dyn Error>> {
+    /// async fn main() -> std::io::Result<()> {
     /// #   if cfg!(miri) { return Ok(()); } // No Unix domain sockets in miri.
     ///     let dir = tempfile::tempdir().unwrap();
     ///     let bind_path = dir.path().join("bind_path");
@@ -946,7 +947,7 @@ impl UnixStream {
     /// ```no_run
     /// use tokio::net::UnixStream;
     ///
-    /// # async fn dox() -> Result<(), Box<dyn std::error::Error>> {
+    /// # async fn dox() -> std::io::Result<()> {
     /// let dir = tempfile::tempdir().unwrap();
     /// let bind_path = dir.path().join("bind_path");
     /// let stream = UnixStream::connect(bind_path).await?;
@@ -966,7 +967,7 @@ impl UnixStream {
     /// ```no_run
     /// use tokio::net::UnixStream;
     ///
-    /// # async fn dox() -> Result<(), Box<dyn std::error::Error>> {
+    /// # async fn dox() -> std::io::Result<()> {
     /// let dir = tempfile::tempdir().unwrap();
     /// let bind_path = dir.path().join("bind_path");
     /// let stream = UnixStream::connect(bind_path).await?;

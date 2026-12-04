@@ -1,3 +1,4 @@
+// gk: doc examples return `std::io::Result<()>` instead of a boxed error trait object (no trait objects).
 cfg_not_wasi! {
     use std::time::Duration;
 }
@@ -50,7 +51,7 @@ cfg_net! {
     /// use std::error::Error;
     ///
     /// #[tokio::main]
-    /// async fn main() -> Result<(), Box<dyn Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     // Connect to a peer
     ///     let mut stream = TcpStream::connect("127.0.0.1:8080").await?;
     ///
@@ -108,7 +109,7 @@ impl TcpStream {
         /// use std::error::Error;
         ///
         /// #[tokio::main]
-        /// async fn main() -> Result<(), Box<dyn Error>> {
+        /// async fn main() -> std::io::Result<()> {
         ///     // Connect to a peer
         ///     let mut stream = TcpStream::connect("127.0.0.1:8080").await?;
         ///
@@ -218,7 +219,7 @@ impl TcpStream {
     /// use tokio::net::TcpStream;
     ///
     /// #[tokio::main]
-    /// async fn main() -> Result<(), Box<dyn Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     let std_stream = std::net::TcpStream::connect("127.0.0.1:34254")?;
     ///     std_stream.set_nonblocking(true)?;
     ///     let stream = TcpStream::from_std(std_stream)?;
@@ -262,7 +263,7 @@ impl TcpStream {
     /// # use tokio::io::AsyncWriteExt;
     ///
     /// #[tokio::main]
-    /// async fn main() -> Result<(), Box<dyn Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     let mut data = [0u8; 12];
     /// #   if false {
     ///     let listener = TcpListener::bind("127.0.0.1:34254").await?;
@@ -321,7 +322,7 @@ impl TcpStream {
     /// ```no_run
     /// use tokio::net::TcpStream;
     ///
-    /// # async fn dox() -> Result<(), Box<dyn std::error::Error>> {
+    /// # async fn dox() -> std::io::Result<()> {
     /// let stream = TcpStream::connect("127.0.0.1:8080").await?;
     ///
     /// println!("{:?}", stream.local_addr()?);
@@ -344,7 +345,7 @@ impl TcpStream {
     /// ```no_run
     /// use tokio::net::TcpStream;
     ///
-    /// # async fn dox() -> Result<(), Box<dyn std::error::Error>> {
+    /// # async fn dox() -> std::io::Result<()> {
     /// let stream = TcpStream::connect("127.0.0.1:8080").await?;
     ///
     /// println!("{:?}", stream.peer_addr()?);
@@ -454,7 +455,7 @@ impl TcpStream {
     /// use std::io;
     ///
     /// #[tokio::main]
-    /// async fn main() -> Result<(), Box<dyn Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     let stream = TcpStream::connect("127.0.0.1:8080").await?;
     ///
     ///     loop {
@@ -521,7 +522,7 @@ impl TcpStream {
     /// use std::io;
     ///
     /// #[tokio::main]
-    /// async fn main() -> Result<(), Box<dyn Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     // Connect to a peer
     ///     let stream = TcpStream::connect("127.0.0.1:8080").await?;
     ///
@@ -621,7 +622,7 @@ impl TcpStream {
     /// use std::io;
     ///
     /// #[tokio::main]
-    /// async fn main() -> Result<(), Box<dyn Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     // Connect to a peer
     ///     let stream = TcpStream::connect("127.0.0.1:8080").await?;
     ///
@@ -694,7 +695,7 @@ impl TcpStream {
     /// use std::io::{self, IoSliceMut};
     ///
     /// #[tokio::main]
-    /// async fn main() -> Result<(), Box<dyn Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     // Connect to a peer
     ///     let stream = TcpStream::connect("127.0.0.1:8080").await?;
     ///
@@ -767,7 +768,7 @@ impl TcpStream {
         /// use std::io;
         ///
         /// #[tokio::main]
-        /// async fn main() -> Result<(), Box<dyn Error>> {
+        /// async fn main() -> std::io::Result<()> {
         ///     // Connect to a peer
         ///     let stream = TcpStream::connect("127.0.0.1:8080").await?;
         ///
@@ -837,7 +838,7 @@ impl TcpStream {
     /// use std::io;
     ///
     /// #[tokio::main]
-    /// async fn main() -> Result<(), Box<dyn Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     // Connect to a peer
     ///     let stream = TcpStream::connect("127.0.0.1:8080").await?;
     ///
@@ -923,7 +924,7 @@ impl TcpStream {
     /// use std::io;
     ///
     /// #[tokio::main]
-    /// async fn main() -> Result<(), Box<dyn Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     // Connect to a peer
     ///     let stream = TcpStream::connect("127.0.0.1:8080").await?;
     ///
@@ -983,7 +984,7 @@ impl TcpStream {
     /// use std::io;
     ///
     /// #[tokio::main]
-    /// async fn main() -> Result<(), Box<dyn Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     // Connect to a peer
     ///     let stream = TcpStream::connect("127.0.0.1:8080").await?;
     ///
@@ -1119,7 +1120,7 @@ impl TcpStream {
     /// use std::error::Error;
     ///
     /// #[tokio::main]
-    /// async fn main() -> Result<(), Box<dyn Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     // Connect to a peer
     ///     let mut stream = TcpStream::connect("127.0.0.1:8080").await?;
     ///
@@ -1176,7 +1177,7 @@ impl TcpStream {
     /// ```no_run
     /// use tokio::net::TcpStream;
     ///
-    /// # async fn dox() -> Result<(), Box<dyn std::error::Error>> {
+    /// # async fn dox() -> std::io::Result<()> {
     /// let stream = TcpStream::connect("127.0.0.1:8080").await?;
     ///
     /// println!("{:?}", stream.nodelay()?);
@@ -1200,7 +1201,7 @@ impl TcpStream {
     /// ```no_run
     /// use tokio::net::TcpStream;
     ///
-    /// # async fn dox() -> Result<(), Box<dyn std::error::Error>> {
+    /// # async fn dox() -> std::io::Result<()> {
     /// let stream = TcpStream::connect("127.0.0.1:8080").await?;
     ///
     /// stream.set_nodelay(true)?;
@@ -1220,7 +1221,7 @@ impl TcpStream {
     /// ```no_run
     /// use tokio::net::TcpStream;
     ///
-    /// # async fn dox() -> Result<(), Box<dyn std::error::Error>> {
+    /// # async fn dox() -> std::io::Result<()> {
     /// let stream = TcpStream::connect("127.0.0.1:8080").await?;
     ///
     /// stream.quickack()?;
@@ -1260,7 +1261,7 @@ impl TcpStream {
     /// ```no_run
     /// use tokio::net::TcpStream;
     ///
-    /// # async fn dox() -> Result<(), Box<dyn std::error::Error>> {
+    /// # async fn dox() -> std::io::Result<()> {
     /// let stream = TcpStream::connect("127.0.0.1:8080").await?;
     ///
     /// stream.set_quickack(true)?;
@@ -1300,7 +1301,7 @@ impl TcpStream {
         /// ```no_run
         /// use tokio::net::TcpStream;
         ///
-        /// # async fn dox() -> Result<(), Box<dyn std::error::Error>> {
+        /// # async fn dox() -> std::io::Result<()> {
         /// let stream = TcpStream::connect("127.0.0.1:8080").await?;
         ///
         /// println!("{:?}", stream.linger()?);
@@ -1341,7 +1342,7 @@ impl TcpStream {
         /// # #![allow(deprecated)]
         /// use tokio::net::TcpStream;
         ///
-        /// # async fn dox() -> Result<(), Box<dyn std::error::Error>> {
+        /// # async fn dox() -> std::io::Result<()> {
         /// let stream = TcpStream::connect("127.0.0.1:8080").await?;
         ///
         /// stream.set_linger(None)?;
@@ -1374,7 +1375,7 @@ impl TcpStream {
         /// use std::time::Duration;
         /// use tokio::net::TcpStream;
         ///
-        /// # async fn dox() -> Result<(), Box<dyn std::error::Error>> {
+        /// # async fn dox() -> std::io::Result<()> {
         /// let stream = TcpStream::connect("127.0.0.1:8080").await?;
         ///
         /// stream.set_zero_linger()?;
@@ -1398,7 +1399,7 @@ impl TcpStream {
     /// ```no_run
     /// use tokio::net::TcpStream;
     ///
-    /// # async fn dox() -> Result<(), Box<dyn std::error::Error>> {
+    /// # async fn dox() -> std::io::Result<()> {
     /// let stream = TcpStream::connect("127.0.0.1:8080").await?;
     ///
     /// println!("{:?}", stream.ttl()?);
@@ -1419,7 +1420,7 @@ impl TcpStream {
     /// ```no_run
     /// use tokio::net::TcpStream;
     ///
-    /// # async fn dox() -> Result<(), Box<dyn std::error::Error>> {
+    /// # async fn dox() -> std::io::Result<()> {
     /// let stream = TcpStream::connect("127.0.0.1:8080").await?;
     ///
     /// stream.set_ttl(123)?;

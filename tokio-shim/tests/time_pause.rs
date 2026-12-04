@@ -113,18 +113,21 @@ async fn sleep_no_poll() {
 
 enum State {
     Begin,
-    AwaitingAdvance(Pin<Box<dyn Future<Output = ()>>>),
+    AwaitingAdvance,
     AfterAdvance,
 }
 
-struct Tester {
+// gk: the `time::advance` future is a field of its own type (made up front: an `async fn` does
+// nothing until polled) instead of a boxed `dyn Future` in the state.
+struct Tester<F> {
     sleep: Pin<Box<Sleep>>,
+    advance: Pin<Box<F>>,
     state: State,
     before: Option<Instant>,
     poll: bool,
 }
 
-impl Future for Tester {
+impl<F: Future<Output = ()>> Future for Tester<F> {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -134,11 +137,10 @@ impl Future for Tester {
                     assert_pending!(self.sleep.as_mut().poll(cx));
                 }
                 self.before = Some(Instant::now());
-                let advance_fut = Box::pin(time::advance(ms(100)));
-                self.state = State::AwaitingAdvance(advance_fut);
+                self.state = State::AwaitingAdvance;
                 self.poll(cx)
             }
-            State::AwaitingAdvance(ref mut advance_fut) => match advance_fut.as_mut().poll(cx) {
+            State::AwaitingAdvance => match self.advance.as_mut().poll(cx) {
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(()) => {
                     self.state = State::AfterAdvance;
@@ -167,6 +169,7 @@ async fn sleep_same_task() {
 
     Tester {
         sleep,
+        advance: Box::pin(time::advance(ms(100))),
         state: State::Begin,
         before: None,
         poll: true,
@@ -185,6 +188,7 @@ async fn sleep_same_task_no_poll() {
 
     Tester {
         sleep,
+        advance: Box::pin(time::advance(ms(100))),
         state: State::Begin,
         before: None,
         poll: false,

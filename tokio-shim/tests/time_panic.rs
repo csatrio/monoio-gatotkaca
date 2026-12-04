@@ -21,7 +21,6 @@
 ))]
 #![cfg(panic = "unwind")]
 
-use std::error::Error;
 use std::panic::AssertUnwindSafe;
 use std::time::Duration;
 use tokio::runtime::{Builder, Runtime};
@@ -59,7 +58,7 @@ fn rt_combinations() -> Vec<Runtime> {
 }
 
 #[test]
-fn pause_panic_caller() -> Result<(), Box<dyn Error>> {
+fn pause_panic_caller() -> std::io::Result<()> {
     for rt in rt_combinations() {
         let panic_location_file = test_panic(AssertUnwindSafe(|| {
             rt.block_on(async {
@@ -76,7 +75,7 @@ fn pause_panic_caller() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn resume_panic_caller() -> Result<(), Box<dyn Error>> {
+fn resume_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let rt = current_thread();
 
@@ -92,7 +91,7 @@ fn resume_panic_caller() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn interval_panic_caller() -> Result<(), Box<dyn Error>> {
+fn interval_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let _ = interval(Duration::from_millis(0));
     });
@@ -104,7 +103,7 @@ fn interval_panic_caller() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn interval_at_panic_caller() -> Result<(), Box<dyn Error>> {
+fn interval_at_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let _ = interval_at(Instant::now(), Duration::from_millis(0));
     });

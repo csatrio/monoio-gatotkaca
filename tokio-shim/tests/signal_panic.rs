@@ -8,7 +8,6 @@
 #![cfg(panic = "unwind")]
 #![cfg(not(miri))] // No `sigaction` on Miri.
 
-use std::error::Error;
 use tokio::runtime::Builder;
 use tokio::signal::unix::{signal, SignalKind};
 
@@ -19,7 +18,7 @@ use support::panic::test_panic;
 
 #[test]
 #[ignore = "gk: known difference: signal() works with or without enable_all, from any thread (README, signal row); tokio panics without a signal driver"]
-fn signal_panic_caller() -> Result<(), Box<dyn Error>> {
+fn signal_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let rt = Builder::new_current_thread().build().unwrap();
 

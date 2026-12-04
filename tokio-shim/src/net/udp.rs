@@ -1,3 +1,4 @@
+// gk: doc examples return `std::io::Result<()>` instead of a boxed error trait object (no trait objects).
 // gk: `mio` is the shim's replacement module (non-blocking std sockets driven by engine readiness).
 use crate::net::sys as mio;
 use crate::io::{Interest, PollEvented, ReadBuf, Ready};
@@ -248,7 +249,7 @@ impl UdpSocket {
     /// use std::error::Error;
     ///
     /// #[tokio::main]
-    /// async fn main() -> Result<(), Box<dyn Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     let tokio_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
     ///     let std_socket = tokio_socket.into_std()?;
     ///     std_socket.set_nonblocking(false)?;
@@ -1251,10 +1252,10 @@ impl UdpSocket {
     /// use std::io;
     ///
     /// #[tokio::main]
-    /// async fn main() -> Result<(), Box<dyn Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     let socket = UdpSocket::bind("127.0.0.1:8080").await?;
     ///
-    ///     let dst = "127.0.0.1:8081".parse()?;
+    ///     let dst = "127.0.0.1:8081".parse().map_err(std::io::Error::other)?;
     ///
     ///     loop {
     ///         socket.writable().await?;

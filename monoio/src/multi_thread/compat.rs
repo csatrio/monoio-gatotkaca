@@ -997,7 +997,7 @@ impl Shared {
     fn build_ring(&self) -> io::Result<Ring> {
         let b = lock(&self.template).clone_template();
         let pool = lock(&self.pool).clone();
-        let mut b = b.attach_thread_pool(Box::new(pool));
+        let mut b = b.attach_thread_pool(pool);
         if self.flavor == RuntimeFlavor::CurrentThread {
             b = b.with_park_hooks(&self.park);
         }
@@ -1251,7 +1251,7 @@ impl Handle {
             // This thread's ring has its own producer handle of the pool.
             crate::spawn_blocking(f)
         } else {
-            crate::blocking::spawn_blocking_on(&*lock(&self.inner.pool), f)
+            crate::blocking::spawn_blocking_on(&lock(&self.inner.pool), f)
         }
     }
 

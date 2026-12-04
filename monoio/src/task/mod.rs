@@ -23,7 +23,7 @@ mod abort;
 pub use self::abort::AbortHandle;
 
 mod error;
-pub use self::error::JoinError;
+pub use self::error::{JoinError, PanicPayload};
 
 mod id;
 pub(crate) use self::id::IdGuard;

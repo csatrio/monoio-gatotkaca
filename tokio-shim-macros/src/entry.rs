@@ -540,11 +540,22 @@ fn parse_knobs(mut input: ItemFn, is_test: bool, config: FinalConfig) -> TokenSt
         syn::ReturnType::Type(_, ret_type) => quote! { #ret_type },
     };
 
+    // gk: no trait object: the output type is checked by a generic function, and a test's
+    // `block_on` takes the pinned future itself (one `block_on` copy per test).
+    let output_check = quote! {
+        let _: ::core::marker::PhantomData<#output_type> = {
+            fn __output<F: ::core::future::Future>(_: &F) -> ::core::marker::PhantomData<F::Output> {
+                ::core::marker::PhantomData
+            }
+            __output(&body)
+        };
+    };
+
     let body = if is_test {
         quote! {
             let body = async #body;
+            #output_check
             #crate_path::pin!(body);
-            let body: ::core::pin::Pin<&mut dyn ::core::future::Future<Output = #output_type>> = body;
         }
     } else {
         // force typecheck without runtime overhead
@@ -556,7 +567,7 @@ fn parse_knobs(mut input: ItemFn, is_test: bool, config: FinalConfig) -> TokenSt
             }
             _ => quote! {
                 if false {
-                    let _: &dyn ::core::future::Future<Output = #output_type> = &body;
+                    #output_check
                 }
             },
         };

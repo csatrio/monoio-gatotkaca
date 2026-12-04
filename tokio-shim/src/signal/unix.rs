@@ -1,3 +1,4 @@
+// gk: doc examples return `std::io::Result<()>` instead of a boxed error trait object (no trait objects).
 //! Unix-specific types for signal handling.
 //!
 //! This module is only defined on Unix platforms and contains the primary
@@ -361,7 +362,7 @@ fn signal_enable(signal: SignalKind) -> io::Result<()> {
 /// use tokio::signal::unix::{signal, SignalKind};
 ///
 /// #[tokio::main]
-/// async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// async fn main() -> std::io::Result<()> {
 ///     // An infinite stream of hangup signals.
 ///     let mut sig = signal(SignalKind::hangup())?;
 ///
@@ -441,7 +442,7 @@ impl Signal {
     /// use tokio::signal::unix::{signal, SignalKind};
     ///
     /// #[tokio::main]
-    /// async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     // An infinite stream of hangup signals.
     ///     let mut stream = signal(SignalKind::hangup())?;
     ///

@@ -62,7 +62,7 @@ use crate::io::{AsyncReadRentAt, AsyncWriteRentAt};
 /// use monoio::fs::File;
 ///
 /// #[monoio::main]
-/// async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// async fn main() -> std::io::Result<()> {
 ///     // Open a file
 ///     let file = File::create("hello.txt").await?;
 ///
@@ -114,7 +114,7 @@ impl File {
     /// use monoio::fs::File;
     ///
     /// #[monoio::main]
-    /// async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     let f = File::open("foo.txt").await?;
     ///
     ///     // Close the file
@@ -139,7 +139,7 @@ impl File {
     /// use monoio::fs::File;
     ///
     /// #[monoio::main]
-    /// async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     let f = File::create("foo.txt").await?;
     ///
     ///     // Close the file
@@ -225,7 +225,7 @@ impl File {
     /// use monoio::fs::File;
     ///
     /// #[monoio::main]
-    /// async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     let f = File::open("foo.txt").await?;
     ///     let buffer = vec![0; 10];
     ///
@@ -287,7 +287,7 @@ impl File {
     /// use monoio::fs::File;
     ///
     /// #[monoio::main]
-    /// async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     let f = File::open("foo.txt").await?;
     ///     let buffer = vec![0; 10];
     ///
@@ -382,7 +382,7 @@ impl File {
     /// use monoio::fs::File;
     ///
     /// #[monoio::main]
-    /// async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     let file = File::create("foo.txt").await?;
     ///
     ///     // Writes some prefix of the byte string, not necessarily all of it.
@@ -444,7 +444,7 @@ impl File {
     /// use monoio::fs::File;
     ///
     /// #[monoio::main]
-    /// async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     let file = File::create("foo.txt").await?;
     ///
     ///     // Writes some prefix of the byte string, not necessarily all of it.
@@ -505,7 +505,7 @@ impl File {
     /// use monoio::fs::File;
     ///
     /// #[monoio::main]
-    /// async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     let f = File::create("foo.txt").await?;
     ///     let (res, buf) = f.write_at(&b"Hello, world!"[..], 0).await;
     ///     let n = res?;
@@ -546,7 +546,7 @@ impl File {
     /// use monoio::fs::File;
     ///
     /// #[monoio::main]
-    /// async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     let f = File::create("foo.txt").await?;
     ///     let (res, buf) = f.write_at(&b"Hello, world!"[..], 0).await;
     ///     let n = res?;
@@ -591,7 +591,7 @@ impl File {
     /// use monoio::fs::File;
     ///
     /// #[monoio::main]
-    /// async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     // Open the file
     ///     let f = File::open("foo.txt").await?;
     ///     // Close the file

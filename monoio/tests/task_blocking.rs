@@ -36,7 +36,7 @@ use monoio::{
 
 fn rt_with(threads: usize) -> Runtime<TimeDriver<IoUringDriver>> {
     RuntimeBuilder::<IoUringDriver>::new()
-        .attach_thread_pool(Box::new(DefaultThreadPool::new(threads)))
+        .attach_thread_pool(DefaultThreadPool::new(threads))
         .enable_timer()
         .build()
         .unwrap()

@@ -22,7 +22,7 @@ use monoio::{
 
 fn runtime(pool: &DefaultThreadPool) -> monoio::Runtime<monoio::time::TimeDriver<IoUringDriver>> {
     RuntimeBuilder::<IoUringDriver>::new()
-        .attach_thread_pool(Box::new(pool.clone()))
+        .attach_thread_pool(pool.clone())
         .enable_timer()
         .build()
         .unwrap()

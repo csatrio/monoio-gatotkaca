@@ -11,7 +11,6 @@
 #![cfg(panic = "unwind")]
 
 use futures::future;
-use std::error::Error;
 use tokio::runtime::Builder;
 use tokio::task;
 #[cfg(feature = "rt-multi-thread")]
@@ -25,7 +24,7 @@ use support::panic::test_panic;
 #[test]
 #[cfg(feature = "rt-multi-thread")]
 #[ignore = "gk: known difference: block_in_place never panics (engine runs the closure in place)"]
-fn block_in_place_panic_caller() -> Result<(), Box<dyn Error>> {
+fn block_in_place_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let rt = Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
@@ -40,7 +39,7 @@ fn block_in_place_panic_caller() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn local_set_spawn_local_panic_caller() -> Result<(), Box<dyn Error>> {
+fn local_set_spawn_local_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let _local = task::LocalSet::new();
 
@@ -54,7 +53,7 @@ fn local_set_spawn_local_panic_caller() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn local_set_block_on_panic_caller() -> Result<(), Box<dyn Error>> {
+fn local_set_block_on_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let rt = Builder::new_current_thread().enable_all().build().unwrap();
         let local = task::LocalSet::new();
@@ -71,7 +70,7 @@ fn local_set_block_on_panic_caller() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn spawn_panic_caller() -> Result<(), Box<dyn Error>> {
+fn spawn_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         tokio::spawn(future::pending::<()>());
     });
@@ -83,7 +82,7 @@ fn spawn_panic_caller() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn local_key_sync_scope_panic_caller() -> Result<(), Box<dyn Error>> {
+fn local_key_sync_scope_panic_caller() -> std::io::Result<()> {
     tokio::task_local! {
         static NUMBER: u32;
     }
@@ -103,7 +102,7 @@ fn local_key_sync_scope_panic_caller() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn local_key_with_panic_caller() -> Result<(), Box<dyn Error>> {
+fn local_key_with_panic_caller() -> std::io::Result<()> {
     tokio::task_local! {
         static NUMBER: u32;
     }
@@ -119,7 +118,7 @@ fn local_key_with_panic_caller() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn local_key_get_panic_caller() -> Result<(), Box<dyn Error>> {
+fn local_key_get_panic_caller() -> std::io::Result<()> {
     tokio::task_local! {
         static NUMBER: u32;
     }

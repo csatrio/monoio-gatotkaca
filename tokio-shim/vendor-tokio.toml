@@ -465,12 +465,12 @@ status = "patched"
 [[file]]
 path = "src/net/tcp/split.rs"
 upstream = "tokio/src/net/tcp/split.rs"
-status = "verbatim"
+status = "patched"
 
 [[file]]
 path = "src/net/tcp/split_owned.rs"
 upstream = "tokio/src/net/tcp/split_owned.rs"
-status = "verbatim"
+status = "patched"
 
 [[file]]
 path = "src/net/tcp/stream.rs"
@@ -770,7 +770,7 @@ status = "patched"
 [[file]]
 path = "src/sync/watch.rs"
 upstream = "tokio/src/sync/watch.rs"
-status = "verbatim"
+status = "patched"
 
 [[file]]
 path = "src/task/join_set.rs"
@@ -925,6 +925,17 @@ own = ["src/fs.rs", "src/gk/fixed.rs", "src/gk/ktls.rs", "src/gk/splice.rs", "sr
 #                            scheduler or `tokio_unstable` + `tracing`; the shim has neither).
 #   src/sync/mod.rs          unit tests only built with the `sync` feature.
 #   src/sync/tests/*         `tokio_test` imports point at the vendored subset `crate::tokio_test`;
+#   src/net/{tcp/*,udp,unix/*}.rs, src/signal/{mod,unix}.rs, src/sync/watch.rs
+#                            (gk) doc examples return `std::io::Result<()>` instead of a boxed `Error`
+#                            trait object (no trait objects in the shim); the three that `?` a non-io
+#                            error map it with `io::Error::other`.
+#   ../tokio-shim-macros/src/entry.rs
+#                            (gk) the `#[tokio::test]`/`#[tokio::main]` expansion checks the body's output
+#                            type with a generic function instead of a `dyn Future` coercion, and a test's
+#                            `block_on` takes the pinned future itself (scripts/vendor.py MACROS_PATCHED).
+#   Trait objects kept in vendored code: src/util/typeid.rs (the lifetime-erasing `dyn` cast is the only
+#                            stable way to get a `TypeId` of a non-'static type), src/signal/reusable_box.rs
+#                            (holds an `async fn` future, whose type cannot be named on stable).
 #
 # Not vendored (tokio internals the engine replaces): runtime/{scheduler,task,driver,time,io,signal,
 # metrics,blocking,context except rng}, task/* except join_set and task_local (JoinHandle, LocalSet: engine task

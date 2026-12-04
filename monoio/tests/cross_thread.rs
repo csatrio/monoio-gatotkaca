@@ -743,24 +743,23 @@ fn timers_dropped(how: Dropper) {
 
     let (wake_raw, mut wake_peer) = StdUnixStream::pair().unwrap();
     wake_raw.set_nonblocking(true).unwrap();
-    let (to_main, from_a) = mpsc::channel::<Vec<Box<dyn Send>>>();
+    let (to_main, from_a) = mpsc::channel();
     let (dropped_tx, dropped_rx) = mpsc::channel::<()>();
     let a = on_rt(move || async move {
         let wake = AsyncFd::new(wake_raw).unwrap();
         let ms = Duration::from_millis;
-        let mut timers: Vec<Box<dyn Send>> = Vec::new();
+        // One `Sleep`, `Deadline` and `Timeout` per round.
+        let mut timers = Vec::new();
         for i in 0..3u64 {
             let mut s = Box::pin(sleep(ms(100 + 80 * i)));
             assert!(poll_noop(s.as_mut()).is_pending());
-            timers.push(Box::new(s));
             let mut d = Box::pin(Deadline::new());
             d.as_mut().arm(ms(120 + 80 * i));
             let mut cx = Context::from_waker(Waker::noop());
             assert!(d.as_mut().poll_expired(&mut cx).is_pending());
-            timers.push(Box::new(d));
             let mut t = Box::pin(timeout(ms(140 + 80 * i), pending::<()>()));
             assert!(poll_noop(t.as_mut()).is_pending());
-            timers.push(Box::new(t));
+            timers.push((s, d, t));
         }
         to_main.send(timers).unwrap();
         dropped_rx.recv_timeout(T5).unwrap();
@@ -957,22 +956,20 @@ fn file_dropped_on_runtime_thread() {
 fn owned_futures_move() {
     use bytes::Bytes;
 
-    type Fut<T> = Pin<Box<dyn Future<Output = T> + Send>>;
     case("owned_futures_move", || {
         let data = pattern(1 << 20);
         let len = data.len();
         let t = tempfile_with(&data);
         let path = t.path().to_owned();
-        let (to_b, from_a) = mpsc::channel::<(Fut<Bytes>, Fut<()>, Arc<File>)>();
+        let (to_b, from_a) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel::<()>();
         let (polled_tx, polled_rx) = mpsc::channel::<()>();
         let a = on_rt(move || async move {
             let file = Arc::new(open_rw(&path).await);
             let f = file.clone();
-            let mut rd: Fut<Bytes> =
-                Box::pin(async move { f.read_bytes_at(len, 0).await.unwrap() });
+            let mut rd = Box::pin(async move { f.read_bytes_at(len, 0).await.unwrap() });
             let f = file.clone();
-            let mut wr: Fut<()> = Box::pin(async move {
+            let mut wr = Box::pin(async move {
                 let (res, _) = f
                     .write_all_at_owned(Bytes::from(vec![0xAB; 64 << 10]), len as u64)
                     .await;
@@ -1018,18 +1015,17 @@ fn owned_futures_move() {
 fn owned_write_dropped(how: Dropper) {
     use bytes::Bytes;
 
-    type Fut = Pin<Box<dyn Future<Output = ()> + Send>>;
     let t = tempfile_with(b"");
     let path = t.path().to_owned();
     let data = pattern(2 << 20);
-    let (to_main, from_a) = mpsc::channel::<(Fut, RawFd)>();
+    let (to_main, from_a) = mpsc::channel();
     let (go_tx, go_rx) = mpsc::channel::<()>();
     let (done_tx, done_rx) = mpsc::channel::<()>();
     let src = Bytes::from(data.clone());
     let a = on_rt(move || async move {
         let file = open_rw(&path).await;
         let fd = file.as_raw_fd();
-        let mut wr: Fut = Box::pin(async move {
+        let mut wr = Box::pin(async move {
             let (res, _) = file.write_all_at_owned(src, 0).await;
             res.unwrap()
         });
@@ -1206,7 +1202,7 @@ fn join_handle_dropped_on_runtime_thread() {
 fn rt_with_pool() -> Rt {
     RuntimeBuilder::<IoUringDriver>::new()
         .enable_timer()
-        .attach_thread_pool(Box::new(monoio::blocking::DefaultThreadPool::new(2)))
+        .attach_thread_pool(monoio::blocking::DefaultThreadPool::new(2))
         .build()
         .unwrap()
 }

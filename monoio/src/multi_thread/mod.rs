@@ -67,7 +67,6 @@
 //!   sends a `Send` closure to worker `i`, which builds and spawns the `!Send` future there.
 
 use std::{
-    any::Any,
     cell::{Cell, RefCell},
     fmt,
     future::{poll_fn, Future},
@@ -803,7 +802,7 @@ where
     b = b.with_park_hooks(park_hooks).disable_pausing();
     #[cfg(feature = "sync")]
     if let Some(pool) = pool {
-        b = b.attach_thread_pool(Box::new(pool));
+        b = b.attach_thread_pool(pool);
     }
     if let Some(fd) = wq_fd {
         b = b.attach_wq(fd);
@@ -1050,7 +1049,7 @@ impl Drop for Participant {
     }
 }
 
-type Panic = Box<dyn Any + Send + 'static>;
+type Panic = crate::task::PanicPayload;
 
 /// Worker 0's result and the others'.
 type RunResults<T, R> = (Result<T, WorkerError>, Vec<Result<R, WorkerError>>);
@@ -1277,7 +1276,7 @@ pub enum WorkerError {
     /// The worker's future (or the factory, or a task that unwound the worker's `block_on`)
     /// panicked; the payload. A worker whose `block_on` unwound is not used again
     /// ([`Gone`](Self::Gone) from then on).
-    Panicked(Box<dyn Any + Send + 'static>),
+    Panicked(Panic),
     /// The future was dropped: [`Handle::shutdown`] (after the grace period), or another
     /// worker panicked ([`MultiThreadBuilder::stop_on_panic`]).
     Stopped,
@@ -1297,7 +1296,7 @@ impl WorkerError {
     }
 
     /// The panic payload, or `self` back.
-    pub fn try_into_panic(self) -> Result<Box<dyn Any + Send + 'static>, Self> {
+    pub fn try_into_panic(self) -> Result<Panic, Self> {
         match self {
             Self::Panicked(p) => Ok(p),
             e => Err(e),
@@ -1305,16 +1304,20 @@ impl WorkerError {
     }
 }
 
-fn panic_message(p: &(dyn Any + Send)) -> Option<&str> {
-    p.downcast_ref::<&str>()
+/// The message of a `panic!` payload (`&str` or `String`), if it is one. `p` is the box itself:
+/// the downcasts look at the boxed value (never at the `Box`, which is `Any` too).
+fn panic_message(p: &Panic) -> Option<&str> {
+    let value = &**p;
+    value
+        .downcast_ref::<&str>()
         .copied()
-        .or_else(|| p.downcast_ref::<String>().map(String::as_str))
+        .or_else(|| value.downcast_ref::<String>().map(String::as_str))
 }
 
 impl fmt::Debug for WorkerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Panicked(p) => match panic_message(&**p) {
+            Self::Panicked(p) => match panic_message(p) {
                 Some(m) => f.debug_tuple("Panicked").field(&m).finish(),
                 None => f.write_str("Panicked(..)"),
             },
@@ -1327,7 +1330,7 @@ impl fmt::Debug for WorkerError {
 impl fmt::Display for WorkerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Panicked(p) => match panic_message(&**p) {
+            Self::Panicked(p) => match panic_message(p) {
                 Some(m) => write!(f, "worker panicked: {m}"),
                 None => f.write_str("worker panicked"),
             },

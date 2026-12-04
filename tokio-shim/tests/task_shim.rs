@@ -65,7 +65,7 @@ fn send_sync_assertions() {
 
 // ---- blocking calls inside a runtime ----
 
-fn panic_message(r: Result<(), Box<dyn std::any::Any + Send>>) -> String {
+fn panic_message(r: std::thread::Result<()>) -> String {
     let err = r.expect_err("expected a panic");
     match err.downcast::<String>() {
         Ok(s) => *s,

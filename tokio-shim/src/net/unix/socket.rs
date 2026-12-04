@@ -1,3 +1,4 @@
+// gk: doc examples return `std::io::Result<()>` instead of a boxed error trait object (no trait objects).
 // gk: `mio` is the shim's replacement module (non-blocking std sockets driven by engine readiness).
 use crate::net::sys as mio;
 use std::io;
@@ -29,7 +30,7 @@ cfg_net_unix! {
     /// use std::error::Error;
     ///
     /// #[tokio::main]
-    /// async fn main() -> Result<(), Box<dyn Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     let dir = tempfile::tempdir().unwrap();
     ///     let path = dir.path().join("bind_path");
     ///     let socket = UnixSocket::new_stream()?;
@@ -47,7 +48,7 @@ cfg_net_unix! {
     /// use std::error::Error;
     ///
     /// #[tokio::main]
-    /// async fn main() -> Result<(), Box<dyn Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     let dir = tempfile::tempdir().unwrap();
     ///     let path = dir.path().join("bind_path");
     ///     let socket = UnixSocket::new_datagram()?;
@@ -66,7 +67,7 @@ cfg_net_unix! {
     /// use std::error::Error;
     ///
     /// #[tokio::main]
-    /// async fn main() -> Result<(), Box<dyn Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     let dir = tempfile::tempdir().unwrap();
     ///     let path = dir.path().join("bind_path");
     ///     let socket = UnixSocket::new_stream()?;

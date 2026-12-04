@@ -479,7 +479,7 @@ fn spawn_blocking_inhibits_auto_advance() {
     let mut rt = RuntimeBuilder::<IoUringDriver>::new()
         .enable_timer()
         .start_paused(true)
-        .attach_thread_pool(Box::new(monoio::blocking::DefaultThreadPool::new(2)))
+        .attach_thread_pool(monoio::blocking::DefaultThreadPool::new(2))
         .build()
         .unwrap();
     rt.block_on(async {

@@ -1,6 +1,6 @@
 //! `JoinError`: why a task produced no output (tokio's `task::JoinError`).
 
-use std::{any::Any, fmt, io};
+use std::{fmt, io};
 
 use super::Id;
 
@@ -17,8 +17,24 @@ enum Repr {
     Panic(SyncPayload),
 }
 
+/// A caught panic's payload: the error of [`std::thread::Result`], which is what
+/// `std::panic::catch_unwind` and `std::thread::JoinHandle::join` return (a boxed `Any + Send`).
+/// Named through std's own alias, as tokio's `JoinError::into_panic` returns the same type.
+pub type PanicPayload = <std::thread::Result<()> as payload::ErrOf>::Err;
+
+mod payload {
+    /// The error type of a `Result` (names [`PanicPayload`](super::PanicPayload)).
+    pub trait ErrOf {
+        type Err;
+    }
+
+    impl<T, E> ErrOf for Result<T, E> {
+        type Err = E;
+    }
+}
+
 /// The panic payload, `Sync` because it is only reachable by value or through `&mut`.
-struct SyncPayload(Box<dyn Any + Send + 'static>);
+struct SyncPayload(PanicPayload);
 
 // SAFETY: `JoinError` gives out the payload only by value (`into_panic`, `try_into_panic`).
 // Through `&self` the only access is `as_str`, which reads it only when it is a `String` or a
@@ -44,7 +60,7 @@ impl JoinError {
         }
     }
 
-    pub(crate) fn panic(id: Id, payload: Box<dyn Any + Send + 'static>) -> JoinError {
+    pub(crate) fn panic(id: Id, payload: PanicPayload) -> JoinError {
         JoinError {
             repr: Repr::Panic(SyncPayload(payload)),
             id,
@@ -66,13 +82,13 @@ impl JoinError {
     /// # Panics
     /// If the task did not panic.
     #[track_caller]
-    pub fn into_panic(self) -> Box<dyn Any + Send + 'static> {
+    pub fn into_panic(self) -> PanicPayload {
         self.try_into_panic()
             .expect("`JoinError` reason is not a panic.")
     }
 
     /// The panic payload, or `Err(self)` if the task did not panic.
-    pub fn try_into_panic(self) -> Result<Box<dyn Any + Send + 'static>, JoinError> {
+    pub fn try_into_panic(self) -> Result<PanicPayload, JoinError> {
         match self.repr {
             Repr::Panic(p) => Ok(p.0),
             _ => Err(self),

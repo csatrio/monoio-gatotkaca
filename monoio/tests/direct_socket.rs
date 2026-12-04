@@ -113,7 +113,7 @@ fn sys_getsockopt(fd: &impl AsRawFd, level: c_int, name: c_int) -> c_int {
 }
 
 /// `shutdown_with` in every direction, on `server` (fd or direct-only) against `client`.
-async fn shutdown_directions(pair: impl Fn() -> PairFuture) {
+async fn shutdown_directions<P: Future<Output = (TcpStream, TcpStream)>>(pair: impl Fn() -> P) {
     // Write: what was sent before is delivered, then the peer reads EOF; the other direction
     // stays open.
     let (mut client, mut server) = pair().await;
@@ -161,8 +161,6 @@ async fn shutdown_directions(pair: impl Fn() -> PairFuture) {
     assert_eq!(res.unwrap(), 0);
 }
 
-type PairFuture = std::pin::Pin<Box<dyn Future<Output = (TcpStream, TcpStream)>>>;
-
 /// Compiles only if `f` borrows nothing (here: not the stream it was made from).
 fn owned<F: Future + 'static>(f: F) -> F {
     f
@@ -207,14 +205,14 @@ async fn shutdown_from_supervisor(client: TcpStream, server: TcpStream) {
 
 #[monoio::test]
 async fn shutdown_with_fd_stream() {
-    shutdown_directions(|| Box::pin(fd_pair())).await;
+    shutdown_directions(fd_pair).await;
     assert!(!fd_pair().await.1.is_direct());
 }
 
 #[test]
 fn shutdown_with_direct_stream() {
     run(4, 0, || async {
-        shutdown_directions(|| Box::pin(direct_pair())).await;
+        shutdown_directions(direct_pair).await;
     });
 }
 

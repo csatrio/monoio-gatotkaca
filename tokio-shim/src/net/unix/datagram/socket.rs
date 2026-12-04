@@ -1,3 +1,4 @@
+// gk: doc examples return `std::io::Result<()>` instead of a boxed error trait object (no trait objects).
 // gk: `mio` is the shim's replacement module (non-blocking std sockets driven by engine readiness).
 use crate::net::sys as mio;
 use crate::io::{Interest, PollEvented, ReadBuf, Ready};
@@ -40,7 +41,7 @@ cfg_net_unix! {
     /// ```
     /// # use std::error::Error;
     /// # #[tokio::main]
-    /// # async fn main() -> Result<(), Box<dyn Error>> {
+    /// # async fn main() -> std::io::Result<()> {
     /// # if cfg!(miri) { return Ok(()); } // No Unix domain sockets in miri.
     /// use tokio::net::UnixDatagram;
     /// use tempfile::tempdir;
@@ -73,7 +74,7 @@ cfg_net_unix! {
     /// ```
     /// # use std::error::Error;
     /// # #[tokio::main]
-    /// # async fn main() -> Result<(), Box<dyn Error>> {
+    /// # async fn main() -> std::io::Result<()> {
     /// # if cfg!(miri) { return Ok(()); } // No SOCK_DGRAM for `socketpair` in miri.
     /// use tokio::net::UnixDatagram;
     ///
@@ -378,7 +379,7 @@ impl UnixDatagram {
     /// ```
     /// # use std::error::Error;
     /// # #[tokio::main]
-    /// # async fn main() -> Result<(), Box<dyn Error>> {
+    /// # async fn main() -> std::io::Result<()> {
     /// # if cfg!(miri) { return Ok(()); } // No Unix domain sockets in miri.
     /// use tokio::net::UnixDatagram;
     /// use tempfile::tempdir;
@@ -411,7 +412,7 @@ impl UnixDatagram {
     /// ```
     /// # use std::error::Error;
     /// # #[tokio::main]
-    /// # async fn main() -> Result<(), Box<dyn Error>> {
+    /// # async fn main() -> std::io::Result<()> {
     /// # if cfg!(miri) { return Ok(()); } // No SOCK_DGRAM for `socketpair` in miri.
     /// use tokio::net::UnixDatagram;
     ///
@@ -469,7 +470,7 @@ impl UnixDatagram {
     /// ```
     /// # use std::error::Error;
     /// # #[tokio::main]
-    /// # async fn main() -> Result<(), Box<dyn Error>> {
+    /// # async fn main() -> std::io::Result<()> {
     /// # if cfg!(miri) { return Ok(()); } // No Unix domain sockets in miri.
     /// use tokio::net::UnixDatagram;
     /// use std::os::unix::net::UnixDatagram as StdUDS;
@@ -511,7 +512,7 @@ impl UnixDatagram {
     ///
     /// ```rust,no_run
     /// # use std::error::Error;
-    /// # async fn dox() -> Result<(), Box<dyn Error>> {
+    /// # async fn dox() -> std::io::Result<()> {
     /// let tokio_socket = tokio::net::UnixDatagram::bind("/path/to/the/socket")?;
     /// let std_socket = tokio_socket.into_std()?;
     /// std_socket.set_nonblocking(false)?;
@@ -544,7 +545,7 @@ impl UnixDatagram {
     /// ```
     /// # use std::error::Error;
     /// # #[tokio::main]
-    /// # async fn main() -> Result<(), Box<dyn Error>> {
+    /// # async fn main() -> std::io::Result<()> {
     /// # if cfg!(miri) { return Ok(()); } // No Unix domain sockets in miri.
     /// use tokio::net::UnixDatagram;
     /// use tempfile::tempdir;
@@ -584,7 +585,7 @@ impl UnixDatagram {
     /// ```
     /// # use std::error::Error;
     /// # #[tokio::main]
-    /// # async fn main() -> Result<(), Box<dyn Error>> {
+    /// # async fn main() -> std::io::Result<()> {
     /// # if cfg!(miri) { return Ok(()); } // No Unix domain sockets in miri.
     /// use tokio::net::UnixDatagram;
     /// use tempfile::tempdir;
@@ -629,7 +630,7 @@ impl UnixDatagram {
     /// ```
     /// # use std::error::Error;
     /// # #[tokio::main]
-    /// # async fn main() -> Result<(), Box<dyn Error>> {
+    /// # async fn main() -> std::io::Result<()> {
     /// # if cfg!(miri) { return Ok(()); } // No SOCK_DGRAM for `socketpair` in miri.
     /// use tokio::net::UnixDatagram;
     ///
@@ -760,7 +761,7 @@ impl UnixDatagram {
     /// ```
     /// # use std::error::Error;
     /// # #[tokio::main]
-    /// # async fn main() -> Result<(), Box<dyn Error>> {
+    /// # async fn main() -> std::io::Result<()> {
     /// # if cfg!(miri) { return Ok(()); } // No SOCK_DGRAM for `socketpair` in miri.
     /// use tokio::net::UnixDatagram;
     ///
@@ -911,7 +912,7 @@ impl UnixDatagram {
         /// ```
         /// # use std::error::Error;
         /// # #[tokio::main]
-        /// # async fn main() -> Result<(), Box<dyn Error>> {
+        /// # async fn main() -> std::io::Result<()> {
         /// # if cfg!(miri) { return Ok(()); } // No Unix domain sockets in miri.
         /// use tokio::net::UnixDatagram;
         /// use tempfile::tempdir;
@@ -1028,7 +1029,7 @@ impl UnixDatagram {
         /// ```
         /// # use std::error::Error;
         /// # #[tokio::main]
-        /// # async fn main() -> Result<(), Box<dyn Error>> {
+        /// # async fn main() -> std::io::Result<()> {
         /// # if cfg!(miri) { return Ok(()); } // No SOCK_DGRAM for `socketpair` in miri.
         /// use tokio::net::UnixDatagram;
         ///
@@ -1079,7 +1080,7 @@ impl UnixDatagram {
     /// ```
     /// # use std::error::Error;
     /// # #[tokio::main]
-    /// # async fn main() -> Result<(), Box<dyn Error>> {
+    /// # async fn main() -> std::io::Result<()> {
     /// # if cfg!(miri) { return Ok(()); } // No Unix domain sockets in miri.
     /// use tokio::net::UnixDatagram;
     /// use tempfile::tempdir;
@@ -1130,7 +1131,7 @@ impl UnixDatagram {
     /// ```
     /// # use std::error::Error;
     /// # #[tokio::main]
-    /// # async fn main() -> Result<(), Box<dyn Error>> {
+    /// # async fn main() -> std::io::Result<()> {
     /// # if cfg!(miri) { return Ok(()); } // No Unix domain sockets in miri.
     /// use tokio::net::UnixDatagram;
     /// use tempfile::tempdir;
@@ -1447,7 +1448,7 @@ impl UnixDatagram {
     /// ```
     /// # use std::error::Error;
     /// # #[tokio::main]
-    /// # async fn main() -> Result<(), Box<dyn Error>> {
+    /// # async fn main() -> std::io::Result<()> {
     /// # if cfg!(miri) { return Ok(()); } // No Unix domain sockets in miri.
     /// use tokio::net::UnixDatagram;
     /// use tempfile::tempdir;
@@ -1470,7 +1471,7 @@ impl UnixDatagram {
     /// ```
     /// # use std::error::Error;
     /// # #[tokio::main]
-    /// # async fn main() -> Result<(), Box<dyn Error>> {
+    /// # async fn main() -> std::io::Result<()> {
     /// # if cfg!(miri) { return Ok(()); } // No Unix domain sockets in miri.
     /// use tokio::net::UnixDatagram;
     ///
@@ -1495,7 +1496,7 @@ impl UnixDatagram {
     /// ```
     /// # use std::error::Error;
     /// # #[tokio::main]
-    /// # async fn main() -> Result<(), Box<dyn Error>> {
+    /// # async fn main() -> std::io::Result<()> {
     /// # if cfg!(miri) { return Ok(()); } // No Unix domain sockets in miri.
     /// use tokio::net::UnixDatagram;
     /// use tempfile::tempdir;
@@ -1521,7 +1522,7 @@ impl UnixDatagram {
     /// ```
     /// # use std::error::Error;
     /// # #[tokio::main]
-    /// # async fn main() -> Result<(), Box<dyn Error>> {
+    /// # async fn main() -> std::io::Result<()> {
     /// # if cfg!(miri) { return Ok(()); } // No SOCK_DGRAM for `socketpair` in miri.
     /// use tokio::net::UnixDatagram;
     ///
@@ -1543,7 +1544,7 @@ impl UnixDatagram {
     /// ```
     /// # use std::error::Error;
     /// # #[tokio::main]
-    /// # async fn main() -> Result<(), Box<dyn Error>> {
+    /// # async fn main() -> std::io::Result<()> {
     /// # if cfg!(miri) { return Ok(()); } // No Unix domain sockets in miri.
     /// use tokio::net::UnixDatagram;
     ///
@@ -1571,7 +1572,7 @@ impl UnixDatagram {
     /// ```
     /// # use std::error::Error;
     /// # #[tokio::main]
-    /// # async fn main() -> Result<(), Box<dyn Error>> {
+    /// # async fn main() -> std::io::Result<()> {
     /// # if cfg!(miri) { return Ok(()); } // No SOCK_DGRAM for `socketpair` in miri.
     /// use tokio::net::UnixDatagram;
     /// use std::net::Shutdown;

@@ -105,7 +105,7 @@ struct Rx {
 
 pub async fn serve(stream: TcpStream, ctx: &Ctx) -> io::Result<()> {
     let mut rx = Rx {
-        stream: stream.recv_multi(ctx.state::<BufRing>())?,
+        stream: stream.recv_multi(ctx.state())?,
         chunk: None,
         parser: Parser::default(),
     };

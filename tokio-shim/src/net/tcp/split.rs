@@ -1,3 +1,4 @@
+// gk: doc examples return `std::io::Result<()>` instead of a boxed error trait object (no trait objects).
 //! `TcpStream` split support.
 //!
 //! A `TcpStream` can be split into a `ReadHalf` and a
@@ -111,7 +112,7 @@ impl ReadHalf<'_> {
     /// use std::error::Error;
     ///
     /// #[tokio::main]
-    /// async fn main() -> Result<(), Box<dyn Error>> {
+    /// async fn main() -> std::io::Result<()> {
     ///     // Connect to a peer
     ///     let mut stream = TcpStream::connect("127.0.0.1:8080").await?;
     ///     let (mut read_half, _) = stream.split();

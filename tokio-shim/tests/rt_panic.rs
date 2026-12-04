@@ -11,7 +11,6 @@
 #![cfg(panic = "unwind")]
 
 use futures::future;
-use std::error::Error;
 #[cfg(feature = "rt-multi-thread")]
 use tokio::runtime::Builder;
 use tokio::runtime::{Handle, Runtime};
@@ -22,7 +21,7 @@ mod support {
 use support::panic::test_panic;
 
 #[test]
-fn current_handle_panic_caller() -> Result<(), Box<dyn Error>> {
+fn current_handle_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let _ = Handle::current();
     });
@@ -34,7 +33,7 @@ fn current_handle_panic_caller() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn into_panic_panic_caller() -> Result<(), Box<dyn Error>> {
+fn into_panic_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(move || {
         let rt = current_thread();
         rt.block_on(async {
@@ -57,7 +56,7 @@ fn into_panic_panic_caller() -> Result<(), Box<dyn Error>> {
 
 #[test]
 #[cfg(feature = "rt-multi-thread")]
-fn builder_worker_threads_panic_caller() -> Result<(), Box<dyn Error>> {
+fn builder_worker_threads_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let _ = Builder::new_multi_thread().worker_threads(0).build();
     });
@@ -70,7 +69,7 @@ fn builder_worker_threads_panic_caller() -> Result<(), Box<dyn Error>> {
 
 #[test]
 #[cfg(feature = "rt-multi-thread")]
-fn builder_max_blocking_threads_panic_caller() -> Result<(), Box<dyn Error>> {
+fn builder_max_blocking_threads_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let _ = Builder::new_multi_thread().max_blocking_threads(0).build();
     });
@@ -84,7 +83,7 @@ fn builder_max_blocking_threads_panic_caller() -> Result<(), Box<dyn Error>> {
 #[test]
 #[cfg(feature = "rt-multi-thread")]
 #[ignore = "gk: known difference: event_interval / global_queue_interval are accepted and ignored (runtime/mod.rs), so no panic on 0"]
-fn builder_global_queue_interval_panic_caller() -> Result<(), Box<dyn Error>> {
+fn builder_global_queue_interval_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let _ = Builder::new_multi_thread().global_queue_interval(0).build();
     });
@@ -98,7 +97,7 @@ fn builder_global_queue_interval_panic_caller() -> Result<(), Box<dyn Error>> {
 #[test]
 #[cfg(feature = "rt-multi-thread")]
 #[ignore = "gk: known difference: event_interval / global_queue_interval are accepted and ignored (runtime/mod.rs), so no panic on 0"]
-fn builder_event_interval_interval_panic_caller() -> Result<(), Box<dyn Error>> {
+fn builder_event_interval_interval_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let _ = Builder::new_multi_thread().event_interval(0).build();
     });
@@ -111,7 +110,7 @@ fn builder_event_interval_interval_panic_caller() -> Result<(), Box<dyn Error>> 
 
 #[test]
 #[cfg(feature = "rt-multi-thread")]
-fn builder_name_panic_caller() -> Result<(), Box<dyn Error>> {
+fn builder_name_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let _ = Builder::new_multi_thread().name(" ").build();
     });

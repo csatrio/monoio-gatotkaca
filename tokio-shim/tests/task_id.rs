@@ -9,7 +9,6 @@
 #![warn(rust_2018_idioms)]
 #![cfg(all(feature = "rt-multi-thread", feature = "macros", feature = "sync"))]
 
-use std::error::Error;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -287,7 +286,7 @@ async fn task_id_block_in_place_block_on_spawn() {
 
 #[test]
 #[cfg_attr(not(panic = "unwind"), ignore)]
-fn task_id_outside_task_panic_caller() -> Result<(), Box<dyn Error>> {
+fn task_id_outside_task_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let _ = task::id();
     });
@@ -302,7 +301,7 @@ fn task_id_outside_task_panic_caller() -> Result<(), Box<dyn Error>> {
 #[test]
 #[cfg_attr(not(panic = "unwind"), ignore)]
 #[ignore = "known difference: the engine gives the block_on future a task id (try_id/id return Some inside block_on)"]
-fn task_id_inside_block_on_panic_caller() -> Result<(), Box<dyn Error>> {
+fn task_id_inside_block_on_panic_caller() -> std::io::Result<()> {
     let panic_location_file = test_panic(|| {
         let rt = Runtime::new().unwrap();
         rt.block_on(async {
