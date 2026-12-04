@@ -5,7 +5,9 @@ not published to crates.io: a release is a git tag, `tokio-shim-v<tokio version>
 for the engine and the `tokio` shim alike. This file starts at `gk.14`. For earlier changes see the tags and their
 messages, and [docs/RELEASES.md](docs/RELEASES.md) for the engine's versions.
 
-## Unreleased
+## tokio-shim-v1.54.1-gk.15 (2026-12-05)
+
+`tokio` 1.54.1+gk.15, `tokio-macros` 2.7.2+gk.15, `adaptif-gatotkaca-monoio` 0.11.0.
 
 ### `adaptif-gatotkaca-monoio`
 
