@@ -99,7 +99,9 @@ is slower growth, not a smaller need: see "Thread growth: Ring against Mpmc" bel
 - **The shared arena is the slowest:** it keeps one free list per block size and one byte counter, and every
   runtime and every worker touch them on each job.
 - **Recycling:** a worker pushes a used node onto its lane's `returned` stack (one compare-and-swap). The runtime takes
-  them all back with one swap when its cache is empty, so a warm lane allocates nothing.
+  them all back with one swap when its cache is empty, so a warm lane allocates nothing. (Since utils 0.18 this is
+  `GkTreiberPool`, the same protocol in the utils crate, one pool per lane; it allocates nodes in blocks of 1024
+  instead of one `Box` each. Not re-measured.)
 - The 1 ms, blocked-head and fairness results did not change with the node source.
 
 ## Mpmc on 1 ms jobs: `rescue_after` and timer slack

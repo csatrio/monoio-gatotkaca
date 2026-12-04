@@ -199,18 +199,17 @@ where
 ///
 /// It travels as a waker through the runtime's remote-waker queue: the runtime wakes it from
 /// its driver, where nothing may touch the driver, so the waker only spawns the task that runs
-/// `cmd`.
+/// `cmd`. The `Waker` erases `F`, so `cmd` sits inline in the waker's one allocation.
 #[cfg(feature = "sync")]
-pub(crate) fn post(id: RingId, cmd: impl FnOnce() + Send + 'static) {
+pub(crate) fn post<F: FnOnce() + Send + 'static>(id: RingId, cmd: F) {
     use std::{
         sync::{Arc, Mutex},
         task::{Wake, Waker},
     };
 
-    type Cmd = Box<dyn FnOnce() + Send>;
-    struct Command(Mutex<Option<Cmd>>);
+    struct Command<F>(Mutex<Option<F>>);
 
-    impl Wake for Command {
+    impl<F: FnOnce() + Send + 'static> Wake for Command<F> {
         fn wake(self: Arc<Self>) {
             self.wake_by_ref();
         }
@@ -228,6 +227,6 @@ pub(crate) fn post(id: RingId, cmd: impl FnOnce() + Send + 'static) {
         }
     }
 
-    let waker = Waker::from(Arc::new(Command(Mutex::new(Some(Box::new(cmd))))));
+    let waker = Waker::from(Arc::new(Command(Mutex::new(Some(cmd)))));
     crate::runtime::wake_remote(id, waker);
 }

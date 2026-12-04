@@ -55,18 +55,6 @@ pub(crate) mod unpark {
     }
 }
 
-impl unpark::Unpark for Box<dyn unpark::Unpark> {
-    fn unpark(&self) -> io::Result<()> {
-        (**self).unpark()
-    }
-}
-
-impl unpark::Unpark for std::sync::Arc<dyn unpark::Unpark> {
-    fn unpark(&self) -> io::Result<()> {
-        (**self).unpark()
-    }
-}
-
 /// Core driver trait.
 pub trait Driver {
     /// Run with driver TLS.

@@ -207,8 +207,8 @@ pub enum BlockingQueue {
     /// `adaptif-gatotkaca-utils`' `GkTreiberMpmc`: one Treiber stack per runtime (one
     /// compare-and-swap per push), a worker reaps a whole stack at once and shares the rest of it;
     /// an idle worker takes over a chain whose worker has not moved for
-    /// [`rescue_after`](BlockingPoolBuilder::rescue_after). FIFO within a chain. One allocation
-    /// per task (an intrusive node).
+    /// [`rescue_after`](BlockingPoolBuilder::rescue_after). FIFO within a chain. No allocation
+    /// per task once warm (intrusive nodes from a pool per runtime, allocated in blocks).
     Mpmc,
 }
 

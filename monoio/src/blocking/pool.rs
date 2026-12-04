@@ -181,7 +181,7 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
         if state.is_shutdown() {
             // Workers may be gone already: cancel what this producer queued.
             // Safety: called by the lane's producer, from `PoolHandle::schedule`.
-            unsafe { self.queue.drain_lane(lane, &mut |job| drop_job(job)) };
+            unsafe { self.queue.drain_lane(lane, drop_job) };
         } else if state.should_wake() {
             self.wake_sleeper();
         }
@@ -498,7 +498,7 @@ impl<J: Job, Q: JobQueue<J>> Shared<J, Q> {
         // Pairs with the producers' fence: a push whose producer did not see the shutdown bit
         // fenced before the bit was set, so its job is visible after this fence.
         fence(SeqCst);
-        self.queue.drain_all(&mut |job: J| {
+        self.queue.drain_all(|job: J| {
             if job.is_mandatory() {
                 let _ = catch_unwind(AssertUnwindSafe(move || job.run()));
             } else {

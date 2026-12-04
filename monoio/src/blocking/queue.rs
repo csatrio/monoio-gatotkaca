@@ -100,10 +100,10 @@ pub(crate) trait JobQueue<J>: Send + Sync + 'static {
     ///
     /// # Safety
     /// As for [`push`](Self::push).
-    unsafe fn drain_lane(&self, lane: &Self::Lane, f: &mut dyn FnMut(J));
+    unsafe fn drain_lane<F: FnMut(J)>(&self, lane: &Self::Lane, f: F);
 
     /// Take every queued job (shutdown).
-    fn drain_all(&self, f: &mut dyn FnMut(J));
+    fn drain_all<F: FnMut(J)>(&self, f: F);
 
     /// Jobs queued (approximate while producers and workers run).
     fn len(&self) -> usize;
@@ -419,7 +419,7 @@ impl<J: Send + 'static> JobQueue<J> for RingQueue<J> {
         (0..n).any(|i| self.ring(i).is_some_and(|r| r.len() != 0)) || self.inject.len() != 0
     }
 
-    unsafe fn drain_lane(&self, lane: &RingLane<J>, f: &mut dyn FnMut(J)) {
+    unsafe fn drain_lane<F: FnMut(J)>(&self, lane: &RingLane<J>, mut f: F) {
         match lane {
             RingLane::Ring(ring) => {
                 // Safety: the ring lives as long as `self`.
@@ -440,10 +440,10 @@ impl<J: Send + 'static> JobQueue<J> for RingQueue<J> {
         }
     }
 
-    fn drain_all(&self, f: &mut dyn FnMut(J)) {
+    fn drain_all<F: FnMut(J)>(&self, mut f: F) {
         loop {
             match self.pop(0) {
-                Pop::Taken(batch) => batch.for_each(&mut *f),
+                Pop::Taken(batch) => batch.for_each(&mut f),
                 Pop::Busy => spin_hint(),
                 Pop::Empty => break,
             }

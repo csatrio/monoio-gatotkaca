@@ -5,31 +5,29 @@
 //! while chains are shared, the pool keeps one parked worker polling every `rescue_after`
 //! ([`JobQueue::poll_interval`]).
 //!
-//! Jobs are intrusive nodes. Nodes are recycled per lane: a worker that took a job pushes its node
-//! onto the lane's `returned` stack (one compare-and-swap), and the lane's producer takes the whole
-//! stack back with one swap when its own cache runs dry, so a warm lane allocates nothing (one
-//! producer swaps and many workers only push: no ABA). Nodes stay with their lane, up to the
-//! most it had in flight at once, and are freed with the queue. (Tried on `blocking_bench`: a
-//! `Box` per job gave 4.0–4.5 M jobs/s from one runtime and 12.3 M from four, recycling 5.5 and
-//! 17.1–17.6; the runtimes' shared `ChannelArena` was worst, 4.5–5.2 M from four or eight, with
-//! its one free list per block size and its byte counter shared by every thread.) Runtimes beyond
-//! `max_lanes` share one locked queue.
+//! Jobs are intrusive nodes from a [`GkTreiberPool`] per lane: the lane's producer allocates from
+//! the pool's private list (no atomic operation), and a worker that took a job sends its node home
+//! with one compare-and-swap (dropping its [`GkPoolBox`]); when the private list runs dry the
+//! producer takes everything that came home with one swap, so a warm lane allocates nothing. The
+//! pool grows in blocks of [`GK_POOL_GROW_NODES`](adaptif_gatotkaca_utils::GK_POOL_GROW_NODES)
+//! (one allocation each), and nodes may outlive it: a lane dropped with jobs still queued leaves
+//! them to the workers, and the last node to come home frees the blocks. (Tried on
+//! `blocking_bench`: a `Box` per job gave 4.0–4.5 M jobs/s from one runtime and 12.3 M from four,
+//! recycling 5.5 and 17.1–17.6; the runtimes' shared `ChannelArena` was worst, 4.5–5.2 M from four
+//! or eight, with its one free list per block size and its byte counter shared by every thread.)
+//! Runtimes beyond `max_lanes` share one locked queue.
 
 #![warn(clippy::undocumented_unsafe_blocks)]
 
 use std::{
     cell::UnsafeCell,
-    mem::MaybeUninit,
     ptr::{self, NonNull},
-    sync::atomic::{
-        AtomicPtr,
-        Ordering::{Acquire, Relaxed, Release},
-    },
+    sync::atomic::AtomicPtr,
     time::Duration,
 };
 
 use adaptif_gatotkaca_utils::{
-    crossbeam_utils::CachePadded, GkMpmcChain, GkMpmcLane, GkTreiberMpmc, GkTreiberMpmcConfig,
+    GkMpmcChain, GkMpmcLane, GkPoolBox, GkTreiberMpmc, GkTreiberMpmcConfig, GkTreiberPool,
     TreiberNode,
 };
 
@@ -39,16 +37,12 @@ use super::queue::{Inject, JobQueue, Pop};
 /// spin.
 const MIN_POLL: Duration = Duration::from_micros(20);
 
-/// Where a lane's nodes go back to.
-struct Home<J> {
-    /// Nodes whose job was taken: pushed by workers, taken all at once by the lane's producer.
-    returned: CachePadded<AtomicPtr<JobNode<J>>>,
-}
-
+/// A queued job. It lives in a [`GkPoolBox`] of its lane's pool; the queue holds it through
+/// [`GkPoolBox::into_raw`], and whoever the queue hands it to takes it back with
+/// [`GkPoolBox::from_raw`] (once).
 pub(crate) struct JobNode<J> {
     next: AtomicPtr<JobNode<J>>,
-    home: *const Home<J>,
-    job: MaybeUninit<J>,
+    job: J,
 }
 
 impl<J> TreiberNode for JobNode<J> {
@@ -61,156 +55,63 @@ impl<J> TreiberNode for JobNode<J> {
 
     #[inline]
     fn value(&self) -> &J {
-        // Safety: a node in the queue holds its job.
-        unsafe { self.job.assume_init_ref() }
+        &self.job
     }
 
     unsafe fn drop_node(ptr: *mut Self) {
-        if ptr.is_null() {
+        let Some(node) = NonNull::new(ptr) else {
             return;
-        }
-        // Safety: a queued node holds its job; dropping it cancels it.
-        unsafe {
-            (*ptr).job.assume_init_drop();
-            release(ptr);
-        }
-    }
-}
-
-/// Send a node whose job was moved out (or dropped) back to its lane.
-#[inline]
-unsafe fn release<J>(node: *mut JobNode<J>) {
-    // Safety: a node's home lives as long as the queue, which outlives every node in use.
-    let returned = unsafe { &(*(*node).home).returned };
-    let mut head = returned.load(Relaxed);
-    loop {
-        // Safety: the node is ours until the CAS publishes it.
-        unsafe { (*node).next.store(head, Relaxed) };
-        // Release: the producer that takes it back sees the job moved out.
-        match returned.compare_exchange_weak(head, node, Release, Relaxed) {
-            Ok(_) => return,
-            Err(h) => head = h,
-        }
-    }
-}
-
-/// Free a chain of nodes that hold no job.
-unsafe fn free_chain<J>(mut node: *mut JobNode<J>) {
-    while !node.is_null() {
-        // Safety: the chain is ours; every node was made by `Box::new_uninit`.
-        unsafe {
-            let next = (*node).next.load(Relaxed);
-            drop(Box::from_raw(node.cast::<MaybeUninit<JobNode<J>>>()));
-            node = next;
-        }
+        };
+        // Safety: the queue hands a node out once, and every queued node came from `into_raw`
+        // (`push`). Dropping the box cancels the job and sends the node home.
+        drop(unsafe { GkPoolBox::from_raw(node) });
     }
 }
 
 #[inline]
 fn into_job<J>(node: NonNull<JobNode<J>>) -> J {
-    // Safety: the queue hands a node out once, holding its job.
-    unsafe {
-        let job = node.as_ref().job.assume_init_read();
-        release(node.as_ptr());
-        job
-    }
+    // Safety: the queue hands a node out once, and every queued node came from `into_raw`
+    // (`push`). `into_inner` moves the job out and sends the node home.
+    GkPoolBox::into_inner(unsafe { GkPoolBox::from_raw(node) }).job
 }
 
 pub(crate) struct MpmcQueue<J> {
-    /// Dropped first, by hand: its queued nodes go back to their home, freed after.
-    queue: std::mem::ManuallyDrop<GkTreiberMpmc<JobNode<J>>>,
-    /// A `Vec`, not a `Box<[_]>`: lanes keep raw pointers into it, and moving a `Box` asserts
-    /// unique access to its contents (Stacked Borrows), which would invalidate them.
-    homes: Vec<Home<J>>,
+    queue: GkTreiberMpmc<JobNode<J>>,
     /// Producers beyond `max_lanes`.
     inject: Inject<J>,
     poll: Duration,
 }
 
-// SAFETY: only the raw `home` pointers of the nodes (into `homes`, which the queue owns and never
-// reallocates) keep this from being auto `Send`. Moving the queue moves the jobs it owns, hence
-// `J: Send`; nothing in it is tied to a thread.
-unsafe impl<J: Send> Send for MpmcQueue<J> {}
-// SAFETY: every `&self` path is synchronised: the lanes and chains of `GkTreiberMpmc` are atomic
-// (a worker takes a node once), each `Home::returned` is an atomic stack (workers push with CAS,
-// the lane's producer swaps), `inject` is a `Mutex`, and `push`/`drain_lane` on a lane's
-// `UnsafeCell` are `unsafe`, one thread per lane. Jobs cross threads by value, hence `J: Send`.
-unsafe impl<J: Send> Sync for MpmcQueue<J> {}
-
 impl<J> MpmcQueue<J> {
     pub(crate) fn new(lanes: usize, chains: usize, rescue_after: Duration) -> Self {
-        let lanes = lanes.max(1);
         let config = GkTreiberMpmcConfig::DEFAULT
-            .with_max_lanes(lanes)
+            .with_max_lanes(lanes.max(1))
             .with_max_chains(chains)
             .with_rescue_after(rescue_after);
         Self {
-            queue: std::mem::ManuallyDrop::new(
-                GkTreiberMpmc::with_config(config).expect("valid MPMC config"),
-            ),
-            homes: (0..lanes)
-                .map(|_| Home {
-                    returned: CachePadded::new(AtomicPtr::new(ptr::null_mut())),
-                })
-                .collect(),
+            queue: GkTreiberMpmc::with_config(config).expect("valid MPMC config"),
             inject: Inject::new(),
             poll: rescue_after.max(MIN_POLL),
         }
     }
 }
 
-impl<J> Drop for MpmcQueue<J> {
-    fn drop(&mut self) {
-        // Drop the queue first (its queued nodes come home), then free what came home.
-        // Safety: dropped once, here; `queue` is not used afterwards.
-        unsafe { std::mem::ManuallyDrop::drop(&mut self.queue) };
-        for home in self.homes.iter() {
-            // Safety: every worker and producer is gone; the nodes hold no job.
-            unsafe { free_chain(home.returned.swap(ptr::null_mut(), Acquire)) };
-        }
-    }
-}
-
-/// A producer's lane, with its node cache.
+/// A producer's lane and the pool its nodes come from.
 pub(crate) struct LaneState<J> {
     lane: GkMpmcLane<JobNode<J>>,
-    home: *const Home<J>,
-    /// Nodes taken back from `home.returned`, not yet reused.
-    cache: *mut JobNode<J>,
+    pool: GkTreiberPool<JobNode<J>>,
 }
 
 impl<J> LaneState<J> {
-    /// A node for a new job: from the cache, else everything that came back, else a new one.
+    /// A node holding `job`: from the pool, or, only if the heap refused the pool a new block, a
+    /// node of its own from the heap (which aborts like `Box::new` if that fails too).
     #[inline]
-    fn alloc(&mut self) -> *mut JobNode<J> {
-        if self.cache.is_null() {
-            // Safety: the home lives as long as the queue, which outlives its lanes.
-            // Acquire: pairs with the workers' Release pushes.
-            self.cache = unsafe { &*self.home }
-                .returned
-                .swap(ptr::null_mut(), Acquire);
-        }
-        let node = self.cache;
-        let node = if node.is_null() {
-            Box::into_raw(Box::<JobNode<J>>::new_uninit()).cast::<JobNode<J>>()
-        } else {
-            // Safety: the cached chain is ours.
-            self.cache = unsafe { (*node).next.load(Relaxed) };
-            node
+    fn alloc(&mut self, job: J) -> GkPoolBox<JobNode<J>> {
+        let node = JobNode {
+            next: AtomicPtr::new(ptr::null_mut()),
+            job,
         };
-        // Safety: the node is ours and not in any queue.
-        unsafe {
-            ptr::addr_of_mut!((*node).next).write(AtomicPtr::new(ptr::null_mut()));
-            ptr::addr_of_mut!((*node).home).write(self.home);
-        }
-        node
-    }
-}
-
-impl<J> Drop for LaneState<J> {
-    fn drop(&mut self) {
-        // Safety: the cached nodes are ours and hold no job.
-        unsafe { free_chain(self.cache) };
+        self.pool.alloc(node).unwrap_or_else(GkPoolBox::new)
     }
 }
 
@@ -219,12 +120,6 @@ pub(crate) enum MpmcLane<J> {
     Lane(UnsafeCell<LaneState<J>>),
     Inject,
 }
-
-// SAFETY: the `home` pointer points into the queue, which outlives its lanes, and only atomics
-// are reached through it; the `UnsafeCell` state is used by one thread at a time (`push` and
-// `drain_lane` contract), so the lane may move to another thread. Its cached nodes hold no job;
-// its queued jobs are `J: Send`.
-unsafe impl<J: Send> Send for MpmcLane<J> {}
 
 pub(crate) enum MpmcBatch<'a, J> {
     Chain(GkMpmcChain<'a, JobNode<J>>),
@@ -249,14 +144,10 @@ impl<J: Send + 'static> JobQueue<J> for MpmcQueue<J> {
 
     fn register(&self) -> MpmcLane<J> {
         match self.queue.lane() {
-            Ok(lane) => {
-                let home: *const Home<J> = &self.homes[lane.index()];
-                MpmcLane::Lane(UnsafeCell::new(LaneState {
-                    lane,
-                    home,
-                    cache: ptr::null_mut(),
-                }))
-            }
+            Ok(lane) => MpmcLane::Lane(UnsafeCell::new(LaneState {
+                lane,
+                pool: GkTreiberPool::new(),
+            })),
             Err(_) => MpmcLane::Inject,
         }
     }
@@ -265,13 +156,10 @@ impl<J: Send + 'static> JobQueue<J> for MpmcQueue<J> {
     unsafe fn push(&self, lane: &MpmcLane<J>, job: J) {
         match lane {
             MpmcLane::Lane(lane) => {
-                // Safety: one thread at a time uses the lane (caller); a fresh node in no queue.
-                unsafe {
-                    let state = &mut *lane.get();
-                    let node = state.alloc();
-                    ptr::addr_of_mut!((*node).job).write(MaybeUninit::new(job));
-                    state.lane.push(NonNull::new_unchecked(node));
-                }
+                // Safety: one thread at a time uses the lane (caller), so the `&mut` is unique.
+                let state = unsafe { &mut *lane.get() };
+                let node = state.alloc(job);
+                state.lane.push(GkPoolBox::into_raw(node));
             }
             MpmcLane::Inject => self.inject.push(job),
         }
@@ -304,7 +192,7 @@ impl<J: Send + 'static> JobQueue<J> for MpmcQueue<J> {
         matches!(batch, MpmcBatch::Chain(chain) if chain.published())
     }
 
-    unsafe fn drain_lane(&self, lane: &MpmcLane<J>, f: &mut dyn FnMut(J)) {
+    unsafe fn drain_lane<F: FnMut(J)>(&self, lane: &MpmcLane<J>, mut f: F) {
         match lane {
             MpmcLane::Lane(lane) => {
                 // SAFETY: as for `push`: the caller guarantees one thread at a time on the lane,
@@ -320,7 +208,7 @@ impl<J: Send + 'static> JobQueue<J> for MpmcQueue<J> {
         }
     }
 
-    fn drain_all(&self, f: &mut dyn FnMut(J)) {
+    fn drain_all<F: FnMut(J)>(&self, mut f: F) {
         self.queue.drain(|node| f(into_job(node)));
         while let Some(job) = self.inject.pop() {
             f(job);
@@ -348,32 +236,29 @@ mod tests {
         out
     }
 
+    /// Nodes come home and are reused: a second full slab of jobs, pushed after the first was
+    /// taken, needs no new block. (Without the return the pool would grow by a block.)
     #[test]
     fn nodes_are_recycled_per_lane() {
+        use adaptif_gatotkaca_utils::GK_POOL_SLAB_NODES as SLAB;
+        let allocated = |lane: &MpmcLane<u32>| {
+            let MpmcLane::Lane(state) = lane else {
+                panic!("expected a lane");
+            };
+            // SAFETY: only this thread uses `lane`, and no push is running.
+            unsafe { (*state.get()).pool.allocated() }
+        };
         let q = MpmcQueue::<u32>::new(2, 4, Duration::from_micros(50));
         let lane = q.register();
-        for i in 0..8 {
-            // SAFETY: only this thread uses `lane`.
-            unsafe { q.push(&lane, i) };
+        for round in 0..2u32 {
+            let jobs = round * 10_000..round * 10_000 + SLAB as u32;
+            for i in jobs.clone() {
+                // SAFETY: only this thread uses `lane`.
+                unsafe { q.push(&lane, i) };
+            }
+            assert_eq!(allocated(&lane), SLAB, "round {round}: the pool grew");
+            assert_eq!(take_all(&q), jobs.collect::<Vec<_>>());
         }
-        assert_eq!(take_all(&q), (0..8).collect::<Vec<_>>());
-        // The 8 nodes came home; the next 8 pushes reuse them.
-        let MpmcLane::Lane(state) = &lane else {
-            panic!("expected a lane");
-        };
-        // SAFETY: the shared read of the lane state only copies `home` out and ends at once (no
-        // push is running); `home` points into `q.homes`, which outlives `returned`.
-        let returned = unsafe { &(*(*state.get()).home).returned };
-        assert!(!returned.load(Acquire).is_null());
-        for i in 0..8 {
-            // SAFETY: only this thread uses `lane`.
-            unsafe { q.push(&lane, 10 + i) };
-        }
-        assert!(
-            returned.load(Acquire).is_null(),
-            "the producer took them back"
-        );
-        assert_eq!(take_all(&q), (10..18).collect::<Vec<_>>());
     }
 
     #[test]
@@ -456,7 +341,7 @@ mod tests {
         }
         let mut got = Vec::new();
         // SAFETY: only this thread uses `lane`.
-        unsafe { q.drain_lane(&lane, &mut |j| got.push(j)) };
+        unsafe { q.drain_lane(&lane, |j| got.push(j)) };
         assert_eq!(got, [0, 1, 2, 3, 4]);
         assert!(!q.has_work());
     }

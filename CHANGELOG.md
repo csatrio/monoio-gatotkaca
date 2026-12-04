@@ -18,6 +18,14 @@ messages, and [docs/RELEASES.md](docs/RELEASES.md) for the engine's versions.
   sender per receive), makes `recv_timeout` treat `Duration::MAX` as no deadline, and aborts on a handle count
   beyond `isize::MAX` as `Arc` does. See
   [docs/performance-improvement/UTILS-0.17.md](docs/performance-improvement/UTILS-0.17.md) ("0.18.1").
+- `BlockingQueue::Mpmc` takes its job nodes from a `GkTreiberPool` (utils 0.18) per runtime instead of its own
+  per-lane recycling stack: same protocol (no atomic to allocate, one compare-and-swap to return), about 90 fewer
+  lines of `unsafe`, nodes allocated in blocks of 1024 (about 40 KiB per runtime, allocated when it first uses the
+  pool) instead of one `Box` each. Nodes may outlive the queue, so the queue's ordered teardown is gone.
+- No `dyn` where the cases are known: `ring::post` (a command run on another ring's thread) keeps its closure
+  inline in the waker's allocation instead of a second `Box<dyn FnOnce>`, the blocking queues' drain callbacks are
+  generic, and the unused `Box<dyn Unpark>` / `Arc<dyn Unpark>` impls are gone. What stays `dyn` holds user
+  closures, open generic sets, or a public or std signature.
 
 ## tokio-shim-v1.54.1-gk.14 (2026-12-01)
 
