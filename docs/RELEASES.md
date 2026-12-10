@@ -32,7 +32,7 @@ Mixed web load, 64 KiB streams × 4096 connections next to 8 KiB json and proxy 
 | replication next to 2 encrypted 1 MiB streams | 36,948 (−31.9%), ack p99 369 µs | 55,173 (+0.8%), 204 µs | 54,758, 230 µs |
 | many small connections, frames per CPU-second (round 2 M5) | −8.3% / −8.9% (4 / 16 KiB) | −7.9% / −7.4% (0.8.0; not re-measured in round 3) | — |
 
-¹ `defer_taskrun`, `skip_empty_enter`, `register_ring_fd`, `drain_taskrun(2)`, batch accept, eager acks, multishot receive on a 72 KiB working-set ring (AGENTS.md, "Recommended configuration for request/response servers"). The replication figures in the second column are 0.8.0 with the ring flags of the time (`coop:skipenter`, FINDINGS.md §17), the closest measured stand-in for the upstream path on that load.
+¹ `defer_taskrun`, `skip_empty_enter`, `register_ring_fd`, `drain_taskrun(2)`, batch accept, eager acks, multishot receive on a 72 KiB working-set ring (README.md, "Recommended configuration for request/response servers"). The replication figures in the second column are 0.8.0 with the ring flags of the time (`coop:skipenter`, FINDINGS.md §17), the closest measured stand-in for the upstream path on that load.
 
 In short: upstream monoio was already the faster runtime for bulk transfers and remains so (+42% payload per CPU-second); the rounds removed the cases where it lost, so that small requests next to bulk work, few and many replication connections, and their tail latencies are now at or ahead of tokio from one configuration, and a request/response frame costs about a quarter fewer user-space instructions than in 0.8.0. By the harness's 8% rule most of the replication wins are ties; the losses (−7% to −32%, and the 80× small-request tail) are gone. All of it on loopback and one machine; a real NIC, cold caches and connection churn are still unmeasured ([TODO.md](TODO.md)).
 
@@ -172,7 +172,7 @@ Round 2 performance work, specified in [performance-improvement/ROUND2.md](perfo
 
 **Files**
 - `OpenOptions::open_direct(path)`: opens a regular file straight into a fixed-file slot; close is a slot removal, never an io-wq punt. `File::is_direct()`, `fixed_slot()` (F5).
-- Per-opcode completion latency in driver ticks (`DriverStats::op_ticks_by_opcode`) shows punted ops; AGENTS.md lists which file ops run inline and which punt on Linux 7.0. File splice always runs in io-wq (M6).
+- Per-opcode completion latency in driver ticks (`DriverStats::op_ticks_by_opcode`) shows punted ops; README.md ("File ops") lists which file ops run inline and which punt on Linux 7.0. File splice always runs in io-wq (M6).
 
 **Runtime setup**
 - `utils::ThreadPerCore::new(cpus).run(|core| ..)`: one pinned runtime per CPU, `CoreInfo` with every core's `RingHandle`, optional shared io-wq, `TpcHandle::join()` (F4). Example `thread_per_core`.
