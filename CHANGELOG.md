@@ -1,9 +1,9 @@
 # Changelog
 
-Changes to `adaptif-gatotkaca-monoio` and the other crates of this workspace, newest first. These crates are internal and
-not published to crates.io: a release is a git tag, `tokio-shim-v<tokio version>-gk.<N>`, which downstream workspaces pin
-for the engine and the `tokio` shim alike. This file starts at `gk.14`. For earlier changes see the tags and their
-messages, and [docs/RELEASES.md](docs/RELEASES.md) for the engine's versions.
+Changes to `adaptif-gatotkaca-monoio` and the other crates of this workspace, newest first. The engine and its macros
+crate are published to crates.io as `adaptif-gatotkaca-monoio` / `adaptif-gatotkaca-monoio-macros`; the private `tokio`
+shim is never published and is pinned by a git tag, `tokio-shim-v<tokio version>-gk.<N>`. This file starts at `gk.14`.
+For earlier changes see the tags and their messages, and [docs/RELEASES.md](docs/RELEASES.md) for the engine's versions.
 
 ## tokio-shim-v1.54.1-gk.15 (2026-12-05)
 

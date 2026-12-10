@@ -36,7 +36,7 @@ Mixed web load, 64 KiB streams × 4096 connections next to 8 KiB json and proxy 
 
 In short: upstream monoio was already the faster runtime for bulk transfers and remains so (+42% payload per CPU-second); the rounds removed the cases where it lost, so that small requests next to bulk work, few and many replication connections, and their tail latencies are now at or ahead of tokio from one configuration, and a request/response frame costs about a quarter fewer user-space instructions than in 0.8.0. By the harness's 8% rule most of the replication wins are ties; the losses (−7% to −32%, and the 80× small-request tail) are gone. All of it on loopback and one machine; a real NIC, cold caches and connection churn are still unmeasured ([TODO.md](TODO.md)).
 
-## 0.11.0 (unreleased)
+## 0.11.0 (2026-12-10)
 Breaking: the engine gets tokio's task model for the `tokio` shim (salvo-zc fork/01 E6/E7).
 
 **Changed behaviour**
